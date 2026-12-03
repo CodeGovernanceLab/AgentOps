@@ -28,7 +28,7 @@ fi
 case " $* " in *" coordinator "*|*" workstation "*) install -d -m 700 "$HOME/.config/agent-apps";; esac
 install -d "$HOME/.local/bin"
 ln -sf "$root/bin/agentops" "$HOME/.local/bin/agentops"
-ln -sf "$root/bin/agentops-token" "$HOME/.local/bin/agentops-token"
+for b in agentops-token agentops-pr agentops-executor; do ln -sf "$root/bin/$b" "$HOME/.local/bin/$b"; done
 
 # shellcheck source=/dev/null
 . "$cfg"

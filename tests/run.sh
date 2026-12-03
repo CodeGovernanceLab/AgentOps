@@ -6,7 +6,7 @@ pass=0; failn=0
 t() { if "$@" >/dev/null 2>&1; then pass=$((pass+1)); else echo "FAIL: $*"; failn=$((failn+1)); fi; }
 nt() { if "$@" >/dev/null 2>&1; then echo "FAIL (expected error): $*"; failn=$((failn+1)); else pass=$((pass+1)); fi; }
 
-scripts="bin/agentops bin/agentops-token bootstrap.sh tests/run.sh"
+scripts="bin/agentops bin/agentops-token bin/agentops-pr bin/agentops-executor bootstrap.sh tests/run.sh"
 for s in $scripts; do t bash -n "$s"; done
 if command -v shellcheck >/dev/null; then
   # shellcheck disable=SC2086
@@ -41,6 +41,72 @@ unset GH_TOKEN GITHUB_TOKEN
 t env GH_CONFIG_DIR="$tmp/gh" bin/agentops doctor
 mkdir -p "$tmp/.config/agent-apps" && : > "$tmp/.config/agent-apps/x.pem"
 nt env GH_CONFIG_DIR="$tmp/gh" bin/agentops doctor
+
+# executor wait: gate options go before the destination, terminal state is reported
+cat > "$tmp/fakessh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${0%/*}/fakessh.log"
+echo '{"state":"done"}'
+SH
+chmod +x "$tmp/fakessh"
+printf 'AGENTOPS_EXECUTOR_SSH="%s -p 1 user@gate"\n' "$tmp/fakessh" > "$AGENTOPS_CONFIG"
+t test "$(bin/agentops-executor wait job-1)" = "job-1 done"
+t grep -qx -- '-o BatchMode=yes -o ServerAliveInterval=30 -p 1 user@gate status job-1' "$tmp/fakessh.log"
+nt bin/agentops-executor run missing-task
+nt bin/agentops-pr
+
+# pr land: stops before merging on failing checks or reviewer findings; merges a clean PR
+mkdir -p "$tmp/prbin" "$tmp/fx"
+cp bin/agentops-pr "$tmp/prbin/"
+printf '#!/usr/bin/env bash\necho fake-token\n' > "$tmp/prbin/agentops-token"
+cat > "$tmp/prbin/gh" <<'SH'
+#!/usr/bin/env bash
+fx="$FX"; q=""; prev=""
+for a in "$@"; do [ "$prev" = --jq ] && q="$a"; prev="$a"; done
+out() { if [ -n "$q" ]; then jq -r "$q" "$1"; else cat "$1"; fi; }
+case "$1 $2" in
+  "pr view") out "$fx/view.json" ;;
+  "pr checks") out "$fx/prchecks.json" ;;
+  "pr merge"|"pr edit"|"pr comment"|"pr update-branch") echo "$*" >> "$fx/actions.log" ;;
+  api*) case "$2" in *check-runs) out "$fx/checks.json" ;; */status) out "$fx/status.json" ;; */statuses) out "$fx/statuses.json" ;; esac ;;
+esac
+SH
+chmod +x "$tmp/prbin/gh" "$tmp/prbin/agentops-token"
+land() { PATH="$tmp/prbin:$PATH" FX="$tmp/fx" AGENTOPS_POLL_SECONDS=0 AGENTOPS_MAX_ROUNDS=2 "$tmp/prbin/agentops-pr" land o/r 1 1; }
+fixture() { # mergeState checkConclusion statusJSON
+  printf '{"state":"OPEN","mergeStateStatus":"%s","headRefOid":"abc","labels":[],"mergeCommit":{"oid":"def12345"}}' "$1" > "$tmp/fx/view.json"
+  printf '{"check_runs":[{"name":"test","conclusion":"%s"}]}' "$2" > "$tmp/fx/checks.json"
+  printf '{"statuses":%s}' "$3" > "$tmp/fx/status.json"
+  echo '[{"bucket":"pass"}]' > "$tmp/fx/prchecks.json"; : > "$tmp/fx/actions.log"
+}
+# labels: added once review succeeded, or with no ai-review gate and nothing pending; never while review is pending
+fixture BLOCKED success '[{"context":"ai-review","state":"pending","description":"Waiting"}]'
+land >/dev/null || true; nt grep -q 'add-label' "$tmp/fx/actions.log"
+fixture BLOCKED success '[{"context":"ai-review","state":"success","description":"ok"}]'
+land >/dev/null || true; t grep -q 'pr edit 1 -R o/r --add-label agent-approved' "$tmp/fx/actions.log"
+fixture BLOCKED success '[]'
+land >/dev/null || true; t grep -q 'add-label agent-approved' "$tmp/fx/actions.log"
+fixture BLOCKED success '[]'; echo '[{"bucket":"pending"}]' > "$tmp/fx/prchecks.json"
+land >/dev/null || true; nt grep -q 'add-label' "$tmp/fx/actions.log"
+fixture BLOCKED success '[{"context":"ai-review","state":"success","description":"ok"}]'
+sed -i 's/"labels":\[\]/"labels":[{"name":"owner-approved"}]/' "$tmp/fx/view.json"
+land >/dev/null || true; nt grep -q 'owner-approved' "$tmp/fx/actions.log"
+# wait: settles on a red PR instead of timing out
+fixture CLEAN failure '[]'; echo '[{"context":"ai-review","state":"failure","description":"Reviewer reported unresolved findings"}]' > "$tmp/fx/statuses.json"
+printf '{"headRefOid":"abc"}' > "$tmp/fx/view.json"
+t timeout 20 env PATH="$tmp/prbin:$PATH" FX="$tmp/fx" AGENTOPS_POLL_SECONDS=0 "$tmp/prbin/agentops-pr" wait o/r 1
+fixture UNSTABLE success '[{"context":"ai-review","state":"failure","description":"Reviewer reported unresolved findings"}]'
+t test "$(land; echo "rc=$?")" = "o/r#1 STOP: ai-review findings
+rc=5"
+nt grep -q 'pr merge' "$tmp/fx/actions.log"
+fixture CLEAN failure '[]'
+t test "$(land; echo "rc=$?")" = "o/r#1 STOP: failing checks: test
+rc=3"
+nt grep -q 'pr merge' "$tmp/fx/actions.log"
+fixture CLEAN success '[{"context":"ai-review","state":"success","description":"ok"}]'
+t test "$(land; echo "rc=$?")" = "o/r#1 merged def12345
+rc=0"
+t grep -q 'pr merge 1 -R o/r --squash' "$tmp/fx/actions.log"
 
 # content boundary: no IPv4 addresses or private key material in tracked files
 nt git grep -nE '([0-9]{1,3}\.){3}[0-9]{1,3}' -- ':!tests/run.sh' ':!.github/'
