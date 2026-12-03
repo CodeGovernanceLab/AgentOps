@@ -8,7 +8,10 @@ nt() { if "$@" >/dev/null 2>&1; then echo "FAIL (expected error): $*"; failn=$((
 
 scripts="bin/agentops bin/agentops-token bootstrap.sh tests/run.sh"
 for s in $scripts; do t bash -n "$s"; done
-if command -v shellcheck >/dev/null; then t shellcheck -S warning $scripts; else echo "skip: shellcheck not installed"; fi
+if command -v shellcheck >/dev/null; then
+  # shellcheck disable=SC2086
+  if shellcheck -S warning $scripts; then pass=$((pass+1)); else echo "FAIL: shellcheck"; failn=$((failn+1)); fi
+else echo "skip: shellcheck not installed"; fi
 
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 export AGENTOPS_CONFIG="$tmp/config" HOME="$tmp"
