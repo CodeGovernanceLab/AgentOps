@@ -45,7 +45,7 @@ mint() {
   [ -n "$inst" ] || die "$role app is not installed on '$owner'"
   resp=$(api -X POST "https://api.github.com/app/installations/$inst/access_tokens")
   tok=$(jq -r .token <<<"$resp")
-  exp=$(date -d "$(jq -r .expires_at <<<"$resp")" +%s)
+  exp=$(jq -r '.expires_at | fromdateiso8601' <<<"$resp")
   ( umask 077; echo "$exp $tok" > "$cache/$role.$owner" )
   echo "$tok"
 }
