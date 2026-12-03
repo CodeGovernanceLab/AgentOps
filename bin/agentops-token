@@ -12,6 +12,7 @@
 set -euo pipefail
 
 conf="${AGENTOPS_CONFIG:-$HOME/.config/agentops/config}"
+# shellcheck source=/dev/null
 [ -r "$conf" ] && . "$conf"
 
 die() { echo "agentops-token: $*" >&2; exit 1; }
@@ -26,7 +27,7 @@ mint() {
   [ -n "$app" ] && [ -r "$key" ] || die "role '$role' not configured in $conf"
 
   cache="${XDG_RUNTIME_DIR:-$HOME/.cache}/agentops"
-  mkdir -p -m 700 "$cache"
+  mkdir -p "$cache" && chmod 700 "$cache"
   now=$(date +%s)
   if [ -r "$cache/$role.$owner" ]; then
     read -r exp tok < "$cache/$role.$owner"

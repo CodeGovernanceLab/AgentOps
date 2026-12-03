@@ -10,6 +10,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 conf="${AGENTOPS_CONFIG:-$HOME/.config/agentops/config}"
+# shellcheck source=/dev/null
 [ -r "$conf" ] && . "$conf"
 token="$here/agentops-token"
 

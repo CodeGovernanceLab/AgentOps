@@ -30,6 +30,7 @@ install -d "$HOME/.local/bin"
 ln -sf "$root/bin/agentops" "$HOME/.local/bin/agentops"
 ln -sf "$root/bin/agentops-token" "$HOME/.local/bin/agentops-token"
 
+# shellcheck source=/dev/null
 . "$cfg"
 case " $* " in
   *" coordinator "*) "$root/bin/agentops" git-setup builder ;;
