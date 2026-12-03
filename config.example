@@ -1,0 +1,17 @@
+# AgentOps local config. Copy to ~/.config/agentops/config (mode 600).
+# Keep host-specific values here only; never commit the real file.
+
+# Roles this host plays: coordinator, executor, workstation (space separated).
+AGENTOPS_ROLES="coordinator"
+
+# GitHub accounts whose installations this host should check in `agentops doctor`.
+AGENTOPS_OWNERS="<owner-1> <owner-2>"
+
+# GitHub Apps (App IDs are public; keys are per host and never leave it).
+AGENTOPS_BUILDER_APP_ID=<builder-app-id>
+AGENTOPS_BUILDER_KEY=~/.config/agent-apps/<builder-app>.pem
+AGENTOPS_COORDINATOR_APP_ID=<coordinator-app-id>
+AGENTOPS_COORDINATOR_KEY=~/.config/agent-apps/<coordinator-app>.pem
+
+# workstation only: agents work in clones under this directory.
+AGENTOPS_AGENT_DIR=~/agent-work

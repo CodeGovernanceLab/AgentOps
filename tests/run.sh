@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Offline checks for AgentOps scripts. No network, no credentials.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+pass=0; failn=0
+t() { if "$@" >/dev/null 2>&1; then pass=$((pass+1)); else echo "FAIL: $*"; failn=$((failn+1)); fi; }
+nt() { if "$@" >/dev/null 2>&1; then echo "FAIL (expected error): $*"; failn=$((failn+1)); else pass=$((pass+1)); fi; }
+
+scripts="bin/agentops bin/agentops-token bootstrap.sh tests/run.sh"
+for s in $scripts; do t bash -n "$s"; done
+if command -v shellcheck >/dev/null; then t shellcheck -S warning $scripts; else echo "skip: shellcheck not installed"; fi
+
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+export AGENTOPS_CONFIG="$tmp/config" HOME="$tmp"
+: > "$AGENTOPS_CONFIG"
+
+# token: unknown role fails without network
+nt bin/agentops-token nosuchrole SomeOwner
+# git-credential: ignores other hosts and non-get actions, prints nothing
+t test -z "$(printf 'protocol=https\nhost=example.com\npath=o/r.git\n\n' | bin/agentops-token git-credential builder get)"
+t test -z "$(printf 'protocol=https\nhost=github.com\npath=o/r.git\n\n' | bin/agentops-token git-credential builder store)"
+
+# gh wrapper: owner from -R, --repo=, and origin remote
+export AGENTOPS_DRY_RUN=1
+t test "$(bin/agentops gh builder pr list -R Acme/app)" = "role=builder owner=Acme"
+t test "$(bin/agentops gh builder pr list --repo=Acme/app)" = "role=builder owner=Acme"
+git init -q "$tmp/clone" && git -C "$tmp/clone" remote add origin https://github.com/Other/repo.git
+t test "$(cd "$tmp/clone" && "$OLDPWD/bin/agentops" gh coordinator pr view 1)" = "role=coordinator owner=Other"
+
+# git-setup --dir writes an includeIf, not a global helper
+t bin/agentops git-setup builder --dir "$tmp/agent-work"
+t git config --global --get "includeIf.gitdir:$tmp/agent-work/.path"
+nt git config --global --get credential.https://github.com.helper
+
+# doctor: executor role passes with no credentials, fails with a key present
+printf 'AGENTOPS_ROLES="executor"\n' > "$AGENTOPS_CONFIG"; chmod 600 "$AGENTOPS_CONFIG"
+unset GH_TOKEN GITHUB_TOKEN
+t env GH_CONFIG_DIR="$tmp/gh" bin/agentops doctor
+mkdir -p "$tmp/.config/agent-apps" && : > "$tmp/.config/agent-apps/x.pem"
+nt env GH_CONFIG_DIR="$tmp/gh" bin/agentops doctor
+
+# content boundary: no IPv4 addresses or private key material in tracked files
+nt git grep -nE '([0-9]{1,3}\.){3}[0-9]{1,3}' -- ':!tests/run.sh' ':!.github/'
+nt git grep -n 'PRIVATE KEY-----' -- ':!tests/run.sh'
+
+echo "tests: $pass passed, $failn failed"
+[ "$failn" = 0 ]
