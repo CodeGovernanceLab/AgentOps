@@ -3,7 +3,8 @@
 ## Workflow
 
 1. Branch from `origin/main` with a short prefix (`feat/`, `fix/`, `docs/`,
-   `chore/`); agent branches use `agent/<tool>/<topic>`.
+   `chore/`); agents use the same prefixes and name themselves in the commit
+   author and `## AI assistance`.
 2. Keep pull requests focused and fill in every section of
    `.github/pull_request_template.md`, naming the agent in `AI assistance`.
 3. Run the local checks before pushing:

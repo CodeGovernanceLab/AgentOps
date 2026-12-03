@@ -68,16 +68,16 @@ case "$1 $2" in
   "pr view") out "$fx/view.json" ;;
   "pr checks") out "$fx/prchecks.json" ;;
   "pr merge"|"pr edit"|"pr comment"|"pr update-branch") echo "$*" >> "$fx/actions.log" ;;
-  api*) case "$2" in *check-runs) out "$fx/checks.json" ;; */status) out "$fx/status.json" ;; */statuses) out "$fx/statuses.json" ;; esac ;;
+  api*) case "$2" in */merge) echo "merge $*" >> "$fx/actions.log"; [ -f "$fx/refuse-merge" ] && exit 1; echo def12345 ;; */git/refs/heads/*) echo "delete $2" >> "$fx/actions.log" ;; *check-runs) out "$fx/checks.json" ;; */status) out "$fx/status.json" ;; */statuses) out "$fx/statuses.json" ;; esac ;;
 esac
 SH
 chmod +x "$tmp/prbin/gh" "$tmp/prbin/agentops-token"
 land() { PATH="$tmp/prbin:$PATH" FX="$tmp/fx" AGENTOPS_POLL_SECONDS=0 AGENTOPS_MAX_ROUNDS=2 "$tmp/prbin/agentops-pr" land o/r 1 1; }
 fixture() { # mergeState checkConclusion statusJSON
-  printf '{"state":"OPEN","mergeStateStatus":"%s","headRefOid":"abc","labels":[],"mergeCommit":{"oid":"def12345"}}' "$1" > "$tmp/fx/view.json"
+  printf '{"state":"OPEN","mergeStateStatus":"%s","headRefOid":"abc","headRefName":"feat/x","isCrossRepository":false,"labels":[]}' "$1" > "$tmp/fx/view.json"
   printf '{"check_runs":[{"name":"test","conclusion":"%s"}]}' "$2" > "$tmp/fx/checks.json"
   printf '{"statuses":%s}' "$3" > "$tmp/fx/status.json"
-  echo '[{"bucket":"pass"}]' > "$tmp/fx/prchecks.json"; : > "$tmp/fx/actions.log"
+  echo '[{"bucket":"pass"}]' > "$tmp/fx/prchecks.json"; : > "$tmp/fx/actions.log"; rm -f "$tmp/fx/refuse-merge"
 }
 # labels: added once review succeeded, or with no ai-review gate and nothing pending; never while review is pending
 fixture BLOCKED success '[{"context":"ai-review","state":"pending","description":"Waiting"}]'
@@ -98,15 +98,26 @@ t timeout 20 env PATH="$tmp/prbin:$PATH" FX="$tmp/fx" AGENTOPS_POLL_SECONDS=0 "$
 fixture UNSTABLE success '[{"context":"ai-review","state":"failure","description":"Reviewer reported unresolved findings"}]'
 t test "$(land; echo "rc=$?")" = "o/r#1 STOP: ai-review findings
 rc=5"
-nt grep -q 'pr merge' "$tmp/fx/actions.log"
+nt grep -q '^merge' "$tmp/fx/actions.log"
 fixture CLEAN failure '[]'
 t test "$(land; echo "rc=$?")" = "o/r#1 STOP: failing checks: test
 rc=3"
-nt grep -q 'pr merge' "$tmp/fx/actions.log"
+nt grep -q '^merge' "$tmp/fx/actions.log"
 fixture CLEAN success '[{"context":"ai-review","state":"success","description":"ok"}]'
 t test "$(land; echo "rc=$?")" = "o/r#1 merged def12345
 rc=0"
-t grep -q 'pr merge 1 -R o/r --squash' "$tmp/fx/actions.log"
+t grep -q 'merge api repos/o/r/pulls/1/merge -X PUT -f merge_method=squash' "$tmp/fx/actions.log"
+t grep -q 'delete repos/o/r/git/refs/heads/feat/x' "$tmp/fx/actions.log"
+# BLOCKED with a clearing label: merge is attempted (bypass); without a label it is not
+fixture BLOCKED success '[{"context":"ai-review","state":"success","description":"ok"}]'
+sed -i 's/"labels":\[\]/"labels":[{"name":"agent-approved"}]/' "$tmp/fx/view.json"
+t test "$(land; echo "rc=$?")" = "o/r#1 merged def12345
+rc=0"
+fixture BLOCKED success '[{"context":"ai-review","state":"pending","description":"Waiting"}]'
+land >/dev/null || true; nt grep -q '^merge' "$tmp/fx/actions.log"
+# a refused merge does not report success
+fixture CLEAN success '[{"context":"ai-review","state":"success","description":"ok"}]'; : > "$tmp/fx/refuse-merge"
+land >/dev/null || true; nt grep -q '^delete' "$tmp/fx/actions.log"
 
 # content boundary: no IPv4 addresses or private key material in tracked files
 nt git grep -nE '([0-9]{1,3}\.){3}[0-9]{1,3}' -- ':!tests/run.sh' ':!.github/'

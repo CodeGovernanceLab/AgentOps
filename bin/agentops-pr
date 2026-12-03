@@ -41,14 +41,15 @@ pr_wait() {
 }
 
 pr_land() {
-  local max="${1:-90}" end asked="" j state ms sha labels fails st pend
+  local max="${1:-90}" end asked="" j state ms sha labels fails st pend branch merged
   end=$(( $(date +%s) + max*60 ))
   local rounds=0
   while [ "$(date +%s)" -lt "$end" ]; do
     rounds=$((rounds+1)); [ -n "${AGENTOPS_MAX_ROUNDS:-}" ] && [ "$rounds" -gt "$AGENTOPS_MAX_ROUNDS" ] && break
-    j=$(gh pr view "$N" -R "$R" --json state,mergeStateStatus,headRefOid,labels 2>/dev/null) || { sleep "$POLL"; continue; }
+    j=$(gh pr view "$N" -R "$R" --json state,mergeStateStatus,headRefOid,headRefName,isCrossRepository,labels 2>/dev/null) || { sleep "$POLL"; continue; }
     state=$(jq -r .state <<<"$j"); ms=$(jq -r .mergeStateStatus <<<"$j"); sha=$(jq -r .headRefOid <<<"$j")
     labels=$(jq -r '[.labels[].name]|join(",")' <<<"$j")
+    branch=$(jq -r 'if .isCrossRepository then "" else (.headRefName // "") end' <<<"$j")
     [ "$state" = MERGED ] && { echo "$R#$N already merged"; exit 0; }
     [ "$state" != OPEN ] && { echo "$R#$N is $state"; exit 2; }
     # Fail closed: if either query fails, decide nothing this round.
@@ -62,10 +63,14 @@ pr_land() {
     fi
     if grep -q "ai-review=failure=Reviewer evidence covers another commit" <<<"$st" && [ "$asked" != "$sha" ]; then ask_review; asked=$sha; fi
     pend=$(pending_checks)
-    # Merge only when GitHub reports every requirement met and nothing is still running.
-    if [ "$pend" = 0 ] && { [ "$ms" = CLEAN ] || [ "$ms" = HAS_HOOKS ]; }; then
-      if gh pr merge "$N" -R "$R" --squash --delete-branch >/dev/null 2>&1; then
-        echo "$R#$N merged $(gh pr view "$N" -R "$R" --json mergeCommit --jq '.mergeCommit.oid[0:8]')"; exit 0; fi
+    # Try to merge once nothing is running and either GitHub reports CLEAN or a clearing label is
+    # present. mergeStateStatus stays BLOCKED under a ruleset the Coordinator bypasses, so the
+    # REST merge is attempted and GitHub's server-side rules decide; a refused merge changes nothing.
+    if [ "$pend" = 0 ] && { [ "$ms" = CLEAN ] || [ "$ms" = HAS_HOOKS ] || { [ "$ms" = BLOCKED ] && grep -qE "agent-approved|owner-approved" <<<"$labels"; }; }; then
+      if merged=$(gh api "repos/$R/pulls/$N/merge" -X PUT -f merge_method=squash --jq .sha 2>/dev/null); then
+        [ -n "$branch" ] && gh api "repos/$R/git/refs/heads/$branch" -X DELETE >/dev/null 2>&1
+        echo "$R#$N merged ${merged:0:8}"; exit 0
+      fi
     fi
     # Label only after review evidence, or, where the repository has no ai-review gate, once no check is pending.
     if grep -q "ai-review=success" <<<"$st" || { ! grep -q "ai-review=" <<<"$st" && [ "$pend" = 0 ]; }; then

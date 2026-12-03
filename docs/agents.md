@@ -1,15 +1,21 @@
 # Coding agents
 
 Every coding agent uses the Builder identity. Agents are told apart by the
-commit author, the branch prefix, and the `## AI assistance` section.
+commit author (`<tool>-agent`) and the `## AI assistance` section. Branches use
+the standard type prefixes (`feat/`, `fix/`, `docs/`, `chore/`, `refactor/`,
+`test/`, `ci/`), which some repositories enforce with branch-name rules.
 
-| Agent | Typical role | Branch prefix | Reads rules from |
+| Agent | Typical role | Commit author | Reads rules from |
 | --- | --- | --- | --- |
-| Claude Code | coordinator or workstation | `agent/claude/` | `CLAUDE.md` (imports `AGENTS.md`) |
-| dsh | executor | `agent/dsh/` | `AGENTS.md` (to be verified per release) |
-| Codex | executor | `agent/codex/` | `AGENTS.md` |
-| Cursor | workstation | `agent/cursor/` | `AGENTS.md` |
-| Antigravity | workstation | `agent/antigravity/` | `GEMINI.md` (imports `AGENTS.md`; to be verified) |
+| Claude Code | coordinator or workstation | `claude-agent` | `CLAUDE.md` (imports `AGENTS.md`) |
+| dsh | executor | `dsh-agent` | `AGENTS.md` (to be verified per release) |
+| Codex | executor | `codex-agent` | `AGENTS.md` |
+| Cursor | workstation | `cursor-agent` | `AGENTS.md` |
+| Antigravity | workstation | `antigravity-agent` | `GEMINI.md` (imports `AGENTS.md`; to be verified) |
+
+Agent products' own GitHub integrations (for example a tool's cloud agent App)
+are not part of this model: they cannot merge to protected default branches,
+so use them only through the Builder identity.
 
 ## Workstation agents (Cursor, Antigravity, Claude on a workstation)
 
