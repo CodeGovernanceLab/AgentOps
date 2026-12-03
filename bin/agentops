@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# AgentOps host helper.
+#
+#   agentops doctor                     check this host against its configured roles
+#   agentops gh <role> [gh args...]     run gh as <role>; owner from -R/--repo or the origin remote
+#   agentops git-setup <role> [--dir D] make git use <role> tokens (globally, or only under D)
+#
+# Configuration: ${AGENTOPS_CONFIG:-~/.config/agentops/config} (see config.example).
+set -euo pipefail
+
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+conf="${AGENTOPS_CONFIG:-$HOME/.config/agentops/config}"
+# shellcheck source=/dev/null
+[ -r "$conf" ] && . "$conf"
+token="$here/agentops-token"
+
+fail=0
+ok()   { printf '  ok    %s\n' "$*"; }
+bad()  { printf '  FAIL  %s\n' "$*"; fail=1; }
+warn() { printf '  warn  %s\n' "$*"; }
+mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+expand() { local p="$1"; echo "${p/#\~/$HOME}"; }
+
+owner_from_args() {
+  local prev=""
+  for a in "$@"; do
+    case "$prev" in -R|--repo) echo "${a%%/*}"; return;; esac
+    case "$a" in --repo=*) a="${a#--repo=}"; echo "${a%%/*}"; return;; esac
+    prev="$a"
+  done
+  local url; url=$(git remote get-url origin 2>/dev/null) || return 1
+  url="${url#*github.com[:/]}"; echo "${url%%/*}"
+}
+
+doctor_app_role() {
+  local role="$1" R app key owner n
+  R=$(echo "$role" | tr '[:lower:]-' '[:upper:]_')
+  app=$(eval echo "\${AGENTOPS_${R}_APP_ID:-}")
+  key=$(expand "$(eval echo "\${AGENTOPS_${R}_KEY:-}")")
+  if [ -z "$app" ] || [ -z "$key" ]; then bad "$role: APP_ID or KEY missing in config"; return; fi
+  if [ ! -r "$key" ]; then bad "$role: key not readable"; return; fi
+  [ "$(mode "$key")" = 600 ] && ok "$role: key mode 600" || bad "$role: key mode $(mode "$key"), want 600"
+  for owner in ${AGENTOPS_OWNERS:-}; do
+    if n=$(GH_TOKEN=$("$token" "$role" "$owner" 2>/dev/null) gh api installation/repositories --jq .total_count 2>/dev/null); then
+      ok "$role@$owner: token ok, $n repositories"
+    else
+      bad "$role@$owner: cannot mint a token or list repositories"
+    fi
+  done
+}
+
+doctor() {
+  echo "config: $conf"
+  [ -r "$conf" ] || { bad "config missing (run bootstrap.sh)"; exit 1; }
+  [ "$(mode "$conf")" = 600 ] && ok "config mode 600" || bad "config mode $(mode "$conf"), want 600"
+  for t in git jq curl openssl; do command -v "$t" >/dev/null && ok "tool $t" || bad "tool $t missing"; done
+  [ -n "${AGENTOPS_ROLES:-}" ] || bad "AGENTOPS_ROLES empty"
+  for r in ${AGENTOPS_ROLES:-}; do
+    echo "role: $r"
+    case "$r" in
+      coordinator)
+        command -v gh >/dev/null && ok "tool gh" || bad "tool gh missing"
+        doctor_app_role builder; doctor_app_role coordinator
+        git config --global --get-all credential.https://github.com.helper | grep -q 'agentops-token git-credential' \
+          && ok "git uses agentops tokens" || bad "git not set up (agentops git-setup builder)"
+        gh auth status >/dev/null 2>&1 && warn "gh also has a personal login on this host" || ok "no personal gh login" ;;
+      workstation)
+        doctor_app_role builder
+        [ -n "${AGENTOPS_AGENT_DIR:-}" ] && ok "agent dir $(expand "$AGENTOPS_AGENT_DIR")" || bad "AGENTOPS_AGENT_DIR not set" ;;
+      executor)
+        if gh auth status >/dev/null 2>&1 || [ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]; then
+          bad "executor holds GitHub credentials; it must not"
+        else ok "no GitHub credentials"; fi
+        ls "$HOME"/.config/agent-apps/*.pem >/dev/null 2>&1 && bad "executor holds App keys; it must not" || ok "no App keys" ;;
+      *) bad "unknown role $r" ;;
+    esac
+  done
+  [ "$fail" = 0 ] && echo "doctor: all checks passed" || { echo "doctor: some checks failed"; exit 1; }
+}
+
+git_setup() {
+  local role="${1:?role}" dir="" helper inc
+  [ "${2:-}" = --dir ] && dir=$(expand "${3:?dir}")
+  helper="!$token git-credential $role"
+  if [ -z "$dir" ]; then
+    git config --global --replace-all credential.https://github.com.helper ""
+    git config --global --add credential.https://github.com.helper "$helper"
+    git config --global credential.https://github.com.useHttpPath true
+    echo "git: github.com now uses $role tokens for every repository"
+  else
+    mkdir -p "$dir" "$HOME/.config/agentops"; inc="$HOME/.config/agentops/gitconfig-$role"
+    git config -f "$inc" --replace-all credential.https://github.com.helper ""
+    git config -f "$inc" --add credential.https://github.com.helper "$helper"
+    git config -f "$inc" credential.https://github.com.useHttpPath true
+    git config --global "includeIf.gitdir:${dir%/}/.path" "$inc"
+    echo "git: repositories under $dir use $role tokens"
+  fi
+}
+
+case "${1:-}" in
+  doctor) doctor ;;
+  gh) role="${2:?role}"; shift 2
+      owner=$(owner_from_args "$@") || { echo "agentops: pass -R owner/repo or run inside a clone" >&2; exit 1; }
+      if [ -n "${AGENTOPS_DRY_RUN:-}" ]; then echo "role=$role owner=$owner"; exit 0; fi
+      GH_TOKEN=$("$token" "$role" "$owner") exec gh "$@" ;;
+  git-setup) shift; git_setup "$@" ;;
+  *) sed -n '2,8p' "$0"; exit 1 ;;
+esac
