@@ -81,16 +81,16 @@ fixture() { # mergeState checkConclusion statusJSON
 }
 # labels: added once review succeeded, or with no ai-review gate and nothing pending; never while review is pending
 fixture BLOCKED success '[{"context":"ai-review","state":"pending","description":"Waiting"}]'
-land >/dev/null; nt grep -q 'add-label' "$tmp/fx/actions.log"
+land >/dev/null || true; nt grep -q 'add-label' "$tmp/fx/actions.log"
 fixture BLOCKED success '[{"context":"ai-review","state":"success","description":"ok"}]'
-land >/dev/null; t grep -q 'pr edit 1 -R o/r --add-label agent-approved' "$tmp/fx/actions.log"
+land >/dev/null || true; t grep -q 'pr edit 1 -R o/r --add-label agent-approved' "$tmp/fx/actions.log"
 fixture BLOCKED success '[]'
-land >/dev/null; t grep -q 'add-label agent-approved' "$tmp/fx/actions.log"
+land >/dev/null || true; t grep -q 'add-label agent-approved' "$tmp/fx/actions.log"
 fixture BLOCKED success '[]'; echo '[{"bucket":"pending"}]' > "$tmp/fx/prchecks.json"
-land >/dev/null; nt grep -q 'add-label' "$tmp/fx/actions.log"
+land >/dev/null || true; nt grep -q 'add-label' "$tmp/fx/actions.log"
 fixture BLOCKED success '[{"context":"ai-review","state":"success","description":"ok"}]'
 sed -i 's/"labels":\[\]/"labels":[{"name":"owner-approved"}]/' "$tmp/fx/view.json"
-land >/dev/null; nt grep -q 'owner-approved' "$tmp/fx/actions.log"
+land >/dev/null || true; nt grep -q 'owner-approved' "$tmp/fx/actions.log"
 # wait: settles on a red PR instead of timing out
 fixture CLEAN failure '[]'; echo '[{"context":"ai-review","state":"failure","description":"Reviewer reported unresolved findings"}]' > "$tmp/fx/statuses.json"
 printf '{"headRefOid":"abc"}' > "$tmp/fx/view.json"
