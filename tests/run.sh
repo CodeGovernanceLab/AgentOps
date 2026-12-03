@@ -55,6 +55,43 @@ t grep -qx -- '-o BatchMode=yes -o ServerAliveInterval=30 -p 1 user@gate status 
 nt bin/agentops-executor run missing-task
 nt bin/agentops-pr
 
+# pr land: stops before merging on failing checks or reviewer findings; merges a clean PR
+mkdir -p "$tmp/prbin" "$tmp/fx"
+cp bin/agentops-pr "$tmp/prbin/"
+printf '#!/usr/bin/env bash\necho fake-token\n' > "$tmp/prbin/agentops-token"
+cat > "$tmp/prbin/gh" <<'SH'
+#!/usr/bin/env bash
+fx="$FX"; q=""; prev=""
+for a in "$@"; do [ "$prev" = --jq ] && q="$a"; prev="$a"; done
+out() { if [ -n "$q" ]; then jq -r "$q" "$1"; else cat "$1"; fi; }
+case "$1 $2" in
+  "pr view") out "$fx/view.json" ;;
+  "pr checks") out "$fx/prchecks.json" ;;
+  "pr merge"|"pr edit"|"pr comment"|"pr update-branch") echo "$*" >> "$fx/actions.log" ;;
+  api*) case "$2" in *check-runs) out "$fx/checks.json" ;; */status) out "$fx/status.json" ;; esac ;;
+esac
+SH
+chmod +x "$tmp/prbin/gh" "$tmp/prbin/agentops-token"
+land() { PATH="$tmp/prbin:$PATH" FX="$tmp/fx" AGENTOPS_POLL_SECONDS=0 "$tmp/prbin/agentops-pr" land o/r 1 1; }
+fixture() { # mergeState checkConclusion statusJSON
+  printf '{"state":"OPEN","mergeStateStatus":"%s","headRefOid":"abc","labels":[],"mergeCommit":{"oid":"def12345"}}' "$1" > "$tmp/fx/view.json"
+  printf '{"check_runs":[{"name":"test","conclusion":"%s"}]}' "$2" > "$tmp/fx/checks.json"
+  printf '{"statuses":%s}' "$3" > "$tmp/fx/status.json"
+  echo '[{"bucket":"pass"}]' > "$tmp/fx/prchecks.json"; : > "$tmp/fx/actions.log"
+}
+fixture UNSTABLE success '[{"context":"ai-review","state":"failure","description":"Reviewer reported unresolved findings"}]'
+t test "$(land; echo "rc=$?")" = "o/r#1 STOP: ai-review findings
+rc=5"
+nt grep -q 'pr merge' "$tmp/fx/actions.log"
+fixture CLEAN failure '[]'
+t test "$(land; echo "rc=$?")" = "o/r#1 STOP: failing checks: test
+rc=3"
+nt grep -q 'pr merge' "$tmp/fx/actions.log"
+fixture CLEAN success '[{"context":"ai-review","state":"success","description":"ok"}]'
+t test "$(land; echo "rc=$?")" = "o/r#1 merged def12345
+rc=0"
+t grep -q 'pr merge 1 -R o/r --squash' "$tmp/fx/actions.log"
+
 # content boundary: no IPv4 addresses or private key material in tracked files
 nt git grep -nE '([0-9]{1,3}\.){3}[0-9]{1,3}' -- ':!tests/run.sh' ':!.github/'
 nt git grep -n 'PRIVATE KEY-----' -- ':!tests/run.sh'

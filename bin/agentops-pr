@@ -14,7 +14,7 @@ conf="${AGENTOPS_CONFIG:-$HOME/.config/agentops/config}"
 # shellcheck source=/dev/null
 [ -r "$conf" ] && . "$conf"
 
-cmd="${1:-}"; R="${2:-}"; N="${3:-}"
+cmd="${1:-}"; R="${2:-}"; N="${3:-}"; POLL="${AGENTOPS_POLL_SECONDS:-60}"
 [ -n "$cmd" ] && [ -n "$R" ] && [ -n "$N" ] || { sed -n '2,11p' "$0"; exit 1; }
 GH_TOKEN=$("$here/agentops-token" coordinator "${R%%/*}") || exit 1
 export GH_TOKEN
@@ -24,7 +24,7 @@ ask_review() { [ -n "${AGENTOPS_REVIEW_MENTION:-}" ] && gh pr comment "$N" -R "$
 pr_wait() {
   local start H ai pend; start=$(date +%s)
   while :; do
-    H=$(gh pr view "$N" -R "$R" --json headRefOid --jq .headRefOid 2>/dev/null) || { sleep 60; continue; }
+    H=$(gh pr view "$N" -R "$R" --json headRefOid --jq .headRefOid 2>/dev/null) || { sleep "$POLL"; continue; }
     ai=$(gh api "repos/$R/commits/$H/statuses" --jq '[.[]|select(.context=="ai-review")][0]|"\(.state)|\(.description)"' 2>/dev/null)
     pend=$(gh pr checks "$N" -R "$R" --json bucket --jq '[.[]|select(.bucket=="pending")]|length' 2>/dev/null || echo 1)
     case "$ai" in pending*|*"another commit"*|*"still running"*) ;; *) [ "$pend" = 0 ] && break;; esac
@@ -39,7 +39,7 @@ pr_land() {
   local max="${1:-90}" end asked="" j state ms sha labels fails st pend
   end=$(( $(date +%s) + max*60 ))
   while [ "$(date +%s)" -lt "$end" ]; do
-    j=$(gh pr view "$N" -R "$R" --json state,mergeStateStatus,headRefOid,labels 2>/dev/null) || { sleep 60; continue; }
+    j=$(gh pr view "$N" -R "$R" --json state,mergeStateStatus,headRefOid,labels 2>/dev/null) || { sleep "$POLL"; continue; }
     state=$(jq -r .state <<<"$j"); ms=$(jq -r .mergeStateStatus <<<"$j"); sha=$(jq -r .headRefOid <<<"$j")
     labels=$(jq -r '[.labels[].name]|join(",")' <<<"$j")
     [ "$state" = MERGED ] && { echo "$R#$N already merged"; exit 0; }
@@ -47,17 +47,19 @@ pr_land() {
     fails=$(gh api "repos/$R/commits/$sha/check-runs" --jq '[.check_runs[]|select(.conclusion=="failure" or (.conclusion=="cancelled" and .name!="Evaluate PR governance"))|.name]|join(",")' 2>/dev/null)
     st=$(gh api "repos/$R/commits/$sha/status" --jq '[.statuses[]|"\(.context)=\(.state)=\(.description)"]|join(" | ")' 2>/dev/null)
     [ -n "$fails" ] && { echo "$R#$N STOP: failing checks: $fails"; exit 3; }
-    case "$ms" in
-      CLEAN|HAS_HOOKS|UNSTABLE)
-        if gh pr merge "$N" -R "$R" --squash --delete-branch >/dev/null 2>&1; then
-          echo "$R#$N merged $(gh pr view "$N" -R "$R" --json mergeCommit --jq '.mergeCommit.oid[0:8]')"; exit 0; fi ;;
-      BEHIND) gh pr update-branch "$N" -R "$R" >/dev/null 2>&1 && sleep 10 && ask_review; asked=""; sleep 120; continue ;;
-      DIRTY) echo "$R#$N STOP: merge conflict"; exit 4 ;;
-    esac
     grep -q "ai-review=failure=Reviewer reported unresolved findings" <<<"$st" && { echo "$R#$N STOP: ai-review findings"; exit 5; }
+    [ "$ms" = DIRTY ] && { echo "$R#$N STOP: merge conflict"; exit 4; }
+    if [ "$ms" = BEHIND ]; then
+      gh pr update-branch "$N" -R "$R" >/dev/null 2>&1 && sleep 10 && ask_review; asked=""; sleep "$POLL"; continue
+    fi
     if grep -q "ai-review=failure=Reviewer evidence covers another commit" <<<"$st" && [ "$asked" != "$sha" ]; then ask_review; asked=$sha; fi
-    # Label only after review evidence, or, where the repository has no ai-review gate, once no check is pending.
     pend=$(gh pr checks "$N" -R "$R" --json bucket --jq '[.[]|select(.bucket=="pending")]|length' 2>/dev/null || echo 1)
+    # Merge only when GitHub reports every requirement met and nothing is still running.
+    if [ "$pend" = 0 ] && { [ "$ms" = CLEAN ] || [ "$ms" = HAS_HOOKS ]; }; then
+      if gh pr merge "$N" -R "$R" --squash --delete-branch >/dev/null 2>&1; then
+        echo "$R#$N merged $(gh pr view "$N" -R "$R" --json mergeCommit --jq '.mergeCommit.oid[0:8]')"; exit 0; fi
+    fi
+    # Label only after review evidence, or, where the repository has no ai-review gate, once no check is pending.
     if grep -q "ai-review=success" <<<"$st" || { ! grep -q "ai-review=" <<<"$st" && [ "$pend" = 0 ]; }; then
       if ! grep -qE "agent-approved|owner-approved" <<<"$labels"; then
         gh pr edit "$N" -R "$R" --add-label agent-approved >/dev/null 2>&1
@@ -66,7 +68,7 @@ pr_land() {
         gh pr edit "$N" -R "$R" --add-label agent-approved >/dev/null 2>&1
       fi
     fi
-    sleep 60
+    sleep "$POLL"
   done
   echo "$R#$N TIMEOUT after $max min: mergeState=$ms status=$st"; exit 6
 }

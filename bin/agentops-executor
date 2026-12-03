@@ -28,27 +28,32 @@ if [ "${1:-}" = wait ]; then
   J="${2:?job-id}"; fails=0
   while :; do
     s=$("${G[@]}" "status $J" 2>/dev/null) || { fails=$((fails+1)); [ $fails -ge 20 ] && { echo "$J gate_unreachable"; exit 2; }; sleep 30; continue; }
-    fails=0; st=$(jq -r '.state // ""' <<<"$s" 2>/dev/null)
-    case "$st" in queued|running) sleep 30;; *) echo "$J $st"; exit 0;; esac
+    st=$(jq -r '.state // ""' <<<"$s" 2>/dev/null)
+    case "$st" in
+      queued|running) fails=0; sleep 30 ;;
+      "") fails=$((fails+1)); [ $fails -ge 20 ] && { echo "$J unreadable_status"; exit 2; }; sleep 30 ;;
+      *) echo "$J $st"; exit 0 ;;
+    esac
   done
 fi
 [ "${1:-}" = run ] || { sed -n '2,19p' "$0"; exit 1; }
 shift
 ID=$1; BRIEF=${2:-brief.md}; REFF=${3:-high}
+[[ "$ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && [[ "$BRIEF" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "invalid task id or brief name" >&2; exit 2; }
 T=$Q/$ID; B=$T/$BRIEF
 [ -f "$B" ] || { echo "no brief $B" >&2; exit 2; }
 if [ "${EXEC_CHILD:-}" != 1 ]; then
-  envs=(EXEC_CHILD=1 "EXECUTOR_SLOTS=${AGENTOPS_EXECUTOR_SLOTS:-4}" "ATTACH_JOB=${ATTACH_JOB:-}" "REVIEW_ONLY=${REVIEW_ONLY:-}" "PRIORITY=${PRIORITY:-}" "NO_REVIEW=${NO_REVIEW:-}")
+  envs=(EXEC_CHILD=1 "AGENTOPS_CONFIG=$conf" "EXECUTOR_SLOTS=${AGENTOPS_EXECUTOR_SLOTS:-4}" "ATTACH_JOB=${ATTACH_JOB:-}" "REVIEW_ONLY=${REVIEW_ONLY:-}" "PRIORITY=${PRIORITY:-}" "NO_REVIEW=${NO_REVIEW:-}")
   if command -v systemd-run >/dev/null; then
     unit="agentops-exec-$ID-$(date +%s)"; set_args=(); for e in "${envs[@]}"; do set_args+=(--setenv="$e"); done
-    systemd-run --user --collect --quiet --unit "$unit" "${set_args[@]}" \
+    if systemd-run --user --collect --quiet --unit "$unit" "${set_args[@]}" \
       --property=StandardOutput=append:"$T/executor.log" --property=StandardError=append:"$T/executor.log" \
-      "$0" run "$@" || exit 1
-    echo "$ID executor run started unit=$unit"
-  else
-    env "${envs[@]}" setsid nohup "$0" run "$@" >>"$T/executor.log" 2>&1 < /dev/null &
-    echo "$ID executor run started pid=$!"
+      "$0" run "$@"; then
+      echo "$ID executor run started unit=$unit"; exit 0
+    fi
   fi
+  env "${envs[@]}" setsid nohup "$0" run "$@" >>"$T/executor.log" 2>&1 < /dev/null &
+  echo "$ID executor run started pid=$!"
   exit 0
 fi
 note() { echo "- $(date '+%m-%d %H:%M') $ID: $1" >> "$INBOX"; }
@@ -74,7 +79,7 @@ N=$(( $(ls -d "$T"/job-* 2>/dev/null | wc -l) + 1 )); JOB="$PREFIX-$(echo "$ID" 
 mkdir -p "$T/job-$N"; echo "$JOB" > "$T/job-$N/job-id"
 
 # --- build the upload: a clone of the worktree's branch plus its uncommitted state ---
-STAGE=$(mktemp -d); trap 'rm -rf "$STAGE"' EXIT
+STAGE=$(mktemp -d); trap 'rm -rf "$STAGE" "$STAGE.tar"' EXIT
 BR=$(git -C "$WD" branch --show-current)
 git clone -q --no-hardlinks --depth 50 --branch "$BR" --single-branch "file://$(git -C "$WD" rev-parse --path-format=absolute --git-common-dir)" "$STAGE/$REPO" \
   || { note "executor: clone for upload failed"; exit 3; }
@@ -82,10 +87,10 @@ git -C "$STAGE/$REPO" reset -q --hard "$(git -C "$WD" rev-parse HEAD)" 2>/dev/nu
   || { note "executor: HEAD not reachable in shallow clone"; exit 3; }
 if [ -n "${REVIEW_ONLY:-}" ]; then
   git -C "$STAGE/$REPO" -c user.name=agentops -c user.email=agentops@localhost commit -qm "agentops-baseline" --allow-empty
-  (cd "$WD" && git diff HEAD --binary) | git -C "$STAGE/$REPO" apply --whitespace=nowarn - 2>/dev/null || true
+  (cd "$WD" && git diff HEAD --binary) | git -C "$STAGE/$REPO" apply --whitespace=nowarn - 2>/dev/null || note "executor: uncommitted changes did not apply to the staged clone; baseline may be incomplete"
   (cd "$WD" && git ls-files -o --exclude-standard -z) | (cd "$WD" && xargs -0 -r cp --parents -t "$STAGE/$REPO")
 else
-(cd "$WD" && git diff HEAD --binary) | git -C "$STAGE/$REPO" apply --index --whitespace=nowarn - 2>/dev/null || true
+(cd "$WD" && git diff HEAD --binary) | git -C "$STAGE/$REPO" apply --index --whitespace=nowarn - 2>/dev/null || note "executor: uncommitted changes did not apply to the staged clone; baseline may be incomplete"
 (cd "$WD" && git ls-files -o --exclude-standard -z) | (cd "$WD" && xargs -0 -r cp --parents -t "$STAGE/$REPO")
 git -C "$STAGE/$REPO" add -A >/dev/null 2>&1; git -C "$STAGE/$REPO" -c user.name=agentops -c user.email=agentops@localhost commit -qm "agentops-baseline" --allow-empty
 fi
@@ -135,16 +140,20 @@ note "executor dispatch started ($BRIEF, job $JOB)"
 
 fi
 wait_job() {
-  local s
+  local s misses=0
   while :; do
-    s=$("${G[@]}" "status $JOB" 2>/dev/null) || { sleep 60; continue; }
-    echo "$s" | grep -q '"running"\|"queued"' || { echo "$s"; return; }
+    s=$("${G[@]}" "status $JOB" 2>/dev/null) || { misses=$((misses+1)); [ $misses -ge 60 ] && { echo '{"state":"gate_unreachable"}'; return; }; sleep 60; continue; }
+    case "$(jq -r '.state // ""' <<<"$s" 2>/dev/null)" in
+      queued|running) misses=0 ;;
+      "") misses=$((misses+1)); [ $misses -ge 60 ] && { echo '{"state":"unreadable_status"}'; return; } ;;
+      *) echo "$s"; return ;;
+    esac
     sleep 30
   done
 }
 st=$(wait_job); state=$(echo "$st" | sed -E 's/.*"state":"([a-z]+)".*/\1/')
 if [ -n "${REVIEW_ONLY:-}" ]; then "${G[@]}" "result $JOB" > "$T/job-$N/noop-result.md" 2>/dev/null; else "${G[@]}" "result $JOB" > "$T/executor-result.md" 2>/dev/null; fi
-first=$(head -1 "$T/executor-result.md" | tr -d '\r')
+if [ -n "${REVIEW_ONLY:-}" ]; then first=$(head -1 "$T/job-$N/noop-result.md" 2>/dev/null | tr -d '\r'); else first=$(head -1 "$T/executor-result.md" 2>/dev/null | tr -d '\r'); fi
 # extract the diff block and the report
 if [ -n "${REVIEW_ONLY:-}" ]; then : > "$T/job-$N/changes.diff"; else
 awk '/^`{3,}diff/{f=1;next} f&&/^`{3,}[[:space:]]*$/{exit} f' "$T/executor-result.md" > "$T/job-$N/changes.diff"; fi
