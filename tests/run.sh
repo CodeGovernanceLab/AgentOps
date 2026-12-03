@@ -68,7 +68,7 @@ case "$1 $2" in
   "pr view") out "$fx/view.json" ;;
   "pr checks") out "$fx/prchecks.json" ;;
   "pr merge"|"pr edit"|"pr comment"|"pr update-branch") echo "$*" >> "$fx/actions.log" ;;
-  api*) case "$2" in */merge) echo "merge $*" >> "$fx/actions.log"; [ -f "$fx/refuse-merge" ] && exit 1; echo def12345 ;; */git/refs/heads/*) echo "delete $2" >> "$fx/actions.log" ;; *check-runs) out "$fx/checks.json" ;; */status) out "$fx/status.json" ;; */statuses) out "$fx/statuses.json" ;; esac ;;
+  api*) case "$2" in */merge) echo "merge $*" >> "$fx/actions.log"; [ -f "$fx/refuse-merge" ] && exit 1; echo def1234500000000000000000000000000000000 ;; */git/refs/heads/*) echo "delete $2" >> "$fx/actions.log" ;; *check-runs) out "$fx/checks.json" ;; */status) out "$fx/status.json" ;; */statuses) out "$fx/statuses.json" ;; esac ;;
 esac
 SH
 chmod +x "$tmp/prbin/gh" "$tmp/prbin/agentops-token"
@@ -106,7 +106,7 @@ nt grep -q '^merge' "$tmp/fx/actions.log"
 fixture CLEAN success '[{"context":"ai-review","state":"success","description":"ok"}]'
 t test "$(land; echo "rc=$?")" = "o/r#1 merged def12345
 rc=0"
-t grep -q 'merge api repos/o/r/pulls/1/merge -X PUT -f merge_method=squash' "$tmp/fx/actions.log"
+t grep -q 'merge api repos/o/r/pulls/1/merge -X PUT -f merge_method=squash -f sha=abc' "$tmp/fx/actions.log"
 t grep -q 'delete repos/o/r/git/refs/heads/feat/x' "$tmp/fx/actions.log"
 # BLOCKED with a clearing label: merge is attempted (bypass); without a label it is not
 fixture BLOCKED success '[{"context":"ai-review","state":"success","description":"ok"}]'
@@ -117,7 +117,16 @@ fixture BLOCKED success '[{"context":"ai-review","state":"pending","description"
 land >/dev/null || true; nt grep -q '^merge' "$tmp/fx/actions.log"
 # a refused merge does not report success
 fixture CLEAN success '[{"context":"ai-review","state":"success","description":"ok"}]'; : > "$tmp/fx/refuse-merge"
-land >/dev/null || true; nt grep -q '^delete' "$tmp/fx/actions.log"
+t test "$(land 2>/dev/null; echo "rc=$?")" = "o/r#1 TIMEOUT after 1 min: mergeState=CLEAN status=ai-review=success=ok
+rc=6"
+nt grep -q '^delete' "$tmp/fx/actions.log"
+# cross-repository head: merged without deleting a branch; look-alike labels do not count
+fixture CLEAN success '[{"context":"ai-review","state":"success","description":"ok"}]'
+sed -i 's/"isCrossRepository":false/"isCrossRepository":true/' "$tmp/fx/view.json"
+land >/dev/null || true; t grep -q '^merge' "$tmp/fx/actions.log"; nt grep -q '^delete' "$tmp/fx/actions.log"
+fixture BLOCKED success '[{"context":"ai-review","state":"success","description":"ok"}]'
+sed -i 's/"labels":\[\]/"labels":[{"name":"pre-agent-approved"}]/' "$tmp/fx/view.json"
+land >/dev/null || true; nt grep -q '^merge' "$tmp/fx/actions.log"
 
 # content boundary: no IPv4 addresses or private key material in tracked files
 nt git grep -nE '([0-9]{1,3}\.){3}[0-9]{1,3}' -- ':!tests/run.sh' ':!.github/'
