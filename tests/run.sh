@@ -68,17 +68,33 @@ case "$1 $2" in
   "pr view") out "$fx/view.json" ;;
   "pr checks") out "$fx/prchecks.json" ;;
   "pr merge"|"pr edit"|"pr comment"|"pr update-branch") echo "$*" >> "$fx/actions.log" ;;
-  api*) case "$2" in *check-runs) out "$fx/checks.json" ;; */status) out "$fx/status.json" ;; esac ;;
+  api*) case "$2" in *check-runs) out "$fx/checks.json" ;; */status) out "$fx/status.json" ;; */statuses) out "$fx/statuses.json" ;; esac ;;
 esac
 SH
 chmod +x "$tmp/prbin/gh" "$tmp/prbin/agentops-token"
-land() { PATH="$tmp/prbin:$PATH" FX="$tmp/fx" AGENTOPS_POLL_SECONDS=0 "$tmp/prbin/agentops-pr" land o/r 1 1; }
+land() { PATH="$tmp/prbin:$PATH" FX="$tmp/fx" AGENTOPS_POLL_SECONDS=0 AGENTOPS_MAX_ROUNDS=2 "$tmp/prbin/agentops-pr" land o/r 1 1; }
 fixture() { # mergeState checkConclusion statusJSON
   printf '{"state":"OPEN","mergeStateStatus":"%s","headRefOid":"abc","labels":[],"mergeCommit":{"oid":"def12345"}}' "$1" > "$tmp/fx/view.json"
   printf '{"check_runs":[{"name":"test","conclusion":"%s"}]}' "$2" > "$tmp/fx/checks.json"
   printf '{"statuses":%s}' "$3" > "$tmp/fx/status.json"
   echo '[{"bucket":"pass"}]' > "$tmp/fx/prchecks.json"; : > "$tmp/fx/actions.log"
 }
+# labels: added once review succeeded, or with no ai-review gate and nothing pending; never while review is pending
+fixture BLOCKED success '[{"context":"ai-review","state":"pending","description":"Waiting"}]'
+land >/dev/null; nt grep -q 'add-label' "$tmp/fx/actions.log"
+fixture BLOCKED success '[{"context":"ai-review","state":"success","description":"ok"}]'
+land >/dev/null; t grep -q 'pr edit 1 -R o/r --add-label agent-approved' "$tmp/fx/actions.log"
+fixture BLOCKED success '[]'
+land >/dev/null; t grep -q 'add-label agent-approved' "$tmp/fx/actions.log"
+fixture BLOCKED success '[]'; echo '[{"bucket":"pending"}]' > "$tmp/fx/prchecks.json"
+land >/dev/null; nt grep -q 'add-label' "$tmp/fx/actions.log"
+fixture BLOCKED success '[{"context":"ai-review","state":"success","description":"ok"}]'
+sed -i 's/"labels":\[\]/"labels":[{"name":"owner-approved"}]/' "$tmp/fx/view.json"
+land >/dev/null; nt grep -q 'owner-approved' "$tmp/fx/actions.log"
+# wait: settles on a red PR instead of timing out
+fixture CLEAN failure '[]'; echo '[{"context":"ai-review","state":"failure","description":"Reviewer reported unresolved findings"}]' > "$tmp/fx/statuses.json"
+printf '{"headRefOid":"abc"}' > "$tmp/fx/view.json"
+t timeout 20 env PATH="$tmp/prbin:$PATH" FX="$tmp/fx" AGENTOPS_POLL_SECONDS=0 "$tmp/prbin/agentops-pr" wait o/r 1
 fixture UNSTABLE success '[{"context":"ai-review","state":"failure","description":"Reviewer reported unresolved findings"}]'
 t test "$(land; echo "rc=$?")" = "o/r#1 STOP: ai-review findings
 rc=5"

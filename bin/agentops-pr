@@ -19,6 +19,11 @@ cmd="${1:-}"; R="${2:-}"; N="${3:-}"; POLL="${AGENTOPS_POLL_SECONDS:-60}"
 GH_TOKEN=$("$here/agentops-token" coordinator "${R%%/*}") || exit 1
 export GH_TOKEN
 
+pending_checks() {
+  local out; out=$(gh pr checks "$N" -R "$R" --json bucket --jq '[.[]|select(.bucket=="pending")]|length' 2>/dev/null) || true
+  echo "${out:-1}"
+}
+
 ask_review() { [ -n "${AGENTOPS_REVIEW_MENTION:-}" ] && gh pr comment "$N" -R "$R" --body "$AGENTOPS_REVIEW_MENTION" >/dev/null 2>&1; }
 
 pr_wait() {
@@ -26,7 +31,7 @@ pr_wait() {
   while :; do
     H=$(gh pr view "$N" -R "$R" --json headRefOid --jq .headRefOid 2>/dev/null) || { sleep "$POLL"; continue; }
     ai=$(gh api "repos/$R/commits/$H/statuses" --jq '[.[]|select(.context=="ai-review")][0]|"\(.state)|\(.description)"' 2>/dev/null)
-    pend=$(gh pr checks "$N" -R "$R" --json bucket --jq '[.[]|select(.bucket=="pending")]|length' 2>/dev/null || echo 1)
+    pend=$(pending_checks)
     case "$ai" in pending*|*"another commit"*|*"still running"*) ;; *) [ "$pend" = 0 ] && break;; esac
     [ $(( $(date +%s) - start )) -gt 6600 ] && { echo "$R#$N timeout waiting; ai-review=$ai"; exit 2; }
     sleep 90
@@ -38,14 +43,17 @@ pr_wait() {
 pr_land() {
   local max="${1:-90}" end asked="" j state ms sha labels fails st pend
   end=$(( $(date +%s) + max*60 ))
+  local rounds=0
   while [ "$(date +%s)" -lt "$end" ]; do
+    rounds=$((rounds+1)); [ -n "${AGENTOPS_MAX_ROUNDS:-}" ] && [ "$rounds" -gt "$AGENTOPS_MAX_ROUNDS" ] && break
     j=$(gh pr view "$N" -R "$R" --json state,mergeStateStatus,headRefOid,labels 2>/dev/null) || { sleep "$POLL"; continue; }
     state=$(jq -r .state <<<"$j"); ms=$(jq -r .mergeStateStatus <<<"$j"); sha=$(jq -r .headRefOid <<<"$j")
     labels=$(jq -r '[.labels[].name]|join(",")' <<<"$j")
     [ "$state" = MERGED ] && { echo "$R#$N already merged"; exit 0; }
     [ "$state" != OPEN ] && { echo "$R#$N is $state"; exit 2; }
-    fails=$(gh api "repos/$R/commits/$sha/check-runs" --jq '[.check_runs[]|select(.conclusion=="failure" or (.conclusion=="cancelled" and .name!="Evaluate PR governance"))|.name]|join(",")' 2>/dev/null)
-    st=$(gh api "repos/$R/commits/$sha/status" --jq '[.statuses[]|"\(.context)=\(.state)=\(.description)"]|join(" | ")' 2>/dev/null)
+    # Fail closed: if either query fails, decide nothing this round.
+    fails=$(gh api "repos/$R/commits/$sha/check-runs" --jq '[.check_runs[]|select(.conclusion=="failure" or .conclusion=="timed_out" or .conclusion=="startup_failure" or (.conclusion=="cancelled" and .name!="Evaluate PR governance"))|.name]|join(",")' 2>/dev/null) || { sleep "$POLL"; continue; }
+    st=$(gh api "repos/$R/commits/$sha/status" --jq '[.statuses[]|"\(.context)=\(.state)=\(.description)"]|join(" | ")' 2>/dev/null) || { sleep "$POLL"; continue; }
     [ -n "$fails" ] && { echo "$R#$N STOP: failing checks: $fails"; exit 3; }
     grep -q "ai-review=failure=Reviewer reported unresolved findings" <<<"$st" && { echo "$R#$N STOP: ai-review findings"; exit 5; }
     [ "$ms" = DIRTY ] && { echo "$R#$N STOP: merge conflict"; exit 4; }
@@ -53,7 +61,7 @@ pr_land() {
       gh pr update-branch "$N" -R "$R" >/dev/null 2>&1 && sleep 10 && ask_review; asked=""; sleep "$POLL"; continue
     fi
     if grep -q "ai-review=failure=Reviewer evidence covers another commit" <<<"$st" && [ "$asked" != "$sha" ]; then ask_review; asked=$sha; fi
-    pend=$(gh pr checks "$N" -R "$R" --json bucket --jq '[.[]|select(.bucket=="pending")]|length' 2>/dev/null || echo 1)
+    pend=$(pending_checks)
     # Merge only when GitHub reports every requirement met and nothing is still running.
     if [ "$pend" = 0 ] && { [ "$ms" = CLEAN ] || [ "$ms" = HAS_HOOKS ]; }; then
       if gh pr merge "$N" -R "$R" --squash --delete-branch >/dev/null 2>&1; then
