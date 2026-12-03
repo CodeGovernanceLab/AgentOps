@@ -13,6 +13,8 @@ across the owner's repositories without migrating credentials. Read
 
 - `bin/agentops-token` — mints short-lived GitHub App installation tokens; git credential helper.
 - `bin/agentops` — `doctor`, `gh` wrapper, `git-setup`.
+- `bin/agentops-pr` — coordinator: wait for checks, land a green pull request.
+- `bin/agentops-executor` — coordinator: send a task to the executor gate, apply the returned patch.
 - `bootstrap.sh` — prepares a host for its roles, then runs the doctor.
 - `config.example` — the only place host-specific values are described.
 - `docs/` — roles and authority, new-host steps, per-agent setup.

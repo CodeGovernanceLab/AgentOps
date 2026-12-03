@@ -15,3 +15,13 @@ AGENTOPS_COORDINATOR_KEY=~/.config/agent-apps/<coordinator-app>.pem
 
 # workstation only: agents work in clones under this directory.
 AGENTOPS_AGENT_DIR=~/agent-work
+
+# coordinator only: executor gate and records.
+# Use $HOME (not ~) inside the quotes so the key path expands.
+AGENTOPS_EXECUTOR_SSH="ssh -p <port> -i $HOME/.ssh/<executor-key> <user>@<host>"
+AGENTOPS_RECORDS_DIR=~/AgentOpsRecords
+AGENTOPS_REPOS_ROOT=~/repos
+AGENTOPS_JOB_PREFIX=job
+AGENTOPS_EXECUTOR_SLOTS=4
+# Comment that asks the AI reviewer for a fresh review (empty = never comment).
+AGENTOPS_REVIEW_MENTION=

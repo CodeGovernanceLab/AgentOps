@@ -6,7 +6,7 @@ pass=0; failn=0
 t() { if "$@" >/dev/null 2>&1; then pass=$((pass+1)); else echo "FAIL: $*"; failn=$((failn+1)); fi; }
 nt() { if "$@" >/dev/null 2>&1; then echo "FAIL (expected error): $*"; failn=$((failn+1)); else pass=$((pass+1)); fi; }
 
-scripts="bin/agentops bin/agentops-token bootstrap.sh tests/run.sh"
+scripts="bin/agentops bin/agentops-token bin/agentops-pr bin/agentops-executor bootstrap.sh tests/run.sh"
 for s in $scripts; do t bash -n "$s"; done
 if command -v shellcheck >/dev/null; then
   # shellcheck disable=SC2086
@@ -41,6 +41,19 @@ unset GH_TOKEN GITHUB_TOKEN
 t env GH_CONFIG_DIR="$tmp/gh" bin/agentops doctor
 mkdir -p "$tmp/.config/agent-apps" && : > "$tmp/.config/agent-apps/x.pem"
 nt env GH_CONFIG_DIR="$tmp/gh" bin/agentops doctor
+
+# executor wait: gate options go before the destination, terminal state is reported
+cat > "$tmp/fakessh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${0%/*}/fakessh.log"
+echo '{"state":"done"}'
+SH
+chmod +x "$tmp/fakessh"
+printf 'AGENTOPS_EXECUTOR_SSH="%s -p 1 user@gate"\n' "$tmp/fakessh" > "$AGENTOPS_CONFIG"
+t test "$(bin/agentops-executor wait job-1)" = "job-1 done"
+t grep -qx -- '-o BatchMode=yes -o ServerAliveInterval=30 -p 1 user@gate status job-1' "$tmp/fakessh.log"
+nt bin/agentops-executor run missing-task
+nt bin/agentops-pr
 
 # content boundary: no IPv4 addresses or private key material in tracked files
 nt git grep -nE '([0-9]{1,3}\.){3}[0-9]{1,3}' -- ':!tests/run.sh' ':!.github/'

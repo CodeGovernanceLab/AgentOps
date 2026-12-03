@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# Run a task on the executor gate and bring the patch back (coordinator role).
+#
+#   agentops-executor run <task-id> [brief-file] [review-effort]
+#   agentops-executor wait <job-id>      block until the job reaches a terminal state
+#
+# The executor holds no GitHub credentials: it receives a staged clone, runs the coding agent,
+# and returns a diff that is applied to the coordinator's worktree; the coordinator pushes it.
+# Progress lines go to <records>/tasks/INBOX.md. Env: NO_REVIEW=1 skips the executor-side review;
+# REVIEW_ONLY=1, ATTACH_JOB=<job>, PRIORITY=high as before.
+#
+# Config (~/.config/agentops/config):
+#   AGENTOPS_EXECUTOR_SSH="ssh -p <port> -i <key> <user>@<host>"   gate entry command
+#   AGENTOPS_RECORDS_DIR=~/AgentOpsRecords                          clone of the private records repo
+#   AGENTOPS_REPOS_ROOT=~/repos                                     where worktrees live
+#   AGENTOPS_JOB_PREFIX=job   AGENTOPS_EXECUTOR_SLOTS=4
+set -uo pipefail
+conf="${AGENTOPS_CONFIG:-$HOME/.config/agentops/config}"
+# shellcheck source=/dev/null
+[ -r "$conf" ] && . "$conf"
+x() { local p="$1"; echo "${p/#\~/$HOME}"; }
+read -ra G <<<"${AGENTOPS_EXECUTOR_SSH:?set AGENTOPS_EXECUTOR_SSH in $conf}"
+G=("${G[0]}" -o BatchMode=yes -o ServerAliveInterval=30 "${G[@]:1}")
+Q="$(x "${AGENTOPS_RECORDS_DIR:-~/AgentOpsRecords}")/tasks"; INBOX=$Q/INBOX.md
+ROOTS="$(x "${AGENTOPS_REPOS_ROOT:-~/repos}")"; PREFIX="${AGENTOPS_JOB_PREFIX:-job}"
+
+if [ "${1:-}" = wait ]; then
+  J="${2:?job-id}"; fails=0
+  while :; do
+    s=$("${G[@]}" "status $J" 2>/dev/null) || { fails=$((fails+1)); [ $fails -ge 20 ] && { echo "$J gate_unreachable"; exit 2; }; sleep 30; continue; }
+    fails=0; st=$(jq -r '.state // ""' <<<"$s" 2>/dev/null)
+    case "$st" in queued|running) sleep 30;; *) echo "$J $st"; exit 0;; esac
+  done
+fi
+[ "${1:-}" = run ] || { sed -n '2,19p' "$0"; exit 1; }
+shift
+ID=$1; BRIEF=${2:-brief.md}; REFF=${3:-high}
+T=$Q/$ID; B=$T/$BRIEF
+[ -f "$B" ] || { echo "no brief $B" >&2; exit 2; }
+if [ "${EXEC_CHILD:-}" != 1 ]; then
+  envs=(EXEC_CHILD=1 "EXECUTOR_SLOTS=${AGENTOPS_EXECUTOR_SLOTS:-4}" "ATTACH_JOB=${ATTACH_JOB:-}" "REVIEW_ONLY=${REVIEW_ONLY:-}" "PRIORITY=${PRIORITY:-}" "NO_REVIEW=${NO_REVIEW:-}")
+  if command -v systemd-run >/dev/null; then
+    unit="agentops-exec-$ID-$(date +%s)"; set_args=(); for e in "${envs[@]}"; do set_args+=(--setenv="$e"); done
+    systemd-run --user --collect --quiet --unit "$unit" "${set_args[@]}" \
+      --property=StandardOutput=append:"$T/executor.log" --property=StandardError=append:"$T/executor.log" \
+      "$0" run "$@" || exit 1
+    echo "$ID executor run started unit=$unit"
+  else
+    env "${envs[@]}" setsid nohup "$0" run "$@" >>"$T/executor.log" 2>&1 < /dev/null &
+    echo "$ID executor run started pid=$!"
+  fi
+  exit 0
+fi
+note() { echo "- $(date '+%m-%d %H:%M') $ID: $1" >> "$INBOX"; }
+WD=$(grep -m1 '^Working directory:' "$B" | sed -E 's/^Working directory: ([^ ]+).*/\1/')
+[ -d "$WD" ] || { note "executor: working directory missing ($WD)"; exit 2; }
+REPO=$(basename "$WD")
+
+# Up to EXECUTOR_SLOTS concurrent jobs from this coordinator; the gate queues anything beyond its own cap.
+MAX=${EXECUTOR_SLOTS:-4}; [ "${PRIORITY:-}" = high ] && MAX=$((MAX+2)); queued=0
+while :; do
+  for i in $(seq 1 "$MAX"); do exec 9>"$Q/.executor-slot-$i.lock"; flock -n 9 && break 2; done
+  [ "$queued" = 1 ] || { note "executor: queued (all $MAX qvps-side slots busy)"; queued=1; }
+  sleep 30
+done
+
+if [ -n "${ATTACH_JOB:-}" ]; then
+  # Attach to a job already submitted on the executor (runner was lost): collect + review only.
+  JOB=$ATTACH_JOB; N=$(grep -l -x "$JOB" "$T"/job-*/job-id 2>/dev/null | head -1 | sed -E 's#.*/job-([0-9]+)/job-id#\1#')
+  [ -n "$N" ] || { N=$(( $(ls -d "$T"/job-* 2>/dev/null | wc -l) + 1 )); mkdir -p "$T/job-$N"; echo "$JOB" > "$T/job-$N/job-id"; }
+  note "executor: attached to running job $JOB"
+else
+N=$(( $(ls -d "$T"/job-* 2>/dev/null | wc -l) + 1 )); JOB="$PREFIX-$(echo "$ID" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9-\n' '-')-r$N"
+mkdir -p "$T/job-$N"; echo "$JOB" > "$T/job-$N/job-id"
+
+# --- build the upload: a clone of the worktree's branch plus its uncommitted state ---
+STAGE=$(mktemp -d); trap 'rm -rf "$STAGE"' EXIT
+BR=$(git -C "$WD" branch --show-current)
+git clone -q --no-hardlinks --depth 50 --branch "$BR" --single-branch "file://$(git -C "$WD" rev-parse --path-format=absolute --git-common-dir)" "$STAGE/$REPO" \
+  || { note "executor: clone for upload failed"; exit 3; }
+git -C "$STAGE/$REPO" reset -q --hard "$(git -C "$WD" rev-parse HEAD)" 2>/dev/null \
+  || { note "executor: HEAD not reachable in shallow clone"; exit 3; }
+if [ -n "${REVIEW_ONLY:-}" ]; then
+  git -C "$STAGE/$REPO" -c user.name=agentops -c user.email=agentops@localhost commit -qm "agentops-baseline" --allow-empty
+  (cd "$WD" && git diff HEAD --binary) | git -C "$STAGE/$REPO" apply --whitespace=nowarn - 2>/dev/null || true
+  (cd "$WD" && git ls-files -o --exclude-standard -z) | (cd "$WD" && xargs -0 -r cp --parents -t "$STAGE/$REPO")
+else
+(cd "$WD" && git diff HEAD --binary) | git -C "$STAGE/$REPO" apply --index --whitespace=nowarn - 2>/dev/null || true
+(cd "$WD" && git ls-files -o --exclude-standard -z) | (cd "$WD" && xargs -0 -r cp --parents -t "$STAGE/$REPO")
+git -C "$STAGE/$REPO" add -A >/dev/null 2>&1; git -C "$STAGE/$REPO" -c user.name=agentops -c user.email=agentops@localhost commit -qm "agentops-baseline" --allow-empty
+fi
+[ -n "${REVIEW_ONLY:-}" ] && [ -f "$T/report.md" ] && mkdir -p "$STAGE/out" && cp "$T/report.md" "$STAGE/out/report.md"
+cp "$Q/COMMON.md" "$STAGE/COMMON.md"; cp "$B" "$STAGE/BRIEF.md"
+# Ship every existing qvps file the brief references by absolute path (docs, other repos' files) under refs/
+mkdir -p "$STAGE/refs"
+grep -o "$ROOTS/[A-Za-z0-9._/-]*" "$B" | sed 's/[.,:;)]*$//' | sort -u | while read -r f; do
+  [ -f "$f" ] && case "$f" in "$WD"/*) ;; *) mkdir -p "$STAGE/refs$(dirname "$f")" && cp "$f" "$STAGE/refs$f";; esac
+done
+touch "$STAGE/READY"
+tar cf "$STAGE.tar" -C "$STAGE" "$REPO" COMMON.md BRIEF.md refs $( [ -d "$STAGE/out" ] && echo out ) READY || { note "executor: tar failed"; exit 3; }
+
+PROMPT=$(cat <<EOF
+STEP 0 (mandatory): the input arrives asynchronously. Wait until in/READY exists:
+  for i in \$(seq 1 120); do [ -f in/READY ] && break; sleep 5; done
+If it never appears, answer FAIL and stop.
+
+You are working on the repository in in/$REPO (a git repo whose last commit "agentops-baseline" is the starting state).
+Read in/BRIEF.md (the task) and in/COMMON.md (common rules). Wherever they mention the working directory
+$WD, use in/$REPO instead. Any other file under $ROOTS that the brief names is available read-only at in/refs$ROOTS/... (read it; it is the source of truth). Do not create commits. Only write inside this job directory.
+ENVIRONMENT (do this once, before anything else that installs or runs Python):
+  Everything outside this job directory is read-only, including ~/.cache. uv is not installed system-wide.
+  J=\$(pwd); export HOME="\$J/home" XDG_CACHE_HOME="\$J/cache" UV_CACHE_DIR="\$J/cache/uv" PIP_CACHE_DIR="\$J/cache/pip" UV_PYTHON_INSTALL_DIR="\$J/cache/py"
+  mkdir -p "\$HOME" "\$XDG_CACHE_HOME" out && python3 -m venv "\$J/tools" && "\$J/tools/bin/pip" -q install uv && export PATH="\$J/tools/bin:\$PATH"
+  Then use uv inside in/$REPO (e.g. \`uv sync\` / \`uv run python -m pytest\`); keep .venv inside in/$REPO.
+  Network is available for PyPI and GitHub. Budget: the whole job must finish within 50 minutes, so run the
+  test files the brief names rather than the full suite unless the brief requires the full suite.
+Run the tests the brief asks for inside in/$REPO
+and write the report the brief asks for to out/report.md instead of the path named in the brief.
+If the brief says to install another local repository (a $ROOTS/... path), install it from GitHub instead
+when the brief names its branch, or from in/<that repo> if it was uploaded.
+
+FINAL ANSWER format (exactly):
+line 1: PASS or FAIL
+then a fenced block starting with \`\`\`diff containing the full output of:
+  git -C in/$REPO add -A && git -C in/$REPO diff --cached --binary agentops-baseline
+then the full content of out/report.md.
+EOF
+)
+[ -n "${REVIEW_ONLY:-}" ] && PROMPT="Wait until in/READY exists (for i in \$(seq 1 120); do [ -f in/READY ] && break; sleep 5; done). Then copy in/out/report.md to out/report.md if it exists. Do nothing else: do not modify in/. FINAL ANSWER: the single word PASS."
+printf '%s\n' "$PROMPT" | "${G[@]}" "submit $JOB" >/dev/null || { note "executor: submit failed ($JOB)"; exit 4; }
+"${G[@]}" "put $JOB" < "$STAGE.tar" >/dev/null || { note "executor: put failed ($JOB)"; exit 4; }
+rm -f "$STAGE.tar"
+note "executor dispatch started ($BRIEF, job $JOB)"
+
+fi
+wait_job() {
+  local s
+  while :; do
+    s=$("${G[@]}" "status $JOB" 2>/dev/null) || { sleep 60; continue; }
+    echo "$s" | grep -q '"running"\|"queued"' || { echo "$s"; return; }
+    sleep 30
+  done
+}
+st=$(wait_job); state=$(echo "$st" | sed -E 's/.*"state":"([a-z]+)".*/\1/')
+if [ -n "${REVIEW_ONLY:-}" ]; then "${G[@]}" "result $JOB" > "$T/job-$N/noop-result.md" 2>/dev/null; else "${G[@]}" "result $JOB" > "$T/executor-result.md" 2>/dev/null; fi
+first=$(head -1 "$T/executor-result.md" | tr -d '\r')
+# extract the diff block and the report
+if [ -n "${REVIEW_ONLY:-}" ]; then : > "$T/job-$N/changes.diff"; else
+awk '/^`{3,}diff/{f=1;next} f&&/^`{3,}[[:space:]]*$/{exit} f' "$T/executor-result.md" > "$T/job-$N/changes.diff"; fi
+[ -f "$T/report.md" ] && cp "$T/report.md" "$T/report.prev-$N.md"
+[ -n "${REVIEW_ONLY:-}" ] || awk 'BEGIN{d=0} /^`{3,}diff/{d=1;next} d==1&&/^`{3,}[[:space:]]*$/{d=2;next} d==2' "$T/executor-result.md" > "$T/report.md"
+[ -n "${REVIEW_ONLY:-}" ] || [ -s "$T/report.md" ] || cp "$T/executor-result.md" "$T/report.md"  # report written inside the diff fence
+applied=no
+if [ -s "$T/job-$N/changes.diff" ]; then
+  if git -C "$WD" apply --check --whitespace=nowarn "$T/job-$N/changes.diff" 2>/dev/null; then
+    git -C "$WD" apply --whitespace=nowarn "$T/job-$N/changes.diff" && applied=yes
+  else
+    applied="conflict"
+  fi
+fi
+note "executor dispatch done: state=$state verdict=$first diff_applied=$applied (job $JOB)"
+[ "$state" = done ] && [ -s "$T/report.md" ] || { note "no report.md; review skipped, needs a look"; exit 0; }
+[ "${NO_REVIEW:-}" = 1 ] && { note "done; Codex review skipped (NO_REVIEW), coordinator reviews"; exit 0; }
+
+REV="Read-only review. Brief: in/BRIEF.md (+ in/COMMON.md). Executor report: out/report.md. Inspect the changes in in/$REPO against commit agentops-baseline (git -C in/$REPO diff agentops-baseline) against the brief's acceptance criteria and forbidden list. Report ONLY concrete defects against the brief's goal and acceptance criteria that you can demonstrate (reproduction or exact code path): wrong behaviour, safety violations (order paths, fail-open guards, leaked infra values), or tests that do not test what they claim. Do NOT propose new features, extra abstractions, generalisations, hypothetical edge cases outside the brief, style changes, or scope beyond the brief; list such ideas, if any, in one final 'Optional (not required)' line. Severity: blocker = unsafe or goal not met; major = real bug in scope; minor = small real defect. Max 8 findings. Output a findings list, each with severity (blocker/major/minor/nit), file:line, and evidence. Do not modify files. Reasoning effort: $REFF."
+case "$BRIEF" in brief-rework*) REV="$REV This is a RE-REVIEW after rework: check only (a) that each accepted finding in in/BRIEF.md is fixed and (b) that the rework diff itself introduces no new in-scope defect. Do not raise new findings on code the rework did not change.";; esac
+printf '%s\n' "$REV" | "${G[@]}" "review $JOB" >/dev/null || { note "executor: review submit failed"; exit 5; }
+st=$(wait_job); "${G[@]}" "result $JOB" > "$T/review.md" 2>/dev/null
+cp "$T/review.md" "$T/job-$N/review.md" 2>/dev/null; [ -f "$T/report.md" ] && cp "$T/report.md" "$T/job-$N/report.md"
+note "review done: job $JOB -> tasks/$ID/job-$N/review.md, waiting for acceptance"

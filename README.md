@@ -34,6 +34,8 @@ Agent-specific setup: [docs/agents.md](docs/agents.md).
 agentops gh builder pr create -R <owner>/<repo> ...
 agentops gh coordinator pr merge 12 -R <owner>/<repo> --squash
 agentops doctor
+agentops-pr land <owner>/<repo> 12              # coordinator: merge once green
+agentops-executor run <task-id> [brief.md]       # coordinator: run a task on the executor
 ```
 
 ## Contributing
