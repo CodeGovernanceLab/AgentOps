@@ -97,7 +97,8 @@ grep -o "$ROOTS/[A-Za-z0-9._/-]*" "$B" | sed 's/[.,:;)]*$//' | sort -u | while r
   [ -f "$f" ] && case "$f" in "$WD"/*) ;; *) mkdir -p "$STAGE/refs$(dirname "$f")" && cp "$f" "$STAGE/refs$f";; esac
 done
 touch "$STAGE/READY"
-tar cf "$STAGE.tar" -C "$STAGE" "$REPO" COMMON.md BRIEF.md refs $( [ -d "$STAGE/out" ] && echo out ) READY || { note "executor: tar failed"; exit 3; }
+parts=("$REPO" COMMON.md BRIEF.md refs); [ -d "$STAGE/out" ] && parts+=(out); parts+=(READY)
+tar cf "$STAGE.tar" -C "$STAGE" "${parts[@]}" || { note "executor: tar failed"; exit 3; }
 
 PROMPT=$(cat <<EOF
 STEP 0 (mandatory): the input arrives asynchronously. Wait until in/READY exists:
@@ -159,7 +160,7 @@ if [ -s "$T/job-$N/changes.diff" ]; then
   fi
 fi
 note "executor dispatch done: state=$state verdict=$first diff_applied=$applied (job $JOB)"
-[ "$state" = done ] && [ -s "$T/report.md" ] || { note "no report.md; review skipped, needs a look"; exit 0; }
+[ "$state" = "done" ] && [ -s "$T/report.md" ] || { note "no report.md; review skipped, needs a look"; exit 0; }
 [ "${NO_REVIEW:-}" = 1 ] && { note "done; Codex review skipped (NO_REVIEW), coordinator reviews"; exit 0; }
 
 REV="Read-only review. Brief: in/BRIEF.md (+ in/COMMON.md). Executor report: out/report.md. Inspect the changes in in/$REPO against commit agentops-baseline (git -C in/$REPO diff agentops-baseline) against the brief's acceptance criteria and forbidden list. Report ONLY concrete defects against the brief's goal and acceptance criteria that you can demonstrate (reproduction or exact code path): wrong behaviour, safety violations (order paths, fail-open guards, leaked infra values), or tests that do not test what they claim. Do NOT propose new features, extra abstractions, generalisations, hypothetical edge cases outside the brief, style changes, or scope beyond the brief; list such ideas, if any, in one final 'Optional (not required)' line. Severity: blocker = unsafe or goal not met; major = real bug in scope; minor = small real defect. Max 8 findings. Output a findings list, each with severity (blocker/major/minor/nit), file:line, and evidence. Do not modify files. Reasoning effort: $REFF."
