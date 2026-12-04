@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Coordinator evaluator: merge green pull requests opened by the Builder App.
+#
+#   agentops-autoland                         reconcile pass over AGENTOPS_OWNERS
+#   agentops-autoland <owner/repo> <n|sha>    evaluate one pull request (event-driven)
+#   AGENTOPS_DRY_RUN=1 agentops-autoland ...  report only
+#
+# Each call evaluates once and exits; it never waits. A PR is acted on only when it was opened
+# by the Builder App, is not a draft, and every check has finished without failure. Repositories
+# with governance/merge_gate.py on the default branch merge through that trusted copy; others go
+# through one `agentops-pr land` round (agent-approved only after ai-review success). A label
+# added now is merged by the next event or pass. Repositories in AGENTOPS_AUTOLAND_EXCLUDE
+# (merge = deploy) are skipped. Outcomes go to the records inbox when present, else stdout.
+set -uo pipefail
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+conf="${AGENTOPS_CONFIG:-$HOME/.config/agentops/config}"
+# shellcheck source=/dev/null
+[ -r "$conf" ] && . "$conf"
+x() { local p="$1"; echo "${p/#\~/$HOME}"; }
+builder="${AGENTOPS_BUILDER_LOGIN:-app/cgl-agent-builder}"
+inbox=""; [ -n "${AGENTOPS_RECORDS_DIR:-}" ] && [ -d "$(x "$AGENTOPS_RECORDS_DIR")/tasks" ] && inbox="$(x "$AGENTOPS_RECORDS_DIR")/tasks/INBOX.md"
+work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
+
+note() {
+  echo "$*"
+  [ -n "$inbox" ] && echo "- $(date '+%m-%d %H:%M') autoland: $*" >> "$inbox"
+  [ -n "${GITHUB_STEP_SUMMARY:-}" ] && echo "- $*" >> "$GITHUB_STEP_SUMMARY"
+  return 0
+}
+excluded() { case " ${AGENTOPS_AUTOLAND_EXCLUDE:-} " in *" $1 "*) return 0;; esac; return 1; }
+use_owner() { GH_TOKEN=$("$here/agentops-token" coordinator "$1") || { note "$1: no coordinator token"; return 1; }; export GH_TOKEN; }
+
+evaluate() {
+  local repo="$1" n="$2" info author draft checks out res
+  excluded "$repo" && return
+  info=$(gh pr view "$n" -R "$repo" --json author,isDraft,state --jq '"\(.author.login)|\(.isDraft)|\(.state)"' 2>/dev/null) || return
+  IFS='|' read -r author draft state <<<"$info"
+  [ "$state" = OPEN ] && [ "$draft" = false ] && [ "app/$author" = "$builder" -o "$author" = "$builder" ] || return
+  checks=$(gh pr checks "$n" -R "$repo" --json bucket --jq '[.[]|.bucket]|join(",")' 2>/dev/null) || true
+  case ",$checks," in ,,|*,pending,*) return ;; *,fail,*|*,cancel,*) note "$repo#$n has failing checks (left for a human)"; return ;; esac
+  [ -n "${AGENTOPS_DRY_RUN:-}" ] && { note "would land $repo#$n"; return; }
+  if gh api "repos/$repo/contents/governance/merge_gate.py" --jq .content 2>/dev/null | base64 -d > "$work/gate.py" && [ -s "$work/gate.py" ]; then
+    out=$(python3 "$work/gate.py" --repo "$repo" --pr "$n" --dry-run 2>&1)
+    if grep -q '"verdict": "pass"' <<<"$out"; then
+      if python3 "$work/gate.py" --repo "$repo" --pr "$n" >/dev/null 2>&1; then note "$repo#$n merged by gate"; else note "$repo#$n gate merge failed"; fi
+    elif grep -q 'need a live owner-approved or agent-approved label' <<<"$out" && ! grep -qiE 'AI review|receipt|unresolved' <<<"$out"; then
+      gh pr edit "$n" -R "$repo" --add-label agent-approved >/dev/null 2>&1 && note "$repo#$n labeled agent-approved"
+    fi
+  else
+    res=$(AGENTOPS_POLL_SECONDS=0 AGENTOPS_MAX_ROUNDS=1 "$here/agentops-pr" land "$repo" "$n" 1 2>/dev/null)
+    case "$res" in *merged*|*STOP*) note "$res" ;; esac
+  fi
+}
+
+if [ $# -ge 2 ]; then
+  repo="$1"; ref="$2"
+  [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "invalid repo" >&2; exit 2; }
+  use_owner "${repo%%/*}" || exit 1
+  if [[ "$ref" =~ ^[0-9]+$ ]]; then evaluate "$repo" "$ref"
+  elif [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+    for n in $(gh api "repos/$repo/commits/$ref/pulls" --jq '.[]|select(.state=="open")|.number' 2>/dev/null); do evaluate "$repo" "$n"; done
+  else echo "invalid ref" >&2; exit 2; fi
+  exit 0
+fi
+
+for owner in ${AGENTOPS_OWNERS:-}; do
+  use_owner "$owner" || continue
+  prs=$(gh api -X GET search/issues -f q="is:pr is:open draft:false user:$owner author:$builder" \
+        --jq '.items[]|"\(.repository_url|sub(".*/repos/";""))\t\(.number)"' 2>/dev/null) || { note "$owner: search failed"; continue; }
+  while IFS=$'\t' read -r repo n; do [ -n "$repo" ] && evaluate "$repo" "$n"; done <<<"$prs"
+done
+
+exit 0

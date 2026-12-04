@@ -22,6 +22,22 @@ Merge gates verify who added `agent-approved` (Coordinator) and
 - Coordinator: merge once every required check is green and the repository's
   merge path is satisfied, then continue the follow-on wiring.
 
+## Automatic merging
+
+The Coordinator role does not run on any development host. The `Autoland`
+workflow in this repository holds the Coordinator key in the `coordinator`
+environment (main branch only) and runs `bin/agentops-autoland`:
+
+- per pull request, when the webhook router dispatches an event (checks
+  finished, review status changed, label added); and
+- as a reconcile pass on a schedule, for missed events.
+
+Each run evaluates once and exits. It merges pull requests authored by the
+Builder App once every check has finished without failure and the repository's
+gate agrees (the trusted `governance/merge_gate.py` where present, otherwise
+`agentops-pr land`). Repositories where a merge deploys are excluded in the
+workflow and stay with the owner.
+
 ## What stays with the owner
 
 - Deploys and anything where a merge triggers a deploy (check the repository's

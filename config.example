@@ -25,3 +25,6 @@ AGENTOPS_JOB_PREFIX=job
 AGENTOPS_EXECUTOR_SLOTS=4
 # Comment that asks the AI reviewer for a fresh review (empty = never comment).
 AGENTOPS_REVIEW_MENTION=
+
+# coordinator only: repositories autoland never merges (merge = deploy, needs the owner).
+AGENTOPS_AUTOLAND_EXCLUDE="<owner>/<repo>"
