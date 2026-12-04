@@ -13,7 +13,7 @@ over without copying credentials around.
 | workstation | interactive agents next to the owner | Builder App, inside the agent directory | Builder key for this host |
 | owner | approvals, settings, secrets, deploys | personal account | personal login |
 
-Details and authority limits: [docs/roles.md](docs/roles.md).
+Design: [docs/design.md](docs/design.md). Details and authority limits: [docs/roles.md](docs/roles.md).
 
 ## Quick start
 
