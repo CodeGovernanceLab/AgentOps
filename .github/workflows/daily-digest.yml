@@ -1,0 +1,54 @@
+name: Daily exception digest
+
+on:
+  schedule:
+    - cron: "0 1 * * *"
+  workflow_dispatch:
+    inputs:
+      stalled_hours:
+        description: "Flag open PRs untouched for more than this many hours"
+        required: false
+        default: "24"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  digest:
+    name: Daily digest
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: coordinator
+    env:
+      AGENTOPS_OWNERS: ${{ vars.AGENTOPS_OWNERS }}
+      AGENTOPS_OWNER_LOGIN: ${{ vars.AGENTOPS_OWNER_LOGIN }}
+      AGENTOPS_COORDINATOR_APP_ID: ${{ vars.AGENTOPS_COORDINATOR_APP_ID }}
+      AGENTOPS_STALLED_HOURS: ${{ inputs.stalled_hours || '24' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure coordinator identity
+        env:
+          COORDINATOR_PRIVATE_KEY: ${{ secrets.COORDINATOR_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          for v in AGENTOPS_OWNERS AGENTOPS_COORDINATOR_APP_ID COORDINATOR_PRIVATE_KEY; do
+            [ -n "${!v}" ] || { echo "$v is not configured"; exit 1; }
+          done
+          dir="$RUNNER_TEMP/agentops"; mkdir -p "$dir"; chmod 700 "$dir"
+          ( umask 077
+            printf '%s\n' "$COORDINATOR_PRIVATE_KEY" > "$dir/coordinator.pem"
+            {
+              echo "AGENTOPS_OWNERS=\"$AGENTOPS_OWNERS\""
+              echo "AGENTOPS_COORDINATOR_APP_ID=$AGENTOPS_COORDINATOR_APP_ID"
+              echo "AGENTOPS_COORDINATOR_KEY=$dir/coordinator.pem"
+              echo "AGENTOPS_OWNER_LOGIN=$AGENTOPS_OWNER_LOGIN"
+            } > "$dir/config" )
+          echo "AGENTOPS_CONFIG=$dir/config" >> "$GITHUB_ENV"
+      - name: Generate exception digest
+        run: |
+          set -euo pipefail
+          python3 bin/agentops-digest
