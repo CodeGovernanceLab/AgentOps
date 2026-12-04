@@ -14,7 +14,7 @@ over without copying credentials around.
 | reviewer | AI review receipts | the reviewer Apps | their own keys |
 | owner | approvals, settings, secrets, deploys | personal account | personal login |
 
-Details and authority limits: [docs/roles.md](docs/roles.md).
+Development flow: [docs/workflow.md](docs/workflow.md). Details and authority limits: [docs/roles.md](docs/roles.md).
 
 ## Quick start
 

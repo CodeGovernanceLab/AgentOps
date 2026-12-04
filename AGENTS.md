@@ -17,7 +17,7 @@ across the owner's repositories without migrating credentials. Read
 - `bin/agentops-executor` — coordinator: send a task to the executor gate, apply the returned patch.
 - `bootstrap.sh` — prepares a host for its roles, then runs the doctor.
 - `config.example` — the only place host-specific values are described.
-- `docs/` — roles and authority, new-host steps, per-agent setup.
+- `docs/` — development workflow, roles and authority, router setup, new-host steps, per-agent setup.
 - `tests/run.sh` — offline tests; CI runs them with shellcheck.
 
 ## Local checks
