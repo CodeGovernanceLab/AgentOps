@@ -255,9 +255,11 @@ class Coordinator:
     # ---- evaluation -----------------------------------------------------
     def checks(self, gh, repo, sha):
         runs = gh.pages(f"/repos/{repo}/commits/{sha}/check-runs", "check_runs")
-        statuses = (gh.get(f"/repos/{repo}/commits/{sha}/status") or {}).get("statuses", [])
+        # The combined /status endpoint omits creators; the list endpoint has them, newest first.
         out = {}
-        for s in statuses:
+        for s in gh.pages(f"/repos/{repo}/commits/{sha}/statuses"):
+            if s["context"] in out:
+                continue
             if s["context"] in GOVERNANCE_CONTEXTS and (s.get("creator") or {}).get("login") != self.status_creator:
                 continue  # governance signals count only from the workflow identity
             out[s["context"]] = s
@@ -523,6 +525,8 @@ class Coordinator:
                 self.act(gh, "DELETE", f"/repos/{repo}/git/refs/heads/{urllib.parse.quote(pr['head']['ref'], safe='/')}")
             st["merged"] = sha
             return self.say(repo, n, f"merged {((data or {}).get('sha') or sha)[:8]}")
+        if status == 405:  # requirements not met yet (checks, labels, rules): wait, escalate only by time
+            return self.waiting(gh, repo, n, labels, cid, st, pol, "GitHub reports merge requirements not met (405)")
         refusals = st.setdefault("refusals", {})
         refusals[sha] = refusals.get(sha, 0) + 1
         if refusals[sha] >= 3:

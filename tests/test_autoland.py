@@ -72,7 +72,7 @@ def routes(pull, runs=(), statuses=(), comments=CLEAN, policy=None, private=Fals
         comments = [receipt()]
     r = {f"/repos/{REPO}/pulls/1": pull,
          f"/repos/{REPO}/commits/{SHA}/check-runs": {"check_runs": list(runs)},
-         f"/repos/{REPO}/commits/{SHA}/status": {"statuses": list(statuses)},
+         f"/repos/{REPO}/commits/{SHA}/statuses": list(statuses),
          f"/repos/{REPO}/issues/1/comments": list(comments)}
     if policy is not None:
         r[f"/repos/{REPO}/contents/{'governance' if private else '.github/governance'}/policy.json"] = b64(policy)
@@ -241,6 +241,16 @@ class AutolandTests(unittest.TestCase):
                            token_fn=lambda role, o: role, client=lambda tok: {"coordinator": fake, "ci": ci}[tok],
                            out=lambda *_: None)
         self.assertIn("rerun", c.evaluate(REPO, 1))
+
+    def test_unmet_requirements_wait_instead_of_counting_refusals(self):
+        r = routes(pr(), [ok_run], [risk_ok])
+        r["merge_status"] = 405
+        self.assertEqual(run(r)[2], "wait")
+
+    def test_newest_status_per_context_wins(self):
+        old_fail = dict(risk_ok, state="failure", description="R2: needs owner-approved or agent-approved")
+        # list endpoint is newest first: success (new) then failure (old)
+        self.assertTrue(run(routes(pr(), [ok_run], [risk_ok, old_fail]))[2].startswith("merged"))
 
     def test_behind_branch_is_updated(self):
         _, fake, res = run(routes(pr(mergeable_state="behind"), [ok_run], [ai_ok]))
