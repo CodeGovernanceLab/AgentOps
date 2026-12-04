@@ -57,9 +57,12 @@ opened ──> checks + review ──> green ───────────�
 - At session start every agent runs `agentops tasks`, which lists PRs labelled
   `agent:needs-fix` that it owns, and claims one with `agentops claim <pr>`
   (a claim comment with a lease expiry).
-- If the owner host does not claim within the repository's `lease_hours`, any
-  development host may claim it. An always-on development host therefore
-  picks up abandoned work, as a developer, without merge rights.
+- If the owner agent does not claim within the repository's `lease_hours`, the
+  PR becomes claimable by any developer agent on any host. No host or agent
+  product is designated as a fallback; `agentops tasks` shows claimable work to
+  whichever agent runs next.
+- If nobody claims it before `stuck.max_hours`, it becomes `needs-human`, like
+  any other PR that stops making progress.
 
 ## Progress instead of round limits
 
