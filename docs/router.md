@@ -18,7 +18,9 @@ Autoland schedule (hourly) --> reconcile pass for missed events
    `needs-human`), `AGENTOPS_COORDINATOR_APP_ID`, `AGENTOPS_CI_APP_ID`,
    `AGENTOPS_BUILDER_LOGIN` (Builder App bot login),
    `AGENTOPS_POLICY_OVERRIDES` (JSON, for example repositories whose merge
-   deploys), `AGENTOPS_REVIEWER_LOGINS` (space separated reviewer bot logins;
+   deploys), `AGENTOPS_AUTHORS` (space separated PR authors Autoland acts for;
+   default: the Builder bot; add a user login to include PRs that agents opened
+   under that account), `AGENTOPS_REVIEWER_LOGINS` (space separated reviewer bot logins;
    required: without it no review counts and PRs wait), and optionally
    `AGENTOPS_COORDINATOR_LOGIN`.
 3. **`coordinator` environment** (deployment branch `main` only): secrets

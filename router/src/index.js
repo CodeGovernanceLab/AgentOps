@@ -27,7 +27,8 @@ export function targets(event, p, builderLogin, allowedOwners = "") {
   const owners = allowedOwners.split(/[\s,]+/).filter(Boolean).map((o) => o.toLowerCase());
   // Fail closed: without an allowlist nothing is dispatched.
   if (!owners.includes(repo.split("/")[0].toLowerCase())) return [];
-  const fromBuilder = (pr) => Boolean(builderLogin) && pr?.user?.login === builderLogin;
+  const authors = String(builderLogin || "").split(/[\s,]+/).filter(Boolean);
+  const fromBuilder = (pr) => authors.includes(pr?.user?.login);
   switch (event) {
     case "pull_request":
       if (!["opened", "reopened", "ready_for_review", "labeled", "unlabeled"].includes(p.action)) return [];

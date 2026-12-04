@@ -115,6 +115,14 @@ class AutolandTests(unittest.TestCase):
         self.assertEqual(run(routes(pr(user={"login": "cgl-agent-builder[bot]", "type": "User"}), [ok_run], [ai_ok]))[2], "skip")
         self.assertEqual(run(routes(pr(base={"ref": "release", "repo": {"default_branch": "main"}}), [ok_run], [ai_ok]))[2], "skip")
 
+    def test_configured_user_author_is_handled(self):
+        user_pr = pr(user={"login": "boss", "type": "User"})
+        self.assertEqual(run(routes(user_pr, [ok_run], [risk_ok]))[2], "skip")
+        cfg = {"AGENTOPS_AUTHORS": "cgl-agent-builder[bot] boss"}
+        self.assertTrue(run(routes(user_pr, [ok_run], [risk_ok]), cfg)[2].startswith("merged"))
+        bot_named_boss = pr(user={"login": "boss", "type": "Bot"})
+        self.assertEqual(run(routes(bot_named_boss, [ok_run], [risk_ok]), cfg)[2], "skip")
+
     def test_ai_review_status_alone_is_not_review_evidence(self):
         # A workflow can post any status as github-actions[bot]; only reviewer receipts count.
         self.assertEqual(run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[]))[2], "wait")
