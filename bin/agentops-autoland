@@ -323,10 +323,12 @@ class Coordinator:
         if st.get("waiting_head") != sha:
             st["waiting_head"], st["waiting_since"] = sha, iso(now())
             self.save_state(gh, repo, n, cid, st, f"waiting: {what}")
+            self.say(repo, n, f"waiting: {what}")
             return "wait"
         limit = timedelta(hours=float(pol["stuck"].get("max_hours", 72)))
         if now() - parse_iso(st["waiting_since"]) > limit:
             return self.escalate(gh, repo, n, labels, cid, st, f"waiting too long: {what}")
+        self.say(repo, n, f"waiting: {what}")
         return "wait"
 
     def evaluate(self, repo: str, n: int) -> str:
