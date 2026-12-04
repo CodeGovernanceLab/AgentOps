@@ -323,10 +323,12 @@ class Coordinator:
         if st.get("waiting_head") != sha:
             st["waiting_head"], st["waiting_since"] = sha, iso(now())
             self.save_state(gh, repo, n, cid, st, f"waiting: {what}")
+            self.say(repo, n, f"waiting: {what}")
             return "wait"
         limit = timedelta(hours=float(pol["stuck"].get("max_hours", 72)))
         if now() - parse_iso(st["waiting_since"]) > limit:
             return self.escalate(gh, repo, n, labels, cid, st, f"waiting too long: {what}")
+        self.say(repo, n, f"waiting: {what}")
         return "wait"
 
     def evaluate(self, repo: str, n: int) -> str:
@@ -376,9 +378,21 @@ class Coordinator:
         # Infrastructure flakes: rerun, counted per head so a real failure is not rerun forever.
         logs = {r["id"]: self.job_log(gh, repo, r) for r in failed}
         errors = {k: v[0] for k, v in logs.items()}
+        # Checks that also fail on the default branch are not this PR's fault.
+        if failed:
+            base_runs, _ = self.checks(gh, repo, pr["base"]["ref"])
+            broken = {r["name"] for r in base_runs if r.get("conclusion") in FAILED - {"cancelled"}}
+            mine = [r for r in failed if r["name"] not in broken or r.get("conclusion") == "cancelled"]
+            if len(mine) < len(failed):
+                inherited = sorted({r["name"] for r in failed} - {r["name"] for r in mine})
+                if not mine and not failed_ctx:
+                    return self.escalate(gh, repo, n, labels, cid, st,
+                                         "the default branch already fails: " + ", ".join(inherited))
+                failed = mine
         if failed and not failed_ctx:
             reruns = st.get("reruns", {}).get(sha, 0)
-            if all(v[1] for v in logs.values()) and reruns < pol["max_flake_reruns"]:
+            retry = all(v[1] or r.get("conclusion") == "cancelled" for r in failed for v in [logs[r["id"]]])
+            if retry and reruns < pol["max_flake_reruns"]:
                 ci = self.api(repo.split("/")[0], "ci")
                 if ci is not None:
                     ok = [self.act(ci, "POST", f"/repos/{repo}/actions/jobs/{r['id']}/rerun")[0] < 300

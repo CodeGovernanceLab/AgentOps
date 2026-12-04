@@ -54,7 +54,7 @@ jobs:
           CI_PRIVATE_KEY: ${{ secrets.CI_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          for v in AGENTOPS_OWNERS AGENTOPS_OWNER_LOGIN AGENTOPS_COORDINATOR_APP_ID COORDINATOR_PRIVATE_KEY; do
+          for v in AGENTOPS_OWNERS AGENTOPS_OWNER_LOGIN AGENTOPS_COORDINATOR_APP_ID AGENTOPS_REVIEWER_LOGINS COORDINATOR_PRIVATE_KEY; do
             [ -n "${!v}" ] || { echo "$v is not configured (repository variable or coordinator environment secret)"; exit 1; }
           done
           dir="$RUNNER_TEMP/agentops"; mkdir -p "$dir"; chmod 700 "$dir"

@@ -114,8 +114,13 @@ def main(argv):
             print(f"{owner}: no builder token")
             continue
         gh = al.GitHub(tok)
-        q = f'is:pr is:open user:{owner} author:app/{builder} label:"agent:needs-fix"'
-        for item in gh.pages(f"/search/issues?q={urllib.parse.quote(q)}", "items"):
+        authors = cfg.get("AGENTOPS_AUTHORS", "").split() or [f"{builder}[bot]"]
+        items = []
+        for author in authors:
+            who = f"app/{author[:-5]}" if author.endswith("[bot]") else author
+            q = f'is:pr is:open user:{owner} author:{who} label:"agent:needs-fix"'
+            items += gh.pages(f"/search/issues?q={urllib.parse.quote(q)}", "items")
+        for item in items:
             repo = item["repository_url"].split("/repos/")[1]
             comments = gh.pages(f"/repos/{repo}/issues/{item['number']}/comments")
             status, _ = classify(me, item, comments, builder, coordinator)

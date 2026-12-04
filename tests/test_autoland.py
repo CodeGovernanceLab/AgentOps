@@ -226,6 +226,22 @@ class AutolandTests(unittest.TestCase):
         self.assertIn("rerun", c.evaluate(REPO, 1))
         self.assertIn(("POST", f"/repos/{REPO}/actions/jobs/2/rerun", None), ci.writes)
 
+    def test_failure_already_on_default_branch_is_not_the_authors(self):
+        base = {f"/repos/{REPO}/commits/main/check-runs": {"check_runs": [bad_run]}}
+        res = run(routes(pr(), [bad_run], [risk_ok], extra=base))[2]
+        self.assertIn("default branch already fails", res)
+
+    def test_cancelled_check_is_rerun_not_sent_to_the_author(self):
+        cancelled = dict(bad_run, conclusion="cancelled", output={})
+        ci = Fake({})
+        fake = Fake(routes(pr(), [cancelled], [risk_ok]))
+        fake.call = (lambda orig: lambda m, p, body=None, accept=None: (200, "")
+                     if p.endswith("/logs") else orig(m, p, body, accept))(fake.call)
+        c = al.Coordinator({"AGENTOPS_OWNERS": "acme", "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]"},
+                           token_fn=lambda role, o: role, client=lambda tok: {"coordinator": fake, "ci": ci}[tok],
+                           out=lambda *_: None)
+        self.assertIn("rerun", c.evaluate(REPO, 1))
+
     def test_behind_branch_is_updated(self):
         _, fake, res = run(routes(pr(mergeable_state="behind"), [ok_run], [ai_ok]))
         self.assertIn("updated", res)
