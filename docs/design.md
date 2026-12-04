@@ -116,8 +116,10 @@ Agents cannot start workflows (both Apps have `actions: read`), so deploy
 workflows stay out of their reach. Verification workflows that need a manual
 start (screenshots, visual checks, long suites) are listed per repository in
 `autoland.agent_dispatch`. An agent adds the label `agentops:run/<file>.yml` to
-its PR; Autoland removes the label and, if the file is listed, starts it on the
-PR branch with the CI App (input `pr` when the workflow accepts it). Results
+its PR; Autoland removes the label and, if the file is listed, starts the
+default-branch version of that workflow with the CI App and input `pr`, so a PR
+cannot change what runs. Listed workflows must accept `pr` and check out that
+pull request themselves. Results
 come back as checks and artifacts, which the Builder App can read.
 
 Verification must not need real accounts or personal data: workflows render
@@ -146,12 +148,20 @@ repositories. Production checks that need real credentials stay with the owner.
   files.
 - Review gating uses head-bound receipts; GitHub conversation resolution is not
   required, so agents never resolve review threads to pass a gate.
-- Signals are trusted by author, not by name: review receipts only from reviewer
-  App bots (`AGENTOPS_REVIEWER_LOGINS`, default `*-reviewer[bot]`), governance
-  statuses only from the workflow identity, state and claim comments only from
-  the Coordinator and Builder bot accounts. A PR without review evidence waits
-  and escalates after `stuck.max_hours`; it is never treated as reviewed.
-- Only PRs that target the default branch are merged.
+- Review evidence is the reviewer receipt comment from a listed reviewer bot
+  (`AGENTOPS_REVIEWER_LOGINS`; empty means nothing counts). Commit statuses such
+  as `ai-review` are not evidence for Autoland, because any workflow can post
+  them as `github-actions[bot]`. Unresolved findings that cannot be parsed block.
+- A PR without review evidence waits and escalates after `stuck.max_hours`; it is
+  never treated as reviewed, and only the owner overrides can drop the review
+  requirement.
+- Changes to governance files (`.github/governance/`, `governance/policy.json`,
+  `governance/merge_gate.py`, `CODEOWNERS`) always go to the owner.
+- State comments count only from the Coordinator bot account. Claims are posted
+  by the Builder bot and coordinate cooperating agents; they are not a security
+  boundary.
+- Only PRs that target the default branch are merged. GitHub API errors leave
+  the PR undecided; they never read as "no checks".
 
 ## Owner steps (once)
 

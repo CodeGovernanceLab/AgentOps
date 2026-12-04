@@ -2,12 +2,13 @@
 """Developer side of the fix loop (see docs/design.md).
 
   agentops-tasks                 list Builder PRs labelled agent:needs-fix: mine, claimable, claimed
-  agentops-tasks claim <repo> <n> [hours]   claim one for this agent (default: the PR's lease)
+  agentops-tasks claim <repo> <n> [hours]   claim one for this agent (default 4 hours)
 
 This agent is AGENTOPS_AGENT (for example "cursor@laptop"); PR bodies name their
 owner agent with a line "Agent: <tool>@<host>". A PR is yours if it names you;
 anyone may claim it once its lease (set by the Coordinator) has expired and no
-other claim is active.
+other claim is active. Claims coordinate cooperating agents; they are not a
+security boundary (merging is decided only by the Coordinator).
 """
 from __future__ import annotations
 
@@ -40,11 +41,11 @@ def active_claim(comments, builder):
         if al.is_bot(c.get("user") or {}, builder) and body.startswith(CLAIM_MARK):
             try:
                 claim = json.loads(body[len(CLAIM_MARK):body.index(" -->")])
-            except ValueError:
-                continue
-            if al.parse_iso(claim["until"]) > al.now():
-                return claim
-            return None
+                active = al.parse_iso(claim["until"]) > al.now()
+                str(claim["agent"])
+            except (ValueError, KeyError, TypeError):
+                continue  # ignore malformed claims, look at older ones
+            return claim if active else None
     return None
 
 
@@ -55,7 +56,7 @@ def coordinator_state(comments, coordinator):
             try:
                 return json.loads(body[len(al.STATE_MARK):body.index(" -->")])
             except ValueError:
-                return {}
+                continue  # fall back to the previous valid state
     return {}
 
 
@@ -67,7 +68,11 @@ def classify(me, item, comments, builder, coordinator):
     if owner_agent == me:
         return "mine", None
     lease = coordinator_state(comments, coordinator).get("lease_until")
-    if not owner_agent or (lease and al.parse_iso(lease) <= al.now()):
+    try:
+        expired = bool(lease) and al.parse_iso(lease) <= al.now()
+    except (ValueError, TypeError):
+        expired = True
+    if not owner_agent or expired:
         return "claimable", None
     return f"reserved for {owner_agent} until {lease or '?'}", None
 
@@ -82,6 +87,8 @@ def main(argv):
         raise SystemExit("set AGENTOPS_AGENT (for example cursor@laptop) in the config")
 
     if argv[:1] == ["claim"]:
+        if len(argv) < 3 or not argv[2].isdigit() or "/" not in argv[1]:
+            raise SystemExit("usage: agentops-tasks claim <owner/repo> <pr-number> [hours]")
         repo, n = argv[1], int(argv[2])
         tok = al.mint("builder", repo.split("/")[0])
         if not tok:

@@ -41,6 +41,8 @@ FLAKE_RE = re.compile(
     r"HTTP (?:502|503|504)|received a shutdown signal|Connection reset by peer|TLS handshake timeout",
     re.I)
 RUN_LABEL = "agentops:run/"
+# Changes to the rules themselves always go to the owner.
+GOVERNANCE_PATHS = [".github/governance", "governance/policy.json", "governance/merge_gate.py", "CODEOWNERS", ".github/CODEOWNERS"]
 DEFAULTS = {"enabled": True, "merge_deploys": False, "blocking_severity": "P1", "owner_paths": [],
             "agent_dispatch": [],
             "lease_hours": 12, "max_flake_reruns": 3,
@@ -87,6 +89,15 @@ def load_config() -> dict:
     return cfg
 
 
+class ApiError(RuntimeError):
+    pass
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 class GitHub:
     def __init__(self, token: str):
         self.token = token
@@ -97,6 +108,8 @@ class GitHub:
         req = urllib.request.Request(url, data=data, method=method, headers={
             "Authorization": f"Bearer {self.token}", "Accept": accept,
             "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "agentops-autoland"})
+        if not accept.endswith("+json"):
+            return self._text(req)
         try:
             with urllib.request.urlopen(req, timeout=60) as res:
                 raw = res.read()
@@ -106,9 +119,25 @@ class GitHub:
         except urllib.error.HTTPError as err:
             return err.code, None
 
+    def _text(self, req):
+        """Log downloads redirect to storage on another host: follow without the token."""
+        opener = urllib.request.build_opener(_NoRedirect)
+        try:
+            with opener.open(req, timeout=60) as res:
+                return res.status, res.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as err:
+            if err.code in (301, 302, 303, 307, 308) and err.headers.get("Location"):
+                with urllib.request.urlopen(err.headers["Location"], timeout=60) as res:
+                    return res.status, res.read().decode("utf-8", "replace")
+            return err.code, None
+
     def get(self, path):
         status, data = self.call("GET", path)
-        return data if status == 200 else None
+        if status == 200:
+            return data
+        if status == 404:
+            return None
+        raise ApiError(f"GET {path}: {status}")
 
     def pages(self, path, key=None):
         out, page = [], 1
@@ -185,8 +214,10 @@ class Coordinator:
         public_policy = self.file_json(gh, repo, ".github/governance/policy.json", branch)
         layers.append(((private_policy or public_policy) or {}).get("autoland", {}))
         layers.append(self.overrides.get(repo.lower(), {}))
-        for layer in layers:
+        for i, layer in enumerate(layers):
             for k, v in (layer or {}).items():
+                if k == "require_review" and i < len(layers) - 1:
+                    continue  # only the owner overrides may change whether review is required
                 if isinstance(v, dict) and isinstance(merged.get(k), dict):
                     merged[k].update(v)
                 else:
@@ -268,6 +299,8 @@ class Coordinator:
             for sev, rest in re.findall(r"^- \*\*\[([A-Z0-9]+)\]\*\*\s*(.+)$", body, re.M):
                 if SEVERITY.get(sev, 3) <= limit:
                     items.append(f"finding [{sev}] {rest[:160]}")
+            if review.get("unresolved_findings") and not items and not re.search(r"^- \*\*\[[A-Z0-9]+\]\*\*", body, re.M):
+                return ["finding: reviewer reported unresolved findings that could not be parsed"]
             return items if review.get("unresolved_findings") else []
         return None
 
@@ -275,9 +308,7 @@ class Coordinator:
         login = user.get("login", "")
         if user.get("type") != "Bot" or not login.endswith("[bot]"):
             return False
-        if self.reviewers:
-            return login in self.reviewers
-        return login.endswith("-reviewer[bot]")
+        return login in self.reviewers  # empty list: no review is trusted, PRs wait and escalate
 
     def waiting(self, gh, repo, n, labels, cid, st, pol, what):
         """Waiting is fine, but not forever: past stuck.max_hours it becomes needs-human."""
@@ -292,6 +323,12 @@ class Coordinator:
         return "wait"
 
     def evaluate(self, repo: str, n: int) -> str:
+        try:
+            return self._evaluate(repo, n)
+        except ApiError as err:
+            return self.say(repo, n, f"GitHub API error ({err}); nothing decided, retrying later")
+
+    def _evaluate(self, repo: str, n: int) -> str:
         if not self.owned(repo):
             return self.say(repo, n, "skipped: owner not in AGENTOPS_OWNERS")
         gh = self.api(repo.split("/")[0])
@@ -357,7 +394,7 @@ class Coordinator:
         found = self.findings(gh, repo, n, sha, pol["blocking_severity"])
         if found:
             blockers += found
-        review_ok = (ai is not None and ai["state"] == "success") or found == []
+        review_ok = found == []  # receipts from listed reviewer bots only; statuses can be forged by workflows
         if not review_ok and pol.get("require_review", True) and not blockers:
             return self.waiting(gh, repo, n, labels, cid, st, pol, "AI review evidence for this head")
 
@@ -376,10 +413,9 @@ class Coordinator:
         ci = self.api(repo.split("/")[0], "ci")
         if ci is None:
             return self.say(repo, n, f"cannot run {wf}: no CI identity")
+        # Run the default-branch definition (reviewed), never the PR's copy; the workflow checks out the PR itself.
         status, _ = self.act(ci, "POST", f"/repos/{repo}/actions/workflows/{wf}/dispatches",
-                             {"ref": pr["head"]["ref"], "inputs": {"pr": str(n)}})
-        if status >= 300:
-            status, _ = self.act(ci, "POST", f"/repos/{repo}/actions/workflows/{wf}/dispatches", {"ref": pr["head"]["ref"]})
+                             {"ref": pr["base"]["ref"], "inputs": {"pr": str(n)}})
         return self.say(repo, n, f"agent run {wf}: {'started' if status < 300 else f'failed ({status})'}")
 
     def needs_fix(self, gh, repo, n, pr, labels, cid, st, pol, blockers):
@@ -442,7 +478,7 @@ class Coordinator:
         if OWNER_OK not in labels:
             if pol.get("merge_deploys"):
                 return self.escalate(gh, repo, n, labels, cid, st, "merging this repository deploys; owner approval needed")
-            hit = self.owner_paths_hit(gh, repo, n, pol.get("owner_paths", []))
+            hit = self.owner_paths_hit(gh, repo, n, list(pol.get("owner_paths", [])) + GOVERNANCE_PATHS)
             if hit:
                 return self.escalate(gh, repo, n, labels, cid, st, "changes owner paths: " + ", ".join(hit[:5]))
         if pol["_private_gate"]:
@@ -463,6 +499,11 @@ class Coordinator:
                 self.act(gh, "DELETE", f"/repos/{repo}/git/refs/heads/{urllib.parse.quote(pr['head']['ref'], safe='/')}")
             st["merged"] = sha
             return self.say(repo, n, f"merged {((data or {}).get('sha') or sha)[:8]}")
+        refusals = st.setdefault("refusals", {})
+        refusals[sha] = refusals.get(sha, 0) + 1
+        if refusals[sha] >= 3:
+            return self.escalate(gh, repo, n, labels, cid, st, f"GitHub refused the merge {refusals[sha]} times ({status})")
+        self.save_state(gh, repo, n, cid, st, f"merge refused ({status}); retrying on the next event")
         return self.say(repo, n, f"merge refused ({status}); will retry on the next event")
 
     def gate_merge(self, gh, repo, n, pr, labels, cid, st, pol):

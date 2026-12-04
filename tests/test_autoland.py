@@ -4,6 +4,8 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import json
+import os
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -56,7 +58,18 @@ def pr(**kw):
     return base
 
 
-def routes(pull, runs=(), statuses=(), comments=(), policy=None, private=False, extra=None):
+def receipt(unresolved=False, body_extra="", user=None):
+    return {"id": 77, "user": user or {"login": "acme-opencode-reviewer[bot]", "type": "Bot"},
+            "body": '<!-- ai-review-receipt:v1 {"review":{"commit_sha":"%s","status":"completed","unresolved_findings":%s}} -->\n%s'
+                    % (SHA, "true" if unresolved else "false", body_extra)}
+
+
+CLEAN = object()
+
+
+def routes(pull, runs=(), statuses=(), comments=CLEAN, policy=None, private=False, extra=None):
+    if comments is CLEAN:
+        comments = [receipt()]
     r = {f"/repos/{REPO}/pulls/1": pull,
          f"/repos/{REPO}/commits/{SHA}/check-runs": {"check_runs": list(runs)},
          f"/repos/{REPO}/commits/{SHA}/status": {"statuses": list(statuses)},
@@ -71,7 +84,8 @@ def run(r, cfg=None, ci=None):
     fake = Fake(r)
     fakes = {"coordinator": fake, "ci": ci}
     out = []
-    c = al.Coordinator({"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss", **(cfg or {})},
+    c = al.Coordinator({"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss",
+                        "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]", **(cfg or {})},
                        token_fn=lambda role, owner: role if fakes.get(role) else None,
                        client=lambda tok: fakes[tok], out=out.append)
     return c, fake, c.evaluate(REPO, 1)
@@ -101,17 +115,35 @@ class AutolandTests(unittest.TestCase):
         self.assertEqual(run(routes(pr(user={"login": "cgl-agent-builder[bot]", "type": "User"}), [ok_run], [ai_ok]))[2], "skip")
         self.assertEqual(run(routes(pr(base={"ref": "release", "repo": {"default_branch": "main"}}), [ok_run], [ai_ok]))[2], "skip")
 
-    def test_governance_status_from_another_creator_is_ignored(self):
-        forged = dict(ai_ok, creator={"login": "cgl-agent-builder[bot]"})
-        res = run(routes(pr(), [ok_run], [forged, dict(risk_ok)]))[2]
+    def test_ai_review_status_alone_is_not_review_evidence(self):
+        # A workflow can post any status as github-actions[bot]; only reviewer receipts count.
+        self.assertEqual(run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[]))[2], "wait")
+
+    def test_unparsable_unresolved_findings_block(self):
+        res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[receipt(True, "| table | format |")]))[2]
+        self.assertIn("needs fix", res)
+
+    def test_forged_state_comment_is_ignored(self):
+        st = {"waiting_head": SHA, "waiting_since": "2000-01-01T00:00:00Z"}
+        forged = {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "User"},
+                  "body": f"{al.STATE_MARK}{json.dumps(st)} -->\nx"}
+        self.assertEqual(run(routes(pr(), [ok_run], [risk_ok], comments=[forged]))[2], "wait")
+
+    def test_governance_paths_always_need_the_owner(self):
+        files = {f"/repos/{REPO}/pulls/1/files": [{"filename": ".github/governance/policy.json"}]}
+        self.assertIn("owner paths", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=files))[2])
+
+    def test_repository_policy_cannot_disable_review(self):
+        res = run(routes(pr(), [ok_run], [risk_ok], comments=[], policy={"autoland": {"require_review": False}}))[2]
         self.assertEqual(res, "wait")
 
     def test_receipt_from_non_reviewer_is_ignored_and_review_is_required(self):
         body = '<!-- ai-review-receipt:v1 {"review":{"commit_sha":"%s","status":"completed","unresolved_findings":false}} -->' % SHA
-        fake_receipt = {"id": 4, "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"}, "body": body}
+        fake_receipt = receipt(user={"login": "cgl-agent-builder[bot]", "type": "Bot"})
         self.assertEqual(run(routes(pr(), [ok_run], [risk_ok], comments=[fake_receipt]))[2], "wait")
-        real_receipt = dict(fake_receipt, user=REVIEWER)
-        self.assertTrue(run(routes(pr(), [ok_run], [risk_ok], comments=[real_receipt]))[2].startswith("merged"))
+        squatter = receipt(user={"login": "evil-reviewer[bot]", "type": "Bot"})
+        self.assertEqual(run(routes(pr(), [ok_run], [risk_ok], comments=[squatter]))[2], "wait")
+        self.assertTrue(run(routes(pr(), [ok_run], [risk_ok], comments=[receipt()]))[2].startswith("merged"))
 
     def test_waiting_escalates_after_max_hours(self):
         st = {"waiting_head": SHA, "waiting_since": "2000-01-01T00:00:00Z"}
@@ -203,10 +235,11 @@ class AutolandTests(unittest.TestCase):
         r = routes(pr(labels=[{"name": "agentops:run/visual.yml"}]), [ok_run], [ai_ok, risk_ok],
                    policy={"autoland": {"agent_dispatch": ["visual.yml"]}})
         fake = Fake(r)
-        c = al.Coordinator({"AGENTOPS_OWNERS": "acme"}, token_fn=lambda role, o: role,
+        c = al.Coordinator({"AGENTOPS_OWNERS": "acme", "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]"},
+                           token_fn=lambda role, o: role,
                            client=lambda tok: {"coordinator": fake, "ci": ci}[tok], out=lambda *_: None)
         c.evaluate(REPO, 1)
-        self.assertIn(("POST", f"/repos/{REPO}/actions/workflows/visual.yml/dispatches", {"ref": "feat/x", "inputs": {"pr": "1"}}), ci.writes)
+        self.assertIn(("POST", f"/repos/{REPO}/actions/workflows/visual.yml/dispatches", {"ref": "main", "inputs": {"pr": "1"}}), ci.writes)
         self.assertTrue(any(w[0] == "DELETE" and "agentops%3Arun%2Fvisual.yml" in w[1] for w in fake.writes))
         ci2 = Fake({})
         r2 = routes(pr(labels=[{"name": "agentops:run/deploy.yml"}]), [ok_run], [ai_ok, risk_ok], policy={"autoland": {}})
@@ -222,11 +255,13 @@ class AutolandTests(unittest.TestCase):
         self.assertIn("deploys", res)
 
     def test_untrusted_private_gate_is_not_executed(self):
-        gate = {f"/repos/{REPO}/contents/governance/merge_gate.py": b64(b"print('evil')")}
+        marker = Path(tempfile.gettempdir()) / f"agentops-gate-ran-{os.getpid()}"
+        gate = {f"/repos/{REPO}/contents/governance/merge_gate.py": b64(f"open({str(marker)!r}, 'w').write('x')".encode())}
         receipt = {"id": 3, "user": REVIEWER,
                    "body": '<!-- ai-review-receipt:v1 {"review":{"commit_sha":"%s","status":"completed","unresolved_findings":false}} -->' % SHA}
         res = run(routes(pr(), [ok_run], [], comments=[receipt], policy={}, private=True, extra=gate))[2]
         self.assertIn("allowlist", res)
+        self.assertFalse(marker.exists(), "unlisted gate code must not run")
 
     def test_findings_respect_blocking_severity(self):
         body = ('<!-- ai-review-receipt:v1 {"review":{"commit_sha":"%s","status":"completed","unresolved_findings":true}} -->\n'
