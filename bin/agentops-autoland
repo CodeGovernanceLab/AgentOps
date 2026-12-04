@@ -82,7 +82,7 @@ def update_type(title: str) -> str:
         return "unknown"
     a_major, a_minor, b_major, b_minor = found[0]
     if a_major != b_major:
-        return "major" if a_major != "0" or a_minor != b_minor else "minor"
+        return "major"
     if a_major == "0" and a_minor != b_minor:
         return "major"  # 0.x minor bumps may break
     return "minor" if (a_minor or "0") != (b_minor or "0") else "patch"
@@ -436,7 +436,7 @@ class Coordinator:
         dependabot = (pr.get("user") or {}).get("login") == DEPENDABOT
         if dependabot and not blockers:
             kind = update_type(pr.get("title", ""))
-            if kind in pol.get("dependabot_auto", []):
+            if kind in pol.get("dependabot_auto", []) and self.pure_dependabot(gh, repo, n, pr):
                 return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses)
             if pol.get("dependabot_major") == "owner" and OWNER_OK not in labels:
                 return self.escalate(gh, repo, n, labels, cid, st, f"Dependabot {kind} update needs the owner")
@@ -467,6 +467,17 @@ class Coordinator:
         status, _ = self.act(ci, "POST", f"/repos/{repo}/actions/workflows/{wf}/dispatches",
                              {"ref": pr["base"]["ref"], "inputs": {"pr": str(n)}})
         return self.say(repo, n, f"agent run {wf}: {'started' if status < 300 else f'failed ({status})'}")
+
+    def pure_dependabot(self, gh, repo, n, pr) -> bool:
+        """Fast path only for untouched Dependabot PRs: every commit by Dependabot and signature-verified,
+        and the title's target version present in the (non-editable) head branch name."""
+        commits = gh.pages(f"/repos/{repo}/pulls/{n}/commits")
+        if not commits or any((c.get("author") or {}).get("login") != DEPENDABOT
+                              or not ((c.get("commit") or {}).get("verification") or {}).get("verified")
+                              for c in commits):
+            return False
+        m = re.search(r" to v?(\S+)", pr.get("title", ""))
+        return bool(m) and m.group(1).rstrip(".") in pr["head"]["ref"]
 
     def needs_fix(self, gh, repo, n, pr, labels, cid, st, pol, blockers):
         sha = pr["head"]["sha"]

@@ -129,11 +129,19 @@ class AutolandTests(unittest.TestCase):
         self.assertEqual(t("Bump requests from 2.31.0 to 2.32.0"), "minor")
         self.assertEqual(t("Bump actions/checkout from 4.1.0 to 5.0.0"), "major")
         self.assertEqual(t("Bump foo from 0.3.1 to 0.4.0"), "major")
+        self.assertEqual(t("Bump foo from 0.5.1 to 1.5.0"), "major")
         self.assertEqual(t("Bump the npm group with 3 updates"), "unknown")
 
     def test_dependabot_minor_merges_without_review_major_escalates(self):
         cfg = {"AGENTOPS_AUTHORS": "cgl-agent-builder[bot] dependabot[bot]"}
-        dep = lambda title: pr(user={"login": "dependabot[bot]", "type": "Bot"}, title=title)
+        good = [{"author": {"login": "dependabot[bot]"}, "commit": {"verification": {"verified": True}}}]
+        def dep(title):
+            ver = title.split(" to ")[-1]
+            return pr(user={"login": "dependabot[bot]", "type": "Bot"}, title=title,
+                      head={"sha": SHA, "ref": f"dependabot/pip/x-{ver}", "repo": {"full_name": REPO}})
+        global routes
+        base_routes = routes
+        routes = lambda *a, **k: {**base_routes(*a, **k), f"/repos/{REPO}/pulls/1/commits": good}
         self.assertTrue(run(routes(dep("Bump x from 1.2.0 to 1.3.0"), [ok_run], [risk_ok], comments=[]), cfg)[2].startswith("merged"))
         major = dep("Bump x from 1.2.0 to 2.0.0")
         self.assertEqual(run(routes(major, [ok_run], [risk_ok], comments=[]), cfg)[2], "wait")  # needs AI review
@@ -141,6 +149,16 @@ class AutolandTests(unittest.TestCase):
         owner_cfg = {**cfg}
         self.assertIn("major", run(routes(major, [ok_run], [risk_ok], policy={"autoland": {"dependabot_major": "owner"}}), owner_cfg)[2])
         self.assertIn("needs fix", run(routes(dep("Bump x from 1.2.0 to 1.3.0"), [bad_run], [risk_ok], comments=[]), cfg)[2])
+        # a failing governance status still blocks the fast path
+        tpl_fail = dict(risk_ok, context="pr-template", state="failure", description="missing sections")
+        self.assertIn("needs fix", run(routes(dep("Bump x from 1.2.0 to 1.3.0"), [ok_run], [risk_ok, tpl_fail], comments=[]), cfg)[2])
+        # retitled (version not in branch) or a foreign commit: no fast path, AI review required
+        retitled = dep("Bump x from 1.2.0 to 1.3.0"); retitled["title"] = "Bump x from 1.2.0 to 1.2.1"
+        self.assertEqual(run(routes(retitled, [ok_run], [risk_ok], comments=[]), cfg)[2], "wait")
+        routes = lambda *a, **k: {**base_routes(*a, **k), f"/repos/{REPO}/pulls/1/commits":
+                                  good + [{"author": {"login": "someone"}, "commit": {"verification": {"verified": True}}}]}
+        self.assertEqual(run(routes(dep("Bump x from 1.2.0 to 1.3.0"), [ok_run], [risk_ok], comments=[]), cfg)[2], "wait")
+        routes = base_routes
 
     def test_ai_review_status_alone_is_not_review_evidence(self):
         # A workflow can post any status as github-actions[bot]; only reviewer receipts count.
