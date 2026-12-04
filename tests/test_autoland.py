@@ -135,7 +135,11 @@ class AutolandTests(unittest.TestCase):
         cfg = {"AGENTOPS_AUTHORS": "cgl-agent-builder[bot] dependabot[bot]"}
         dep = lambda title: pr(user={"login": "dependabot[bot]", "type": "Bot"}, title=title)
         self.assertTrue(run(routes(dep("Bump x from 1.2.0 to 1.3.0"), [ok_run], [risk_ok], comments=[]), cfg)[2].startswith("merged"))
-        self.assertIn("major", run(routes(dep("Bump x from 1.2.0 to 2.0.0"), [ok_run], [risk_ok], comments=[]), cfg)[2])
+        major = dep("Bump x from 1.2.0 to 2.0.0")
+        self.assertEqual(run(routes(major, [ok_run], [risk_ok], comments=[]), cfg)[2], "wait")  # needs AI review
+        self.assertTrue(run(routes(major, [ok_run], [risk_ok]), cfg)[2].startswith("merged"))  # reviewed: merges
+        owner_cfg = {**cfg}
+        self.assertIn("major", run(routes(major, [ok_run], [risk_ok], policy={"autoland": {"dependabot_major": "owner"}}), owner_cfg)[2])
         self.assertIn("needs fix", run(routes(dep("Bump x from 1.2.0 to 1.3.0"), [bad_run], [risk_ok], comments=[]), cfg)[2])
 
     def test_ai_review_status_alone_is_not_review_evidence(self):

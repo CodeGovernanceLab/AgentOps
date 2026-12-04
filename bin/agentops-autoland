@@ -44,7 +44,7 @@ RUN_LABEL = "agentops:run/"
 # Changes to the rules themselves always go to the owner.
 GOVERNANCE_PATHS = [".github/governance", "governance/policy.json", "governance/merge_gate.py", "CODEOWNERS", ".github/CODEOWNERS"]
 DEFAULTS = {"enabled": True, "merge_deploys": False, "blocking_severity": "P1", "owner_paths": [],
-            "dependabot_auto": ["patch", "minor"],
+            "dependabot_auto": ["patch", "minor"], "dependabot_major": "review",
             "agent_dispatch": [],
             "lease_hours": 12, "max_flake_reruns": 3,
             "stuck": {"same_fingerprint": 3, "oscillation": True, "max_hours": 72}}
@@ -436,9 +436,11 @@ class Coordinator:
         dependabot = (pr.get("user") or {}).get("login") == DEPENDABOT
         if dependabot and not blockers:
             kind = update_type(pr.get("title", ""))
-            if kind not in pol.get("dependabot_auto", []) and OWNER_OK not in labels:
+            if kind in pol.get("dependabot_auto", []):
+                return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses)
+            if pol.get("dependabot_major") == "owner" and OWNER_OK not in labels:
                 return self.escalate(gh, repo, n, labels, cid, st, f"Dependabot {kind} update needs the owner")
-            return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses)
+            # Otherwise a major/grouped update is ordinary work: AI review and green checks, agents fix failures.
         found = self.findings(gh, repo, n, sha, pol["blocking_severity"])
         if found:
             blockers += found

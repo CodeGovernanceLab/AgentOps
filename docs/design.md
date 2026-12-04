@@ -133,12 +133,16 @@ repositories. Production checks that need real credentials stay with the owner.
 
 ## Dependency updates
 
-With `dependabot[bot]` in `AGENTOPS_AUTHORS`, Autoland merges Dependabot pull
-requests whose update type is in `autoland.dependabot_auto` (default `patch` and
-`minor`, by semver from the title; `0.x` minor bumps count as major) once every
-check is green; AI review is not required for them. Major, grouped or
-unparsable updates escalate to the owner. Failing checks go to `agent:needs-fix`
-for any developer agent to fix.
+With `dependabot[bot]` in `AGENTOPS_AUTHORS`:
+
+- Update types in `autoland.dependabot_auto` (default `patch` and `minor`, by
+  semver from the title; `0.x` minor bumps count as major) merge once every
+  check is green, without AI review.
+- Major, grouped or unparsable updates are ordinary work (`dependabot_major:
+  review`, the default): they need an AI review receipt and green checks; failing
+  checks go to `agent:needs-fix`, so any developer agent adapts the code to the
+  new version on the same branch; no progress escalates as usual. A repository
+  that wants the owner to decide majors sets `dependabot_major: owner`.
 
 ## Escalation (what reaches the owner)
 
