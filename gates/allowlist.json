@@ -1,0 +1,17 @@
+{
+  "description": "sha256 of reviewed governance/merge_gate.py versions the Coordinator may execute. Add a hash only for a version merged through review in CodeGovernanceLab/PrGovernance or by the owner, and record where it came from in provenance.",
+  "provenance": {
+    "03b27b0ee4d0859467dc153e76dbcf52619061f5012ce3da9931e7d2e25d93ed": "PrGovernance local/merge_gate.py at 40dd7ce6 (PR #62, reviewed); also two private copies",
+    "68132bc88b7d262c82981b1f2fb0a7941aefff3721205e1ae00f557ad55f608a": "private copy, owner-merged gate PR 2026-12-04 (PR #62 patch on an older base)",
+    "79db7ee0294d9aa9e351344716da8e4201a73ee7a758f8f16e38b9800a97e77c": "private copy, owner-merged gate PR 2026-12-04 (PR #62 patch on an older base)",
+    "bdd167b9833c77c0131c70d3a886915cd169d8c89b2b54068a402daa4965d106": "private copy, owner-merged gate PR 2026-12-04 (PR #62 patch on an older base)",
+    "d9545832d1de40953d4acbe257a57ce41bda4795a463ed8faaf440a4a6fd0d2f": "six private copies, owner-merged gate PRs 2026-12-04 (PR #62 patch on an older base)"
+  },
+  "merge_gate_sha256": [
+    "03b27b0ee4d0859467dc153e76dbcf52619061f5012ce3da9931e7d2e25d93ed",
+    "68132bc88b7d262c82981b1f2fb0a7941aefff3721205e1ae00f557ad55f608a",
+    "79db7ee0294d9aa9e351344716da8e4201a73ee7a758f8f16e38b9800a97e77c",
+    "bdd167b9833c77c0131c70d3a886915cd169d8c89b2b54068a402daa4965d106",
+    "d9545832d1de40953d4acbe257a57ce41bda4795a463ed8faaf440a4a6fd0d2f"
+  ]
+}

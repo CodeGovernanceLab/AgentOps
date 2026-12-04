@@ -6,23 +6,24 @@ over without copying credentials around.
 
 ## Roles
 
-| Role | Does | GitHub identity | Holds |
+| Role | Does | Runs on | Holds |
 | --- | --- | --- | --- |
-| coordinator | integrates work, opens and merges pull requests | Builder and Coordinator Apps | App keys for this host |
-| executor | runs coding agents and returns patches | none | model provider logins only |
-| workstation | interactive agents next to the owner | Builder App, inside the agent directory | Builder key for this host |
+| developer (`workstation`) | coding agents push branches and open pull requests | any development host | Builder key for that host, model logins |
+| executor | runs coding agents for a developer host and returns patches | any host | model logins only |
+| coordinator | evaluates and merges green Builder pull requests | the `Autoland` workflow (GitHub Actions) | Coordinator key in a main-only environment secret |
+| reviewer | AI review receipts | the reviewer Apps | their own keys |
 | owner | approvals, settings, secrets, deploys | personal account | personal login |
 
-Details and authority limits: [docs/roles.md](docs/roles.md).
+Development flow: [docs/workflow.md](docs/workflow.md). Design: [docs/design.md](docs/design.md). Details and authority limits: [docs/roles.md](docs/roles.md).
 
 ## Quick start
 
 ```sh
 git clone https://github.com/CodeGovernanceLab/AgentOps
 cd AgentOps
-./bootstrap.sh coordinator      # or executor / workstation
-# fill in ~/.config/agentops/config, place keys, then:
-./bootstrap.sh coordinator
+./bootstrap.sh workstation      # or executor
+# fill in ~/.config/agentops/config, place the Builder key, then:
+./bootstrap.sh workstation
 ```
 
 `bootstrap.sh` ends with `agentops doctor`. Full steps: [docs/new-host.md](docs/new-host.md).
@@ -32,10 +33,10 @@ Agent-specific setup: [docs/agents.md](docs/agents.md).
 
 ```sh
 agentops gh builder pr create -R <owner>/<repo> ...
-agentops gh coordinator pr merge 12 -R <owner>/<repo> --squash
 agentops doctor
 agentops-pr land <owner>/<repo> 12              # coordinator: merge once green
 agentops-executor run <task-id> [brief.md]       # coordinator: run a task on the executor
+agentops tasks                                   # PRs waiting for a fix by an agent; `agentops tasks claim <repo> <n>`
 ```
 
 ## Contributing

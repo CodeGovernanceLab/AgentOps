@@ -4,6 +4,7 @@
 #   agentops doctor                     check this host against its configured roles
 #   agentops gh <role> [gh args...]     run gh as <role>; owner from -R/--repo or the origin remote
 #   agentops git-setup <role> [--dir D] make git use <role> tokens (globally, or only under D)
+#   agentops tasks [claim <repo> <n>]   PRs waiting for a fix by an agent (see agentops-tasks)
 #
 # Configuration: ${AGENTOPS_CONFIG:-~/.config/agentops/config} (see config.example).
 set -euo pipefail
@@ -104,5 +105,6 @@ case "${1:-}" in
       if [ -n "${AGENTOPS_DRY_RUN:-}" ]; then echo "role=$role owner=$owner"; exit 0; fi
       GH_TOKEN=$("$token" "$role" "$owner") exec gh "$@" ;;
   git-setup) shift; git_setup "$@" ;;
-  *) sed -n '2,8p' "$0"; exit 1 ;;
+  tasks) shift; exec "$here/agentops-tasks" "$@" ;;
+  *) sed -n '2,9p' "$0"; exit 1 ;;
 esac

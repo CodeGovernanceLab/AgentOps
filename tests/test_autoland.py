@@ -1,0 +1,242 @@
+"""Offline tests for bin/agentops-autoland (no network, no credentials)."""
+import base64
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+loader = importlib.machinery.SourceFileLoader("autoland", str(ROOT / "bin/agentops-autoland"))
+spec = importlib.util.spec_from_loader("autoland", loader)
+al = importlib.util.module_from_spec(spec)
+loader.exec_module(al)
+
+SHA = "a" * 40
+REPO = "acme/app"
+
+
+def b64(obj):
+    raw = obj if isinstance(obj, bytes) else json.dumps(obj).encode()
+    return {"content": base64.b64encode(raw).decode()}
+
+
+class Fake:
+    """Minimal GitHub double: GET responses by path (query ignored), writes recorded."""
+
+    def __init__(self, routes, token="t"):
+        self.routes, self.token, self.writes = routes, token, []
+
+    def _get(self, path):
+        return self.routes.get(path.split("?")[0])
+
+    def call(self, method, path, body=None, accept=None):
+        if method == "GET":
+            data = self._get(path)
+            return (200, data) if data is not None else (404, None)
+        self.writes.append((method, path.split("?")[0], body))
+        if path.endswith("/merge"):
+            return self.routes.get("merge_status", 200), {"sha": "b" * 40}
+        return 200, None
+
+    def get(self, path):
+        return self._get(path)
+
+    def pages(self, path, key=None):
+        data = self._get(path) or ({key: []} if key else [])
+        return data.get(key, []) if key else data
+
+
+def pr(**kw):
+    base = {"state": "open", "draft": False, "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+            "labels": [], "base": {"ref": "main", "repo": {"default_branch": "main"}}, "mergeable_state": "blocked",
+            "head": {"sha": SHA, "ref": "feat/x", "repo": {"full_name": REPO}}}
+    base.update(kw)
+    return base
+
+
+def routes(pull, runs=(), statuses=(), comments=(), policy=None, private=False, extra=None):
+    r = {f"/repos/{REPO}/pulls/1": pull,
+         f"/repos/{REPO}/commits/{SHA}/check-runs": {"check_runs": list(runs)},
+         f"/repos/{REPO}/commits/{SHA}/status": {"statuses": list(statuses)},
+         f"/repos/{REPO}/issues/1/comments": list(comments)}
+    if policy is not None:
+        r[f"/repos/{REPO}/contents/{'governance' if private else '.github/governance'}/policy.json"] = b64(policy)
+    r.update(extra or {})
+    return r
+
+
+def run(r, cfg=None, ci=None):
+    fake = Fake(r)
+    fakes = {"coordinator": fake, "ci": ci}
+    out = []
+    c = al.Coordinator({"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss", **(cfg or {})},
+                       token_fn=lambda role, owner: role if fakes.get(role) else None,
+                       client=lambda tok: fakes[tok], out=out.append)
+    return c, fake, c.evaluate(REPO, 1)
+
+
+ACT = {"slug": "github-actions"}
+ok_run = {"id": 1, "name": "test", "status": "completed", "conclusion": "success", "app": ACT}
+bad_run = {"id": 2, "name": "test", "status": "completed", "conclusion": "failure", "output": {"title": "assert 1 == 2"}, "app": ACT}
+GHA = {"login": "github-actions[bot]"}
+ai_ok = {"context": "ai-review", "state": "success", "description": "Reviewer evidence covers this head", "creator": GHA}
+risk_ok = {"context": "risk-gate", "state": "success", "description": "R1: review verified", "creator": GHA}
+REVIEWER = {"login": "acme-opencode-reviewer[bot]", "type": "Bot"}
+
+
+class AutolandTests(unittest.TestCase):
+    def test_merges_green_public_pr_pinned_to_head(self):
+        _, fake, res = run(routes(pr(), [ok_run], [ai_ok, risk_ok]))
+        self.assertTrue(res.startswith("merged"))
+        self.assertIn(("PUT", f"/repos/{REPO}/pulls/1/merge", {"merge_method": "squash", "sha": SHA}), fake.writes)
+        self.assertIn(("DELETE", f"/repos/{REPO}/git/refs/heads/feat/x", None), fake.writes)
+
+    def test_only_the_builder_bot_and_default_branch(self):
+        _, fake, res = run(routes(pr(user={"login": "someone", "type": "User"}), [ok_run], [ai_ok]))
+        self.assertEqual(res, "skip")
+        self.assertEqual(fake.writes, [])
+        # A human account named like the App is not the App.
+        self.assertEqual(run(routes(pr(user={"login": "cgl-agent-builder[bot]", "type": "User"}), [ok_run], [ai_ok]))[2], "skip")
+        self.assertEqual(run(routes(pr(base={"ref": "release", "repo": {"default_branch": "main"}}), [ok_run], [ai_ok]))[2], "skip")
+
+    def test_governance_status_from_another_creator_is_ignored(self):
+        forged = dict(ai_ok, creator={"login": "cgl-agent-builder[bot]"})
+        res = run(routes(pr(), [ok_run], [forged, dict(risk_ok)]))[2]
+        self.assertEqual(res, "wait")
+
+    def test_receipt_from_non_reviewer_is_ignored_and_review_is_required(self):
+        body = '<!-- ai-review-receipt:v1 {"review":{"commit_sha":"%s","status":"completed","unresolved_findings":false}} -->' % SHA
+        fake_receipt = {"id": 4, "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"}, "body": body}
+        self.assertEqual(run(routes(pr(), [ok_run], [risk_ok], comments=[fake_receipt]))[2], "wait")
+        real_receipt = dict(fake_receipt, user=REVIEWER)
+        self.assertTrue(run(routes(pr(), [ok_run], [risk_ok], comments=[real_receipt]))[2].startswith("merged"))
+
+    def test_waiting_escalates_after_max_hours(self):
+        st = {"waiting_head": SHA, "waiting_since": "2000-01-01T00:00:00Z"}
+        comment = {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                   "body": f"{al.STATE_MARK}{json.dumps(st)} -->\nx"}
+        res = run(routes(pr(), [ok_run], [risk_ok], comments=[comment]))[2]
+        self.assertIn("waiting too long", res)
+
+    def test_hold_and_foreign_owner(self):
+        _, fake, res = run(routes(pr(labels=[{"name": "do-not-merge/hold"}]), [ok_run], [ai_ok]))
+        self.assertEqual(res, "hold")
+        c, _, _ = run(routes(pr(), [ok_run], [ai_ok]))
+        self.assertIn("skipped", c.evaluate("other/repo", 1))
+
+    def test_waits_while_checks_or_review_pending(self):
+        pending = dict(ok_run, status="in_progress", conclusion=None)
+        self.assertEqual(run(routes(pr(), [pending], [ai_ok]))[2], "wait")
+        self.assertEqual(run(routes(pr(), [ok_run], [dict(ai_ok, state="pending")]))[2], "wait")
+
+    def test_failure_asks_author_then_escalates_without_progress(self):
+        c, fake, res = run(routes(pr(), [bad_run], [ai_ok]))
+        self.assertIn("needs fix", res)
+        self.assertIn(("POST", f"/repos/{REPO}/issues/1/labels", {"labels": ["agent:needs-fix"]}), fake.writes)
+        # Same failure on three consecutive heads -> needs-human, assigned and mentioned.
+        hist = [{"head": h * 12, "fp": "", "count": 1} for h in "bc"]
+        st = {"history": hist, "last_head": "c" * 40, "first_fix": "2099-01-01T00:00:00Z"}
+        c2, fake2, res2 = run(routes(pr(), [bad_run], [ai_ok]))
+        fp = None
+        # compute the fingerprint the coordinator produces for this blocker set
+        c2.needs_fix(Fake({}), REPO, 1, pr(), set(), None, (probe := {}), al.DEFAULTS, ["check test: assert 1 == 2"])
+        fp = probe["history"][-1]["fp"]
+        for h in hist:
+            h["fp"] = fp
+        state_comment = {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                         "body": f"{al.STATE_MARK}{json.dumps(st)} -->\nx"}
+        _, fake3, res3 = run(routes(pr(), [bad_run], [ai_ok], comments=[state_comment]))
+        self.assertIn("needs human", res3)
+        self.assertIn(("POST", f"/repos/{REPO}/issues/1/assignees", {"assignees": ["boss"]}), fake3.writes)
+        self.assertTrue(any(w[1].endswith("/issues/1/comments") and "@boss" in w[2]["body"] for w in fake3.writes))
+
+    def test_stuck_rules(self):
+        cfg = al.DEFAULTS["stuck"]
+        st = {"first_fix": "2099-01-01T00:00:00Z"}
+        mk = lambda fps, counts=None: [{"fp": f, "count": (counts or [1] * len(fps))[i]} for i, f in enumerate(fps)]
+        self.assertEqual(al.Coordinator.stuck(mk(["a", "b", "c"]), st, cfg), "")
+        self.assertIn("same failure", al.Coordinator.stuck(mk(["a", "a", "a"]), st, cfg))
+        self.assertIn("oscillating", al.Coordinator.stuck(mk(["a", "b", "a", "b"]), st, cfg))
+        self.assertIn("growing", al.Coordinator.stuck(mk(["a", "b", "c"], [1, 2, 3]), st, cfg))
+        self.assertIn("hours", al.Coordinator.stuck(mk(["a"]), {"first_fix": "2000-01-01T00:00:00Z"}, cfg))
+
+    def test_flake_is_rerun_with_ci_identity(self):
+        flaky = dict(bad_run, output={})
+        ci = Fake({})
+        r = routes(pr(), [flaky], [ai_ok])
+        fake = Fake(r)
+        fake.call = (lambda orig: lambda m, p, body=None, accept=None: (200, "curl: (35) SSL_ERROR_SYSCALL")
+                     if p.endswith("/logs") else orig(m, p, body, accept))(fake.call)
+        out = []
+        c = al.Coordinator({"AGENTOPS_OWNERS": "acme"}, token_fn=lambda role, o: role,
+                           client=lambda tok: {"coordinator": fake, "ci": ci}[tok], out=out.append)
+        self.assertIn("rerun", c.evaluate(REPO, 1))
+        self.assertIn(("POST", f"/repos/{REPO}/actions/jobs/2/rerun", None), ci.writes)
+
+    def test_behind_branch_is_updated(self):
+        _, fake, res = run(routes(pr(mergeable_state="behind"), [ok_run], [ai_ok]))
+        self.assertIn("updated", res)
+        self.assertIn(("PUT", f"/repos/{REPO}/pulls/1/update-branch", {"expected_head_sha": SHA}), fake.writes)
+
+    def test_clearing_label_then_owner_only(self):
+        need = {"context": "risk-gate", "state": "failure", "description": "R2: needs owner-approved or agent-approved"}
+        need["creator"] = GHA
+        _, fake, res = run(routes(pr(), [ok_run], [ai_ok, need]))
+        self.assertEqual(res, "labeled agent-approved")
+        owner_only = dict(need, description="R3: needs owner-approved")
+        self.assertIn("needs human", run(routes(pr(), [ok_run], [ai_ok, owner_only]))[2])
+
+    def test_merge_deploys_and_owner_paths_escalate(self):
+        res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], policy={"autoland": {"merge_deploys": True}}))[2]
+        self.assertIn("deploys", res)
+        files = {f"/repos/{REPO}/pulls/1/files": [{"filename": "infra/prod.tf"}]}
+        res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], policy={"autoland": {"owner_paths": ["infra"]}}, extra=files))[2]
+        self.assertIn("owner paths", res)
+        merged = run(routes(pr(labels=[{"name": "owner-approved"}]), [ok_run], [ai_ok, risk_ok],
+                            policy={"autoland": {"merge_deploys": True}}))[2]
+        self.assertTrue(merged.startswith("merged"))
+
+    def test_agent_requested_workflow_runs_only_if_allowed(self):
+        ci = Fake({})
+        r = routes(pr(labels=[{"name": "agentops:run/visual.yml"}]), [ok_run], [ai_ok, risk_ok],
+                   policy={"autoland": {"agent_dispatch": ["visual.yml"]}})
+        fake = Fake(r)
+        c = al.Coordinator({"AGENTOPS_OWNERS": "acme"}, token_fn=lambda role, o: role,
+                           client=lambda tok: {"coordinator": fake, "ci": ci}[tok], out=lambda *_: None)
+        c.evaluate(REPO, 1)
+        self.assertIn(("POST", f"/repos/{REPO}/actions/workflows/visual.yml/dispatches", {"ref": "feat/x", "inputs": {"pr": "1"}}), ci.writes)
+        self.assertTrue(any(w[0] == "DELETE" and "agentops%3Arun%2Fvisual.yml" in w[1] for w in fake.writes))
+        ci2 = Fake({})
+        r2 = routes(pr(labels=[{"name": "agentops:run/deploy.yml"}]), [ok_run], [ai_ok, risk_ok], policy={"autoland": {}})
+        fake2 = Fake(r2)
+        c2 = al.Coordinator({"AGENTOPS_OWNERS": "acme"}, token_fn=lambda role, o: role,
+                            client=lambda tok: {"coordinator": fake2, "ci": ci2}[tok], out=lambda *_: None)
+        c2.evaluate(REPO, 1)
+        self.assertEqual(ci2.writes, [])
+
+    def test_owner_overrides_take_precedence(self):
+        cfg = {"AGENTOPS_POLICY_OVERRIDES": json.dumps({"ACME/App": {"merge_deploys": True}})}
+        res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], policy={"autoland": {"merge_deploys": False}}), cfg)[2]
+        self.assertIn("deploys", res)
+
+    def test_untrusted_private_gate_is_not_executed(self):
+        gate = {f"/repos/{REPO}/contents/governance/merge_gate.py": b64(b"print('evil')")}
+        receipt = {"id": 3, "user": REVIEWER,
+                   "body": '<!-- ai-review-receipt:v1 {"review":{"commit_sha":"%s","status":"completed","unresolved_findings":false}} -->' % SHA}
+        res = run(routes(pr(), [ok_run], [], comments=[receipt], policy={}, private=True, extra=gate))[2]
+        self.assertIn("allowlist", res)
+
+    def test_findings_respect_blocking_severity(self):
+        body = ('<!-- ai-review-receipt:v1 {"review":{"commit_sha":"%s","status":"completed","unresolved_findings":true}} -->\n'
+                "- **[HIGH]** `a.py`: real bug\n- **[LOW]** `b.py`: nit\n") % SHA
+        c, _, _ = run(routes(pr(), [ok_run], [ai_ok]))
+        g = Fake({f"/repos/{REPO}/issues/1/comments": [{"id": 1, "user": REVIEWER, "body": body}]})
+        self.assertEqual(len(c.findings(g, REPO, 1, SHA, "P1")), 1)
+        self.assertEqual(len(c.findings(g, REPO, 1, SHA, "P3")), 2)
+        self.assertIsNone(c.findings(g, REPO, 1, "c" * 40, "P1"))
+
+
+if __name__ == "__main__":
+    unittest.main()

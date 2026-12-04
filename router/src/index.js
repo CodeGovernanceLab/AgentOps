@@ -1,0 +1,132 @@
+// AgentOps webhook router: turns Coordinator App webhooks into one Autoland run per pull request.
+// It holds no merge logic. It verifies the webhook signature, maps the event to (repo, PR number
+// or head sha), and sends repository_dispatch "autoland" to the AgentOps repository.
+
+const API = "https://api.github.com";
+const UA = "agentops-router";
+const enc = new TextEncoder();
+
+export function hex(buf) {
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export async function verifySignature(secret, body, header) {
+  if (!secret || !header || !header.startsWith("sha256=")) return false;
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const expected = "sha256=" + hex(await crypto.subtle.sign("HMAC", key, enc.encode(body)));
+  if (expected.length !== header.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ header.charCodeAt(i);
+  return diff === 0;
+}
+
+// Map a webhook to the pull requests Autoland should evaluate.
+export function targets(event, p, builderLogin, allowedOwners = "") {
+  const repo = p.repository?.full_name;
+  if (!repo) return [];
+  const owners = allowedOwners.split(/[\s,]+/).filter(Boolean).map((o) => o.toLowerCase());
+  // Fail closed: without an allowlist nothing is dispatched.
+  if (!owners.includes(repo.split("/")[0].toLowerCase())) return [];
+  const fromBuilder = (pr) => !builderLogin || pr?.user?.login === builderLogin;
+  switch (event) {
+    case "pull_request":
+      if (!["opened", "reopened", "ready_for_review", "labeled", "unlabeled"].includes(p.action)) return [];
+      if (p.pull_request?.draft || !fromBuilder(p.pull_request)) return [];
+      return [{ repo, ref: String(p.pull_request.number) }];
+    case "pull_request_review":
+      if (p.action !== "submitted" || !fromBuilder(p.pull_request)) return [];
+      return [{ repo, ref: String(p.pull_request.number) }];
+    case "check_suite": {
+      const s = p.check_suite;
+      if (p.action !== "completed" || !s) return [];
+      const prs = (s.pull_requests || []).filter((pr) => pr.base?.repo?.full_name === repo || !pr.base?.repo);
+      if (prs.length) return prs.map((pr) => ({ repo, ref: String(pr.number) }));
+      // Default-branch suites carry no PR (including Autoland's own runs): nothing to land.
+      if (!s.head_branch || s.head_branch === p.repository.default_branch) return [];
+      return /^[0-9a-f]{40}$/.test(s.head_sha || "") ? [{ repo, ref: s.head_sha }] : [];
+    }
+    case "status": {
+      if (p.state !== "success" || !/^[0-9a-f]{40}$/.test(p.sha || "")) return [];
+      const branches = (p.branches || []).map((b) => b.name);
+      if (branches.length && branches.every((b) => b === p.repository.default_branch)) return [];
+      return [{ repo, ref: p.sha }];
+    }
+    default:
+      return [];
+  }
+}
+
+export function pemToDer(pem) {
+  const b64 = pem.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
+  return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+}
+
+function derLength(n) {
+  if (n < 0x80) return [n];
+  const bytes = [];
+  while (n > 0) { bytes.unshift(n & 0xff); n >>= 8; }
+  return [0x80 | bytes.length, ...bytes];
+}
+
+// GitHub App keys are PKCS#1; WebCrypto imports PKCS#8.
+export function pkcs1ToPkcs8(pkcs1) {
+  const algo = [0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00];
+  const octet = [0x04, ...derLength(pkcs1.length), ...pkcs1];
+  const body = [0x02, 0x01, 0x00, ...algo, ...octet];
+  return Uint8Array.from([0x30, ...derLength(body.length), ...body]);
+}
+
+const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+export async function appJwt(appId, pem, now = Math.floor(Date.now() / 1000)) {
+  let der = pemToDer(pem);
+  if (pem.includes("BEGIN RSA PRIVATE KEY")) der = pkcs1ToPkcs8(der);
+  const key = await crypto.subtle.importKey("pkcs8", der, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]);
+  const head = b64url(enc.encode(JSON.stringify({ alg: "RS256", typ: "JWT" })));
+  const claims = b64url(enc.encode(JSON.stringify({ iat: now - 60, exp: now + 540, iss: String(appId) })));
+  const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, enc.encode(`${head}.${claims}`));
+  return `${head}.${claims}.${b64url(sig)}`;
+}
+
+async function gh(fetchImpl, method, path, token, body) {
+  const res = await fetchImpl(API + path, {
+    method,
+    headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "user-agent": UA, "x-github-api-version": "2022-11-28" },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) throw new Error(`${method} ${path}: ${res.status}`);
+  return res.status === 204 ? null : res.json();
+}
+
+export async function dispatchAll(env, list, fetchImpl = fetch) {
+  const [owner, name] = env.DISPATCH_REPO.split("/");
+  const jwt = await appJwt(env.COORDINATOR_APP_ID, env.COORDINATOR_PRIVATE_KEY);
+  const inst = await gh(fetchImpl, "GET", `/repos/${owner}/${name}/installation`, jwt);
+  const tok = await gh(fetchImpl, "POST", `/app/installations/${inst.id}/access_tokens`, jwt, { repositories: [name], permissions: { contents: "write" } });
+  for (const t of list) {
+    await gh(fetchImpl, "POST", `/repos/${owner}/${name}/dispatches`, tok.token, { event_type: "autoland", client_payload: t });
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    if (request.method !== "POST") return new Response("agentops-router\n", { status: 200 });
+    const body = await request.text();
+    if (!(await verifySignature(env.WEBHOOK_SECRET, body, request.headers.get("x-hub-signature-256")))) {
+      return new Response("bad signature\n", { status: 401 });
+    }
+    const event = request.headers.get("x-github-event") || "";
+    let payload;
+    try { payload = JSON.parse(body); } catch { return new Response("bad json\n", { status: 400 }); }
+    const seen = new Set();
+    const list = targets(event, payload, env.BUILDER_LOGIN, env.ALLOWED_OWNERS || "").filter((t) => !seen.has(t.repo + t.ref) && seen.add(t.repo + t.ref));
+    if (!list.length) return new Response(null, { status: 204 });
+    try {
+      await dispatchAll(env, list);
+    } catch (err) {
+      console.error(String(err));
+      return new Response("dispatch failed\n", { status: 502 });
+    }
+    return new Response(null, { status: 202 });
+  },
+};

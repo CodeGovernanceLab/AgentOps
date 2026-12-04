@@ -1,0 +1,45 @@
+# Webhook router and Autoland setup
+
+The coordinator role runs in this repository, not on a development host:
+
+```
+GitHub (checks done, review status, label) --webhook--> agentops-router (Cloudflare Worker)
+    --repository_dispatch "autoland" {repo, ref}--> Autoland workflow --> merge or leave a note
+Autoland schedule (hourly) --> reconcile pass for missed events
+```
+
+## Owner setup (once)
+
+1. **Apps.** Create a CI App with only `Actions: read and write` (plus metadata),
+   installed on every account. Generate keys: one Coordinator key for Autoland,
+   one Coordinator key for the router, one CI key. Never send them through chat.
+2. **Repository variables** (this repository): `AGENTOPS_OWNERS` (space
+   separated accounts), `AGENTOPS_OWNER_LOGIN` (who is assigned on
+   `needs-human`), `AGENTOPS_COORDINATOR_APP_ID`, `AGENTOPS_CI_APP_ID`,
+   `AGENTOPS_BUILDER_LOGIN` (Builder App bot login),
+   `AGENTOPS_POLICY_OVERRIDES` (JSON, for example repositories whose merge
+   deploys), and optionally `AGENTOPS_REVIEWER_LOGINS` (space separated reviewer
+   bot logins; default: any `*-reviewer[bot]` App) and
+   `AGENTOPS_COORDINATOR_LOGIN`.
+3. **`coordinator` environment** (deployment branch `main` only): secrets
+   `COORDINATOR_PRIVATE_KEY`, `CI_PRIVATE_KEY`.
+4. **`router-production` environment** (branch `main`, required reviewer = owner):
+   secrets `CLOUDFLARE_API_TOKEN` (Workers Scripts: Edit), `CLOUDFLARE_ACCOUNT_ID`,
+   `ROUTER_WEBHOOK_SECRET` (random), `ROUTER_COORDINATOR_PRIVATE_KEY`.
+5. **Deploy** with the "Deploy webhook router" workflow and approve it; the log
+   shows the `workers.dev` URL.
+6. **Webhook** on the Coordinator App: active, URL = router, secret =
+   `ROUTER_WEBHOOK_SECRET`, events *Check suite*, *Pull request*, *Pull request
+   review*, *Status*.
+7. **Repository rules**: do not require conversation resolution (review gating
+   uses head-bound receipts).
+8. Remove Coordinator keys from development hosts.
+
+## Behaviour
+
+- The router verifies the signature, maps the event to a pull request number or
+  head sha, and dispatches. It never merges and holds no merge logic.
+- Default-branch check suites without a pull request are ignored, so Autoland's
+  own runs do not trigger more runs.
+- Autoland runs evaluate once and exit; concurrent events for the same pull
+  request queue behind each other.
