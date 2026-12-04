@@ -131,6 +131,15 @@ Verification must not need real accounts or personal data: workflows render
 with synthetic or demo data, so their artifacts are safe even in public
 repositories. Production checks that need real credentials stay with the owner.
 
+## Dependency updates
+
+With `dependabot[bot]` in `AGENTOPS_AUTHORS`, Autoland merges Dependabot pull
+requests whose update type is in `autoland.dependabot_auto` (default `patch` and
+`minor`, by semver from the title; `0.x` minor bumps count as major) once every
+check is green; AI review is not required for them. Major, grouped or
+unparsable updates escalate to the owner. Failing checks go to `agent:needs-fix`
+for any developer agent to fix.
+
 ## Escalation (what reaches the owner)
 
 | Agents handle | Owner handles |

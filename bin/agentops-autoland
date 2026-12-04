@@ -44,6 +44,7 @@ RUN_LABEL = "agentops:run/"
 # Changes to the rules themselves always go to the owner.
 GOVERNANCE_PATHS = [".github/governance", "governance/policy.json", "governance/merge_gate.py", "CODEOWNERS", ".github/CODEOWNERS"]
 DEFAULTS = {"enabled": True, "merge_deploys": False, "blocking_severity": "P1", "owner_paths": [],
+            "dependabot_auto": ["patch", "minor"],
             "agent_dispatch": [],
             "lease_hours": 12, "max_flake_reruns": 3,
             "stuck": {"same_fingerprint": 3, "oscillation": True, "max_hours": 72}}
@@ -68,6 +69,23 @@ def is_bot(user: dict, slug: str) -> bool:
 
 def dump_state(st: dict) -> str:
     return json.dumps(st, sort_keys=True).replace("-->", "--\\u003e")
+
+
+DEPENDABOT = "dependabot[bot]"
+BUMP_RE = re.compile(r"from v?(\d+)(?:\.(\d+))?\S* to v?(\d+)(?:\.(\d+))?", re.I)
+
+
+def update_type(title: str) -> str:
+    """semver class of a Dependabot title: patch, minor, major or unknown (multi-package or no versions)."""
+    found = BUMP_RE.findall(title or "")
+    if len(found) != 1:
+        return "unknown"
+    a_major, a_minor, b_major, b_minor = found[0]
+    if a_major != b_major:
+        return "major" if a_major != "0" or a_minor != b_minor else "minor"
+    if a_major == "0" and a_minor != b_minor:
+        return "major"  # 0.x minor bumps may break
+    return "minor" if (a_minor or "0") != (b_minor or "0") else "patch"
 
 
 def norm_login(login: str) -> str:
@@ -415,6 +433,12 @@ class Coordinator:
         tpl = statuses.get("pr-template")
         if tpl and tpl["state"] in ("failure", "error"):
             blockers.append(f"pr-template: {tpl.get('description')}")
+        dependabot = (pr.get("user") or {}).get("login") == DEPENDABOT
+        if dependabot and not blockers:
+            kind = update_type(pr.get("title", ""))
+            if kind not in pol.get("dependabot_auto", []) and OWNER_OK not in labels:
+                return self.escalate(gh, repo, n, labels, cid, st, f"Dependabot {kind} update needs the owner")
+            return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses)
         found = self.findings(gh, repo, n, sha, pol["blocking_severity"])
         if found:
             blockers += found

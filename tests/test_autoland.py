@@ -123,6 +123,21 @@ class AutolandTests(unittest.TestCase):
         bot_named_boss = pr(user={"login": "boss", "type": "Bot"})
         self.assertEqual(run(routes(bot_named_boss, [ok_run], [risk_ok]), cfg)[2], "skip")
 
+    def test_dependabot_update_types(self):
+        t = al.update_type
+        self.assertEqual(t("Bump requests from 2.31.0 to 2.31.1"), "patch")
+        self.assertEqual(t("Bump requests from 2.31.0 to 2.32.0"), "minor")
+        self.assertEqual(t("Bump actions/checkout from 4.1.0 to 5.0.0"), "major")
+        self.assertEqual(t("Bump foo from 0.3.1 to 0.4.0"), "major")
+        self.assertEqual(t("Bump the npm group with 3 updates"), "unknown")
+
+    def test_dependabot_minor_merges_without_review_major_escalates(self):
+        cfg = {"AGENTOPS_AUTHORS": "cgl-agent-builder[bot] dependabot[bot]"}
+        dep = lambda title: pr(user={"login": "dependabot[bot]", "type": "Bot"}, title=title)
+        self.assertTrue(run(routes(dep("Bump x from 1.2.0 to 1.3.0"), [ok_run], [risk_ok], comments=[]), cfg)[2].startswith("merged"))
+        self.assertIn("major", run(routes(dep("Bump x from 1.2.0 to 2.0.0"), [ok_run], [risk_ok], comments=[]), cfg)[2])
+        self.assertIn("needs fix", run(routes(dep("Bump x from 1.2.0 to 1.3.0"), [bad_run], [risk_ok], comments=[]), cfg)[2])
+
     def test_ai_review_status_alone_is_not_review_evidence(self):
         # A workflow can post any status as github-actions[bot]; only reviewer receipts count.
         self.assertEqual(run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[]))[2], "wait")
