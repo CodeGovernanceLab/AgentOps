@@ -72,20 +72,26 @@ def dump_state(st: dict) -> str:
 
 
 DEPENDABOT = "dependabot[bot]"
-BUMP_RE = re.compile(r"from v?(\d+)(?:\.(\d+))?\S* to v?(\d+)(?:\.(\d+))?", re.I)
+UPDATE_TYPE_RE = re.compile(r"^\s*update-type:\s*version-update:semver-(patch|minor|major)\s*$", re.M | re.I)
+ZERO_MINOR_RE = re.compile(r"from v?0\.(\d+)\S* to v?0\.(\d+)", re.I)
 
 
-def update_type(title: str) -> str:
-    """semver class of a Dependabot title: patch, minor, major or unknown (multi-package or no versions)."""
-    found = BUMP_RE.findall(title or "")
+def update_type_from_commit(message: str) -> str:
+    """semver class from a Dependabot commit message's updated-dependencies metadata (ignores PR title)."""
+    msg = message or ""
+    if "updated-dependencies:" not in msg:
+        return "unknown"
+    block = msg.split("updated-dependencies:", 1)[1]
+    found = [m.lower() for m in UPDATE_TYPE_RE.findall(block)]
     if len(found) != 1:
         return "unknown"
-    a_major, a_minor, b_major, b_minor = found[0]
-    if a_major != b_major:
-        return "major"
-    if a_major == "0" and a_minor != b_minor:
-        return "major"  # 0.x minor bumps may break
-    return "minor" if (a_minor or "0") != (b_minor or "0") else "patch"
+    kind = found[0]
+    if kind == "minor":
+        first_line = msg.splitlines()[0] if msg.splitlines() else ""
+        m = ZERO_MINOR_RE.search(first_line)
+        if m and m.group(1) != m.group(2):
+            return "major"  # 0.x minor bumps may break
+    return kind
 
 
 def norm_login(login: str) -> str:
@@ -435,12 +441,12 @@ class Coordinator:
             blockers.append(f"pr-template: {tpl.get('description')}")
         dependabot = (pr.get("user") or {}).get("login") == DEPENDABOT
         if dependabot and not blockers:
-            kind = update_type(pr.get("title", ""))
-            if kind in pol.get("dependabot_auto", []) and self.pure_dependabot(gh, repo, n, pr):
+            kind = self.dependabot_update_type(gh, repo, n)
+            if kind in pol.get("dependabot_auto", []):
                 return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses)
-            if pol.get("dependabot_major") == "owner" and OWNER_OK not in labels:
+            if kind is not None and pol.get("dependabot_major") == "owner" and OWNER_OK not in labels:
                 return self.escalate(gh, repo, n, labels, cid, st, f"Dependabot {kind} update needs the owner")
-            # Otherwise a major/grouped update is ordinary work: AI review and green checks, agents fix failures.
+            # Otherwise a major/grouped/modified update is ordinary work: AI review and green checks.
         found = self.findings(gh, repo, n, sha, pol["blocking_severity"])
         if found:
             blockers += found
@@ -468,16 +474,16 @@ class Coordinator:
                              {"ref": pr["base"]["ref"], "inputs": {"pr": str(n)}})
         return self.say(repo, n, f"agent run {wf}: {'started' if status < 300 else f'failed ({status})'}")
 
-    def pure_dependabot(self, gh, repo, n, pr) -> bool:
-        """Fast path only for untouched Dependabot PRs: every commit by Dependabot and signature-verified,
-        and the title's target version present in the (non-editable) head branch name."""
+    def dependabot_update_type(self, gh, repo, n):
+        """Return semver class from verified Dependabot commit metadata, or None if commits are not pure Dependabot."""
         commits = gh.pages(f"/repos/{repo}/pulls/{n}/commits")
         if not commits or any((c.get("author") or {}).get("login") != DEPENDABOT
                               or not ((c.get("commit") or {}).get("verification") or {}).get("verified")
                               for c in commits):
-            return False
-        m = re.search(r" to v?(\S+)", pr.get("title", ""))
-        return bool(m) and m.group(1).rstrip(".") in pr["head"]["ref"]
+            return None
+        if len(commits) != 1:
+            return "unknown"
+        return update_type_from_commit(((commits[0].get("commit") or {}).get("message")) or "")
 
     def needs_fix(self, gh, repo, n, pr, labels, cid, st, pol, blockers):
         sha = pr["head"]["sha"]
