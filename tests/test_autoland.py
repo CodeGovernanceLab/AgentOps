@@ -123,6 +123,52 @@ class AutolandTests(unittest.TestCase):
         bot_named_boss = pr(user={"login": "boss", "type": "Bot"})
         self.assertEqual(run(routes(bot_named_boss, [ok_run], [risk_ok]), cfg)[2], "skip")
 
+    def test_dependabot_update_types(self):
+        t = al.update_type_from_commit
+        def msg(subject, *types):
+            deps = "\n".join(f"- dependency-name: x\n  update-type: version-update:{ut}" for ut in types)
+            return f"{subject}\n\n---\nupdated-dependencies:\n{deps}\n...\n"
+        self.assertEqual(t(msg("Bump requests from 2.31.0 to 2.31.1", "semver-patch")), "patch")
+        self.assertEqual(t(msg("Bump requests from 2.31.0 to 2.32.0", "semver-minor")), "minor")
+        self.assertEqual(t(msg("Bump actions/checkout from 4.1.0 to 5.0.0", "semver-major")), "major")
+        self.assertEqual(t(msg("Bump foo from 0.3.1 to 0.4.0", "semver-minor")), "major")
+        self.assertEqual(t(msg("Bump foo from 0.5.1 to 1.5.0", "semver-major")), "major")
+        self.assertEqual(t(msg("Bump group", "semver-patch", "semver-minor")), "unknown")
+        self.assertEqual(t("Bump x from 1.0.0 to 1.0.1"), "unknown")
+
+    def test_dependabot_minor_merges_without_review_major_escalates(self):
+        cfg = {"AGENTOPS_AUTHORS": "cgl-agent-builder[bot] dependabot[bot]"}
+        def dep_commit(subject, semver, verified=True, author="dependabot[bot]"):
+            body = f"{subject}\n\n---\nupdated-dependencies:\n- dependency-name: x\n  update-type: version-update:{semver}\n"
+            return [{"author": {"login": author}, "commit": {"message": body, "verification": {"verified": verified}}}]
+        def dep(title):
+            return pr(user={"login": "dependabot[bot]", "type": "Bot"}, title=title,
+                      head={"sha": SHA, "ref": "dependabot/pip/x", "repo": {"full_name": REPO}})
+        global routes
+        base_routes = routes
+        minor_c = dep_commit("Bump x from 1.2.0 to 1.3.0", "semver-minor")
+        major_c = dep_commit("Bump x from 1.2.0 to 2.0.0", "semver-major")
+        routes = lambda *a, **k: {**base_routes(*a, **k), f"/repos/{REPO}/pulls/1/commits": minor_c}
+        self.assertTrue(run(routes(dep("Edited title does not matter"), [ok_run], [risk_ok], comments=[]), cfg)[2].startswith("merged"))
+        self.assertIn("needs fix", run(routes(dep("Bump x"), [bad_run], [risk_ok], comments=[]), cfg)[2])
+        # a failing governance status still blocks the fast path
+        tpl_fail = dict(risk_ok, context="pr-template", state="failure", description="missing sections")
+        self.assertIn("needs fix", run(routes(dep("Bump x"), [ok_run], [risk_ok, tpl_fail], comments=[]), cfg)[2])
+        # major update: cannot bypass via edited patch title; requires AI review (or owner if configured)
+        routes = lambda *a, **k: {**base_routes(*a, **k), f"/repos/{REPO}/pulls/1/commits": major_c}
+        major = dep("Bump x from 1.2.0 to 1.2.1")
+        self.assertEqual(run(routes(major, [ok_run], [risk_ok], comments=[]), cfg)[2], "wait")
+        self.assertTrue(run(routes(major, [ok_run], [risk_ok]), cfg)[2].startswith("merged"))
+        self.assertIn("major", run(routes(major, [ok_run], [risk_ok], policy={"autoland": {"dependabot_major": "owner"}}), cfg)[2])
+        # foreign or unverified commit: no fast path, AI review required
+        routes = lambda *a, **k: {**base_routes(*a, **k), f"/repos/{REPO}/pulls/1/commits":
+                                  minor_c + dep_commit("fix", "semver-patch", author="someone")}
+        self.assertEqual(run(routes(dep("Bump x"), [ok_run], [risk_ok], comments=[]), cfg)[2], "wait")
+        routes = lambda *a, **k: {**base_routes(*a, **k), f"/repos/{REPO}/pulls/1/commits":
+                                  dep_commit("Bump x", "semver-patch", verified=False)}
+        self.assertEqual(run(routes(dep("Bump x"), [ok_run], [risk_ok], comments=[]), cfg)[2], "wait")
+        routes = base_routes
+
     def test_ai_review_status_alone_is_not_review_evidence(self):
         # A workflow can post any status as github-actions[bot]; only reviewer receipts count.
         self.assertEqual(run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[]))[2], "wait")

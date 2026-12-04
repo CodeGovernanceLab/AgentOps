@@ -44,6 +44,7 @@ RUN_LABEL = "agentops:run/"
 # Changes to the rules themselves always go to the owner.
 GOVERNANCE_PATHS = [".github/governance", "governance/policy.json", "governance/merge_gate.py", "CODEOWNERS", ".github/CODEOWNERS"]
 DEFAULTS = {"enabled": True, "merge_deploys": False, "blocking_severity": "P1", "owner_paths": [],
+            "dependabot_auto": ["patch", "minor"], "dependabot_major": "review",
             "agent_dispatch": [],
             "lease_hours": 12, "max_flake_reruns": 3,
             "stuck": {"same_fingerprint": 3, "oscillation": True, "max_hours": 72}}
@@ -68,6 +69,29 @@ def is_bot(user: dict, slug: str) -> bool:
 
 def dump_state(st: dict) -> str:
     return json.dumps(st, sort_keys=True).replace("-->", "--\\u003e")
+
+
+DEPENDABOT = "dependabot[bot]"
+UPDATE_TYPE_RE = re.compile(r"^\s*update-type:\s*version-update:semver-(patch|minor|major)\s*$", re.M | re.I)
+ZERO_MINOR_RE = re.compile(r"from v?0\.(\d+)\S* to v?0\.(\d+)", re.I)
+
+
+def update_type_from_commit(message: str) -> str:
+    """semver class from a Dependabot commit message's updated-dependencies metadata (ignores PR title)."""
+    msg = message or ""
+    if "updated-dependencies:" not in msg:
+        return "unknown"
+    block = msg.split("updated-dependencies:", 1)[1]
+    found = [m.lower() for m in UPDATE_TYPE_RE.findall(block)]
+    if len(found) != 1:
+        return "unknown"
+    kind = found[0]
+    if kind == "minor":
+        first_line = msg.splitlines()[0] if msg.splitlines() else ""
+        m = ZERO_MINOR_RE.search(first_line)
+        if m and m.group(1) != m.group(2):
+            return "major"  # 0.x minor bumps may break
+    return kind
 
 
 def norm_login(login: str) -> str:
@@ -415,6 +439,14 @@ class Coordinator:
         tpl = statuses.get("pr-template")
         if tpl and tpl["state"] in ("failure", "error"):
             blockers.append(f"pr-template: {tpl.get('description')}")
+        dependabot = (pr.get("user") or {}).get("login") == DEPENDABOT
+        if dependabot and not blockers:
+            kind = self.dependabot_update_type(gh, repo, n)
+            if kind in pol.get("dependabot_auto", []):
+                return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses)
+            if kind is not None and pol.get("dependabot_major") == "owner" and OWNER_OK not in labels:
+                return self.escalate(gh, repo, n, labels, cid, st, f"Dependabot {kind} update needs the owner")
+            # Otherwise a major/grouped/modified update is ordinary work: AI review and green checks.
         found = self.findings(gh, repo, n, sha, pol["blocking_severity"])
         if found:
             blockers += found
@@ -441,6 +473,17 @@ class Coordinator:
         status, _ = self.act(ci, "POST", f"/repos/{repo}/actions/workflows/{wf}/dispatches",
                              {"ref": pr["base"]["ref"], "inputs": {"pr": str(n)}})
         return self.say(repo, n, f"agent run {wf}: {'started' if status < 300 else f'failed ({status})'}")
+
+    def dependabot_update_type(self, gh, repo, n):
+        """Return semver class from verified Dependabot commit metadata, or None if commits are not pure Dependabot."""
+        commits = gh.pages(f"/repos/{repo}/pulls/{n}/commits")
+        if not commits or any((c.get("author") or {}).get("login") != DEPENDABOT
+                              or not ((c.get("commit") or {}).get("verification") or {}).get("verified")
+                              for c in commits):
+            return None
+        if len(commits) != 1:
+            return "unknown"
+        return update_type_from_commit(((commits[0].get("commit") or {}).get("message")) or "")
 
     def needs_fix(self, gh, repo, n, pr, labels, cid, st, pol, blockers):
         sha = pr["head"]["sha"]
