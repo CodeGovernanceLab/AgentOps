@@ -1,0 +1,178 @@
+# AI-agent governance design
+
+Status: accepted (owner, 2026-12-04). Implementation follows this document; later changes update it.
+
+## Goals
+
+- Coding agents do the work end to end, including fixing their own failures.
+- People handle only major decisions and pull requests that agents cannot move
+  forward. Routine failures never wait for a person.
+- No development host is special. Merging, reviewing and escalation run in
+  hosted services; any host can be replaced.
+- Every repository declares its own rules; the machinery is shared.
+
+## Prior art
+
+| Concern | Mature pattern | Adopted as |
+| --- | --- | --- |
+| Who fixes a failing PR | Copilot coding agent: the agent that owns the PR iterates on review comments and failing checks on the same branch | the author agent owns its PR until merge |
+| Endless patch loops | OpenHands stuck detector: stop on repetition and lack of progress, not on a fixed count | progress fingerprints; no round limit |
+| Per-repository merge rules | Prow/Tide, Mergify, Kodiak: declarative per-repo config, one bot enforces, blocking labels | `autoland` block in each repository's policy |
+
+## Roles
+
+| Role | Runs on | Identity | Does |
+| --- | --- | --- | --- |
+| Developer | any development host (interactive agents) | Builder App | writes code, opens PRs, fixes its own PRs |
+| Executor | any host, no GitHub credentials | none | runs a task for a developer and returns a patch |
+| Reviewer | reviewer Workers | per-account reviewer Apps | review receipt on every head (primary provider, fallback provider) |
+| Coordinator | `Autoland` workflow + webhook router | Coordinator App | evaluates PRs, labels state, merges green PRs, escalates |
+| CI rerunner | `Autoland` workflow | CI App (`actions: write` only) | reruns failed jobs classified as infrastructure flakes |
+| Owner | personal account | personal login | major decisions only (see Escalation) |
+
+## Pull request lifecycle
+
+Labels carry the state; the Coordinator sets them after every evaluation.
+
+```
+opened ──> checks + review ──> green ──────────────────────────> merged
+               │
+               ├─ infra flake ──> CI rerun ──> (re-evaluate)
+               ├─ behind/conflict ──> agent:needs-fix (update branch)
+               ├─ failing check / blocking finding ──> agent:needs-fix ──> author pushes ──> (re-evaluate)
+               ├─ no progress (stuck) ──> needs-human
+               └─ owner path / merge deploys / major ──> needs-human
+```
+
+- `agent:needs-fix`: the Coordinator comments what blocks (check names, log
+  excerpt, blocking findings) and labels the PR. The author agent fixes on the
+  same branch with new commits.
+- `needs-human`: the PR is assigned to the owner and the owner is mentioned in
+  a comment, so GitHub notifies them. Nothing else notifies.
+- `do-not-merge/hold`: set by a person; the Coordinator never merges a held PR.
+
+## Ownership and leases
+
+- The PR body names the owner agent: `Agent: <tool>@<host>`.
+- At session start every agent runs `agentops tasks`, which lists PRs labelled
+  `agent:needs-fix` that it owns, and claims one with `agentops claim <pr>`
+  (a claim comment with a lease expiry).
+- If the owner agent does not claim within the repository's `lease_hours`, the
+  PR becomes claimable by any developer agent on any host. No host or agent
+  product is designated as a fallback; `agentops tasks` shows claimable work to
+  whichever agent runs next.
+- If nobody claims it before `stuck.max_hours`, it becomes `needs-human`, like
+  any other PR that stops making progress.
+
+## Progress instead of round limits
+
+After each evaluation the Coordinator records a fingerprint in a hidden state
+comment on the PR: failing check names with a normalized first error line, plus
+the identifiers of blocking review findings.
+
+- Different or shrinking fingerprints mean progress: keep `agent:needs-fix`.
+- The same fingerprint `stuck.same_fingerprint` times in a row, an A-B-A
+  oscillation, or a growing number of blocking findings means stuck:
+  `needs-human`.
+- `stuck.max_hours` is a coarse safety budget per PR, not a work limit.
+
+Against over-engineering:
+
+- Only findings at or above the repository's `blocking_severity` enter the fix
+  loop; lower findings are recorded, not required.
+- Re-review of a fix judges the lines the fix changed; untouched code does not
+  gain new requirements in the same PR.
+
+## Per-repository policy
+
+Each repository's existing governance policy (`.github/governance/policy.json`
+for public repositories, `governance/policy.json` for private ones) gains an
+`autoland` block. Organization `.github` repositories hold defaults; a
+repository overrides only what differs.
+
+```json
+"autoland": {
+  "enabled": true,
+  "merge_deploys": false,
+  "blocking_severity": "P1",
+  "owner_paths": [],
+  "lease_hours": 12,
+  "stuck": { "same_fingerprint": 3, "oscillation": true, "max_hours": 72 }
+}
+```
+
+`merge_deploys: true` (for example a reviewer Worker built on merge) turns every
+merge into `needs-human` until the owner adds `owner-approved`. `owner_paths`
+lists paths whose changes always need the owner.
+
+Precedence: built-in defaults < organization `.github/governance/autoland.json`
+< repository policy < the owner-managed `AGENTOPS_POLICY_OVERRIDES` repository
+variable of this repository (JSON keyed by `owner/repo`), which takes effect
+immediately without a pull request in the target repository.
+
+## Verification workflows agents can run
+
+Agents cannot start workflows (both Apps have `actions: read`), so deploy
+workflows stay out of their reach. Verification workflows that need a manual
+start (screenshots, visual checks, long suites) are listed per repository in
+`autoland.agent_dispatch`. An agent adds the label `agentops:run/<file>.yml` to
+its PR; Autoland removes the label and, if the file is listed, starts the
+default-branch version of that workflow with the CI App and input `pr`, so a PR
+cannot change what runs. Listed workflows must accept `pr` and check out that
+pull request themselves, and because they run pull request code they must use a
+read-only `GITHUB_TOKEN` and no secrets. Results
+come back as checks and artifacts, which the Builder App can read.
+
+Verification must not need real accounts or personal data: workflows render
+with synthetic or demo data, so their artifacts are safe even in public
+repositories. Production checks that need real credentials stay with the owner.
+
+## Escalation (what reaches the owner)
+
+| Agents handle | Owner handles |
+| --- | --- |
+| failing tests, lint, types, formatting | stuck PRs (no progress) |
+| review findings at blocking severity | P0 security findings, leaked credentials |
+| infrastructure flakes (rerun) | deploys, secrets, IAM, trading, money |
+| conflicts, branch behind base | authority grants, governance and policy changes |
+| dependency updates | merges in `merge_deploys` repositories, `owner_paths` |
+
+## Trust boundaries
+
+- Only the Coordinator App can update default branches (repository rules);
+  Builder pushes branches only.
+- The Coordinator never executes unreviewed code from the repository it
+  evaluates. A private `governance/merge_gate.py` runs only if its sha256 is in
+  `gates/allowlist.json` (versions merged through PrGovernance review or by the
+  owner); otherwise the PR is escalated.
+- Owner and account identifiers come from repository variables, not committed
+  files.
+- Review gating uses head-bound receipts; GitHub conversation resolution is not
+  required, so agents never resolve review threads to pass a gate.
+- Review evidence is the reviewer receipt comment from a listed reviewer bot
+  (`AGENTOPS_REVIEWER_LOGINS`; empty means nothing counts). Commit statuses such
+  as `ai-review` are not evidence for Autoland, because any workflow can post
+  them as `github-actions[bot]`. Unresolved findings that cannot be parsed block.
+- A PR without review evidence waits and escalates after `stuck.max_hours`; it is
+  never treated as reviewed, and only the owner overrides can drop the review
+  requirement.
+- Changes to governance files (`.github/governance/`, `governance/policy.json`,
+  `governance/merge_gate.py`, `CODEOWNERS`) always go to the owner.
+- State comments count only from the Coordinator bot account. Claims are posted
+  by the Builder bot and coordinate cooperating agents; they are not a security
+  boundary.
+- Pull requests that change this repository (the Coordinator itself) always go
+  to the owner.
+- The `coordinator` and `router-production` environments must allow deployments
+  from `main` only; otherwise a branch could run a modified workflow with the keys.
+- Only PRs that target the default branch are merged. GitHub API errors leave
+  the PR undecided; they never read as "no checks".
+
+## Owner steps (once)
+
+Create the CI App; store the Coordinator, router and CI keys plus the Cloudflare
+token as environment secrets; set the account variables; enable the Coordinator
+webhook and events; approve the router deployment; remove the
+conversation-resolution requirement from repository rules; uninstall the Codex
+App and delete the retired Gemini reviewer Workers. One scripted instruction
+covers all of them.

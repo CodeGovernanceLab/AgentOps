@@ -1,0 +1,85 @@
+name: Autoland
+
+# The coordinator role: evaluate Builder pull requests and merge the green ones.
+# repository_dispatch carries one PR from the webhook router (event-driven);
+# the schedule is the reconcile pass for missed events; workflow_dispatch is manual.
+on:
+  repository_dispatch:
+    types: [autoland]
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "owner/repo (empty = reconcile all owners)"
+        required: false
+        type: string
+      ref:
+        description: "PR number or head commit sha"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: autoland-${{ github.event.client_payload.repo || inputs.repo || 'reconcile' }}-${{ github.event.client_payload.ref || inputs.ref || 'all' }}
+  cancel-in-progress: false
+
+jobs:
+  land:
+    name: Autoland
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: coordinator
+    env:
+      # Repository variables (owner-managed); nothing account-specific is committed.
+      AGENTOPS_OWNERS: ${{ vars.AGENTOPS_OWNERS }}
+      AGENTOPS_OWNER_LOGIN: ${{ vars.AGENTOPS_OWNER_LOGIN }}
+      AGENTOPS_COORDINATOR_APP_ID: ${{ vars.AGENTOPS_COORDINATOR_APP_ID }}
+      AGENTOPS_CI_APP_ID: ${{ vars.AGENTOPS_CI_APP_ID }}
+      AGENTOPS_POLICY_OVERRIDES: ${{ vars.AGENTOPS_POLICY_OVERRIDES }}
+      AGENTOPS_BUILDER_LOGIN: ${{ vars.AGENTOPS_BUILDER_LOGIN }}
+      AGENTOPS_COORDINATOR_LOGIN: ${{ vars.AGENTOPS_COORDINATOR_LOGIN }}
+      AGENTOPS_REVIEWER_LOGINS: ${{ vars.AGENTOPS_REVIEWER_LOGINS }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure coordinator identities
+        env:
+          COORDINATOR_PRIVATE_KEY: ${{ secrets.COORDINATOR_PRIVATE_KEY }}
+          CI_PRIVATE_KEY: ${{ secrets.CI_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          for v in AGENTOPS_OWNERS AGENTOPS_OWNER_LOGIN AGENTOPS_COORDINATOR_APP_ID COORDINATOR_PRIVATE_KEY; do
+            [ -n "${!v}" ] || { echo "$v is not configured (repository variable or coordinator environment secret)"; exit 1; }
+          done
+          dir="$RUNNER_TEMP/agentops"; mkdir -p "$dir"; chmod 700 "$dir"
+          ( umask 077
+            printf '%s\n' "$COORDINATOR_PRIVATE_KEY" > "$dir/coordinator.pem"
+            [ -z "$CI_PRIVATE_KEY" ] || printf '%s\n' "$CI_PRIVATE_KEY" > "$dir/ci.pem"
+            {
+              echo "AGENTOPS_OWNERS=\"$AGENTOPS_OWNERS\""
+              echo "AGENTOPS_COORDINATOR_APP_ID=$AGENTOPS_COORDINATOR_APP_ID"
+              echo "AGENTOPS_COORDINATOR_KEY=$dir/coordinator.pem"
+              echo "AGENTOPS_OWNER_LOGIN=$AGENTOPS_OWNER_LOGIN"
+              if [ -n "$CI_PRIVATE_KEY" ] && [ -n "$AGENTOPS_CI_APP_ID" ]; then
+                echo "AGENTOPS_CI_APP_ID=$AGENTOPS_CI_APP_ID"
+                echo "AGENTOPS_CI_KEY=$dir/ci.pem"
+              fi
+            } > "$dir/config" )
+          echo "AGENTOPS_CONFIG=$dir/config" >> "$GITHUB_ENV"
+      - name: Evaluate and land
+        env:
+          TARGET_REPO: ${{ github.event.client_payload.repo || inputs.repo }}
+          TARGET_REF: ${{ github.event.client_payload.ref || inputs.ref }}
+        run: |
+          set -euo pipefail
+          echo "### Autoland" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$TARGET_REPO" ] && [ -n "$TARGET_REF" ]; then
+            bin/agentops-autoland "$TARGET_REPO" "$TARGET_REF"
+          else
+            bin/agentops-autoland
+          fi

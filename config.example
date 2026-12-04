@@ -1,27 +1,29 @@
-# AgentOps local config. Copy to ~/.config/agentops/config (mode 600).
+# AgentOps local config for a development host. Copy to ~/.config/agentops/config (mode 600).
 # Keep host-specific values here only; never commit the real file.
 
-# Roles this host plays: coordinator, executor, workstation (space separated).
-AGENTOPS_ROLES="coordinator"
+# Roles this host plays: workstation (developer) and/or executor.
+AGENTOPS_ROLES="workstation"
 
-# GitHub accounts whose installations this host should check in `agentops doctor`.
+# This agent's name in PR bodies and claims: <tool>@<host>, for example cursor@laptop.
+AGENTOPS_AGENT=<tool>@<host>
+
+# GitHub accounts to work in (also checked by `agentops doctor`).
 AGENTOPS_OWNERS="<owner-1> <owner-2>"
 
-# GitHub Apps (App IDs are public; keys are per host and never leave it).
+# Builder App (App IDs are public; the key is per host and never leaves it).
 AGENTOPS_BUILDER_APP_ID=<builder-app-id>
 AGENTOPS_BUILDER_KEY=~/.config/agent-apps/<builder-app>.pem
-AGENTOPS_COORDINATOR_APP_ID=<coordinator-app-id>
-AGENTOPS_COORDINATOR_KEY=~/.config/agent-apps/<coordinator-app>.pem
 
-# workstation only: agents work in clones under this directory.
+# Agents work in clones under this directory (git uses Builder tokens there).
 AGENTOPS_AGENT_DIR=~/agent-work
 
-# coordinator only: executor gate and records.
+# Executor gate, for hosts that dispatch tasks to an executor host.
 # Use $HOME (not ~) inside the quotes so the key path expands.
 AGENTOPS_EXECUTOR_SSH="ssh -p <port> -i $HOME/.ssh/<executor-key> <user>@<host>"
 AGENTOPS_RECORDS_DIR=~/AgentOpsRecords
 AGENTOPS_REPOS_ROOT=~/repos
 AGENTOPS_JOB_PREFIX=job
 AGENTOPS_EXECUTOR_SLOTS=4
-# Comment that asks the AI reviewer for a fresh review (empty = never comment).
-AGENTOPS_REVIEW_MENTION=
+
+# The Coordinator key is not configured on development hosts: it lives only in the
+# Autoland workflow's environment secrets (docs/router.md).

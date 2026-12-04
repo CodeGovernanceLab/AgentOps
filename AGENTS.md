@@ -13,12 +13,16 @@ across the owner's repositories without migrating credentials. Read
 
 - `bin/agentops-token` — mints short-lived GitHub App installation tokens; git credential helper.
 - `bin/agentops` — `doctor`, `gh` wrapper, `git-setup`.
-- `bin/agentops-pr` — coordinator: wait for checks, land a green pull request.
-- `bin/agentops-executor` — coordinator: send a task to the executor gate, apply the returned patch.
+- `bin/agentops-autoland` — Coordinator evaluator run by the `Autoland` workflow.
+- `bin/agentops-tasks` — developer side of the fix loop (`agentops tasks`).
+- `bin/agentops-pr` — manual helpers to wait for checks or land a pull request.
+- `bin/agentops-executor` — send a task to an executor host, apply the returned patch.
+- `gates/allowlist.json` — reviewed private merge-gate versions the Coordinator may run.
+- `router/` — Cloudflare Worker that turns Coordinator App webhooks into Autoland runs.
 - `bootstrap.sh` — prepares a host for its roles, then runs the doctor.
 - `config.example` — the only place host-specific values are described.
-- `docs/` — roles and authority, new-host steps, per-agent setup.
-- `tests/run.sh` — offline tests; CI runs them with shellcheck.
+- `docs/` — development workflow, roles and authority, router setup, new-host steps, per-agent setup.
+- `tests/` — offline tests (`bash tests/run.sh`); CI runs them with shellcheck.
 
 ## Local checks
 

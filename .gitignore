@@ -3,3 +3,5 @@
 .env*
 config
 !config.example
+__pycache__/
+*.pyc
