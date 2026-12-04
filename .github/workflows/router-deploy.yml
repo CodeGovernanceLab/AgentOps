@@ -1,0 +1,50 @@
+name: Deploy webhook router
+
+# Manual, owner-approved deployment of the Cloudflare Worker that turns Coordinator App
+# webhooks into Autoland runs. The router-production environment requires the owner's approval.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: router-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy router
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: router-production
+    defaults:
+      run:
+        working-directory: router
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test
+        run: node --test test/*.test.mjs
+      - name: Deploy and set secrets
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ROUTER_WEBHOOK_SECRET: ${{ secrets.ROUTER_WEBHOOK_SECRET }}
+          ROUTER_COORDINATOR_PRIVATE_KEY: ${{ secrets.ROUTER_COORDINATOR_PRIVATE_KEY }}
+          COORDINATOR_APP_ID: ${{ vars.AGENTOPS_COORDINATOR_APP_ID }}
+          BUILDER_LOGIN: ${{ vars.AGENTOPS_BUILDER_LOGIN }}
+          ALLOWED_OWNERS: ${{ vars.AGENTOPS_OWNERS }}
+          DISPATCH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          for v in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID ROUTER_WEBHOOK_SECRET ROUTER_COORDINATOR_PRIVATE_KEY COORDINATOR_APP_ID BUILDER_LOGIN ALLOWED_OWNERS; do
+            [ -n "${!v}" ] || { echo "$v is not set (router-production secret or repository variable)"; exit 1; }
+          done
+          W="npx --yes --package wrangler@4.167.0 -- wrangler"
+          $W deploy --var "COORDINATOR_APP_ID:$COORDINATOR_APP_ID" --var "BUILDER_LOGIN:$BUILDER_LOGIN" \
+            --var "ALLOWED_OWNERS:$ALLOWED_OWNERS" --var "DISPATCH_REPO:$DISPATCH_REPO"
+          printf '%s' "$ROUTER_WEBHOOK_SECRET" | $W secret put WEBHOOK_SECRET
+          printf '%s\n' "$ROUTER_COORDINATOR_PRIVATE_KEY" | $W secret put COORDINATOR_PRIVATE_KEY

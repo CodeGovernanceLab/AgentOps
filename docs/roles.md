@@ -22,6 +22,18 @@ Merge gates verify who added `agent-approved` (Coordinator) and
 - Coordinator: merge once every required check is green and the repository's
   merge path is satisfied, then continue the follow-on wiring.
 
+## Automatic merging
+
+The Coordinator role does not run on any development host. The `Autoland`
+workflow in this repository holds the Coordinator and CI App keys in the
+`coordinator` environment (main branch only) and runs `bin/agentops-autoland`
+per pull request when the webhook router dispatches an event, and as an hourly
+reconcile pass. Each run evaluates once and exits: it merges green Builder pull
+requests, labels `agent:needs-fix` for the author agent, reruns infrastructure
+flakes, updates branches behind the base, or escalates with `needs-human`.
+Rules come from each repository's policy; see [design.md](design.md) and
+[router.md](router.md).
+
 ## What stays with the owner
 
 - Deploys and anything where a merge triggers a deploy (check the repository's

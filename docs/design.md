@@ -1,6 +1,6 @@
 # AI-agent governance design
 
-Status: proposed. Implementation follows this document; later changes update it.
+Status: accepted (owner, 2026-12-04). Implementation follows this document; later changes update it.
 
 ## Goals
 
@@ -102,8 +102,13 @@ repository overrides only what differs.
 ```
 
 `merge_deploys: true` (for example a reviewer Worker built on merge) turns every
-merge into `needs-human`. `owner_paths` lists paths whose changes always need
-the owner.
+merge into `needs-human` until the owner adds `owner-approved`. `owner_paths`
+lists paths whose changes always need the owner.
+
+Precedence: built-in defaults < organization `.github/governance/autoland.json`
+< repository policy < the owner-managed `AGENTOPS_POLICY_OVERRIDES` repository
+variable of this repository (JSON keyed by `owner/repo`), which takes effect
+immediately without a pull request in the target repository.
 
 ## Escalation (what reaches the owner)
 
@@ -119,9 +124,10 @@ the owner.
 
 - Only the Coordinator App can update default branches (repository rules);
   Builder pushes branches only.
-- The Coordinator never executes code from the repository it evaluates. Private
-  gates run only if their file hash matches a reviewed PrGovernance release;
-  private copies are synchronized to those releases.
+- The Coordinator never executes unreviewed code from the repository it
+  evaluates. A private `governance/merge_gate.py` runs only if its sha256 is in
+  `gates/allowlist.json` (versions merged through PrGovernance review or by the
+  owner); otherwise the PR is escalated.
 - Owner and account identifiers come from repository variables, not committed
   files.
 - Review gating uses head-bound receipts; GitHub conversation resolution is not

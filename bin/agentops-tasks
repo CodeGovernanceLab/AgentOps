@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Developer side of the fix loop (see docs/design.md).
+
+  agentops-tasks                 list Builder PRs labelled agent:needs-fix: mine, claimable, claimed
+  agentops-tasks claim <repo> <n> [hours]   claim one for this agent (default: the PR's lease)
+
+This agent is AGENTOPS_AGENT (for example "cursor@laptop"); PR bodies name their
+owner agent with a line "Agent: <tool>@<host>". A PR is yours if it names you;
+anyone may claim it once its lease (set by the Coordinator) has expired and no
+other claim is active.
+"""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import re
+import sys
+import urllib.parse
+from datetime import timedelta
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+_loader = importlib.machinery.SourceFileLoader("autoland", str(HERE / "agentops-autoland"))
+_spec = importlib.util.spec_from_loader("autoland", _loader)
+al = importlib.util.module_from_spec(_spec)
+_loader.exec_module(al)
+
+CLAIM_MARK = "<!-- agentops-claim "
+
+
+def pr_agent(body: str) -> str:
+    m = re.search(r"^Agent:\s*(\S+)", body or "", re.M)
+    return m.group(1) if m else ""
+
+
+def active_claim(comments, builder):
+    for c in reversed(comments):
+        body = c.get("body") or ""
+        if al.norm_login(c["user"]["login"]) == builder and body.startswith(CLAIM_MARK):
+            try:
+                claim = json.loads(body[len(CLAIM_MARK):body.index(" -->")])
+            except ValueError:
+                continue
+            if al.parse_iso(claim["until"]) > al.now():
+                return claim
+            return None
+    return None
+
+
+def coordinator_state(comments, coordinator):
+    for c in reversed(comments):
+        body = c.get("body") or ""
+        if al.norm_login(c["user"]["login"]) == coordinator and body.startswith(al.STATE_MARK):
+            try:
+                return json.loads(body[len(al.STATE_MARK):body.index(" -->")])
+            except ValueError:
+                return {}
+    return {}
+
+
+def classify(me, item, comments, builder, coordinator):
+    owner_agent = pr_agent(item.get("body"))
+    claim = active_claim(comments, builder)
+    if claim:
+        return ("mine" if claim["agent"] == me else f"claimed by {claim['agent']}"), claim
+    if owner_agent == me:
+        return "mine", None
+    lease = coordinator_state(comments, coordinator).get("lease_until")
+    if not owner_agent or (lease and al.parse_iso(lease) <= al.now()):
+        return "claimable", None
+    return f"reserved for {owner_agent} until {lease or '?'}", None
+
+
+def main(argv):
+    cfg = al.load_config()
+    me = cfg.get("AGENTOPS_AGENT", "")
+    owners = cfg.get("AGENTOPS_OWNERS", "").split()
+    builder = al.norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN", "cgl-agent-builder"))
+    coordinator = al.norm_login(cfg.get("AGENTOPS_COORDINATOR_LOGIN", "cgl-agent-coordinator"))
+    if not me:
+        raise SystemExit("set AGENTOPS_AGENT (for example cursor@laptop) in the config")
+
+    if argv[:1] == ["claim"]:
+        repo, n = argv[1], int(argv[2])
+        tok = al.mint("builder", repo.split("/")[0])
+        gh = al.GitHub(tok)
+        comments = gh.pages(f"/repos/{repo}/issues/{n}/comments")
+        item = gh.get(f"/repos/{repo}/issues/{n}") or {}
+        status, claim = classify(me, item, comments, builder, coordinator)
+        if status not in ("mine", "claimable"):
+            raise SystemExit(f"{repo}#{n}: {status}")
+        hours = float(argv[3]) if len(argv) > 3 else 4.0
+        until = al.iso(al.now() + timedelta(hours=hours))
+        body = f'{CLAIM_MARK}{json.dumps({"agent": me, "until": until})} -->\nClaimed by `{me}` until {until}.'
+        gh.call("POST", f"/repos/{repo}/issues/{n}/comments", {"body": body})
+        print(f"{repo}#{n}: claimed until {until}")
+        return 0
+
+    for owner in owners:
+        tok = al.mint("builder", owner)
+        if not tok:
+            print(f"{owner}: no builder token")
+            continue
+        gh = al.GitHub(tok)
+        q = f'is:pr is:open user:{owner} author:app/{builder} label:"agent:needs-fix"'
+        for item in gh.pages(f"/search/issues?q={urllib.parse.quote(q)}", "items"):
+            repo = item["repository_url"].split("/repos/")[1]
+            comments = gh.pages(f"/repos/{repo}/issues/{item['number']}/comments")
+            status, _ = classify(me, item, comments, builder, coordinator)
+            print(f"{status:<12} {repo}#{item['number']}  {item['title']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
