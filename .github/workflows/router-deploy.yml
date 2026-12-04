@@ -35,7 +35,7 @@ jobs:
           ROUTER_WEBHOOK_SECRET: ${{ secrets.ROUTER_WEBHOOK_SECRET }}
           ROUTER_COORDINATOR_PRIVATE_KEY: ${{ secrets.ROUTER_COORDINATOR_PRIVATE_KEY }}
           COORDINATOR_APP_ID: ${{ vars.AGENTOPS_COORDINATOR_APP_ID }}
-          BUILDER_LOGIN: ${{ vars.AGENTOPS_BUILDER_LOGIN }}
+          BUILDER_LOGIN: ${{ vars.AGENTOPS_AUTHORS || vars.AGENTOPS_BUILDER_LOGIN }}
           ALLOWED_OWNERS: ${{ vars.AGENTOPS_OWNERS }}
           DISPATCH_REPO: ${{ github.repository }}
         run: |

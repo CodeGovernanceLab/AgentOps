@@ -50,6 +50,10 @@ opened ──> checks + review ──> green ───────────�
 - `needs-human`: the PR is assigned to the owner and the owner is mentioned in
   a comment, so GitHub notifies them. Nothing else notifies.
 - `do-not-merge/hold`: set by a person; the Coordinator never merges a held PR.
+- Autoland acts for the authors in `AGENTOPS_AUTHORS` (default: the Builder
+  App). Adding a user account covers pull requests agents opened under it before
+  the Builder identity existed; that account keeps drafts or `do-not-merge/hold`
+  for anything it does not want merged automatically.
 
 ## Ownership and leases
 

@@ -164,6 +164,8 @@ class Coordinator:
         self.builder = norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN", "cgl-agent-builder"))
         self.coordinator = norm_login(cfg.get("AGENTOPS_COORDINATOR_LOGIN", "cgl-agent-coordinator"))
         self.owner_login = cfg.get("AGENTOPS_OWNER_LOGIN", "")
+        # PR authors Autoland acts for: "<app>[bot]" entries must be App bots, others user accounts.
+        self.authors = cfg.get("AGENTOPS_AUTHORS", "").split() or [f"{self.builder}[bot]"]
         allow = json.loads((ROOT / "gates/allowlist.json").read_text())
         self.gate_hashes = set(allow.get("merge_gate_sha256", []))
         self.gh: dict[str, GitHub] = {}
@@ -303,6 +305,12 @@ class Coordinator:
             return items if review.get("unresolved_findings") else []
         return None
 
+    def is_author(self, user: dict) -> bool:
+        login = user.get("login", "")
+        if login not in self.authors:
+            return False
+        return user.get("type") == ("Bot" if login.endswith("[bot]") else "User")
+
     def is_reviewer(self, user: dict) -> bool:
         login = user.get("login", "")
         if user.get("type") != "Bot" or not login.endswith("[bot]"):
@@ -338,7 +346,7 @@ class Coordinator:
         pr = gh.get(f"/repos/{repo}/pulls/{n}")
         if not pr or pr.get("state") != "open" or pr.get("draft"):
             return "skip"
-        if not is_bot(pr.get("user") or {}, self.builder):
+        if not self.is_author(pr.get("user") or {}):
             return "skip"
         if pr["base"]["ref"] != (pr["base"].get("repo") or {}).get("default_branch", pr["base"]["ref"]):
             return "skip"
@@ -569,8 +577,14 @@ class Coordinator:
             if gh is None:
                 self.out(f"{owner}: no coordinator token")
                 continue
-            q = f"is:pr is:open draft:false user:{owner} author:app/{self.builder}"
-            items = gh.pages(f"/search/issues?q={urllib.parse.quote(q)}", "items")
+            items = []
+            for author in self.authors:
+                who = f"app/{author[:-5]}" if author.endswith("[bot]") else author
+                q = f"is:pr is:open draft:false user:{owner} author:{who}"
+                try:
+                    items += gh.pages(f"/search/issues?q={urllib.parse.quote(q)}", "items")
+                except (ApiError, urllib.error.URLError) as err:
+                    self.out(f"{owner}: search failed ({err})")
             for it in items:
                 repo = it["repository_url"].split("/repos/")[1]
                 results.append(self.evaluate(repo, it["number"]))
