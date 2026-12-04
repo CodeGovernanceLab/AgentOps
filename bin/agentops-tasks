@@ -99,7 +99,7 @@ def main(argv):
         status, claim = classify(me, item, comments, builder, coordinator)
         if status not in ("mine", "claimable"):
             raise SystemExit(f"{repo}#{n}: {status}")
-        hours = float(argv[3]) if len(argv) > 3 else 4.0
+        hours = min(max(float(argv[3]) if len(argv) > 3 else 4.0, 0.5), 24.0)
         until = al.iso(al.now() + timedelta(hours=hours))
         body = f'{CLAIM_MARK}{json.dumps({"agent": me, "until": until})} -->\nClaimed by `{me}` until {until}.'
         status, _ = gh.call("POST", f"/repos/{repo}/issues/{n}/comments", {"body": body})

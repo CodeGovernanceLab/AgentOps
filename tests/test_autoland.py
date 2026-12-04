@@ -133,6 +133,17 @@ class AutolandTests(unittest.TestCase):
         files = {f"/repos/{REPO}/pulls/1/files": [{"filename": ".github/governance/policy.json"}]}
         self.assertIn("owner paths", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=files))[2])
 
+    def test_coordinator_repository_changes_need_the_owner(self):
+        os.environ["GITHUB_REPOSITORY"] = REPO
+        try:
+            self.assertIn("coordinator itself", run(routes(pr(), [ok_run], [risk_ok]))[2])
+        finally:
+            del os.environ["GITHUB_REPOSITORY"]
+
+    def test_invalid_policy_is_skipped_not_crashing(self):
+        res = run(routes(pr(), [bad_run], [risk_ok], policy={"autoland": {"stuck": 5}}))[2]
+        self.assertIn("invalid policy", res)
+
     def test_repository_policy_cannot_disable_review(self):
         res = run(routes(pr(), [ok_run], [risk_ok], comments=[], policy={"autoland": {"require_review": False}}))[2]
         self.assertEqual(res, "wait")

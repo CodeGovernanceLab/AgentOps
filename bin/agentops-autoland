@@ -173,8 +173,7 @@ class Coordinator:
             self.overrides = {k.lower(): v for k, v in json.loads(raw).items()}
         except (ValueError, AttributeError) as err:
             raise SystemExit(f"AGENTOPS_POLICY_OVERRIDES is not a JSON object: {err}")
-        # Review receipts count only from these bot accounts (space separated); default: any App bot
-        # whose login ends in "-reviewer[bot]".
+        # Review receipts count only from these bot accounts (space separated). Empty: none count.
         self.reviewers = set(cfg.get("AGENTOPS_REVIEWER_LOGINS", "").split())
         self.status_creator = cfg.get("AGENTOPS_GOVERNANCE_STATUS_CREATOR", "github-actions[bot]")
 
@@ -325,8 +324,10 @@ class Coordinator:
     def evaluate(self, repo: str, n: int) -> str:
         try:
             return self._evaluate(repo, n)
-        except ApiError as err:
+        except (ApiError, urllib.error.URLError, TimeoutError) as err:
             return self.say(repo, n, f"GitHub API error ({err}); nothing decided, retrying later")
+        except (TypeError, ValueError, KeyError, AttributeError) as err:
+            return self.say(repo, n, f"invalid policy or payload ({err!r}); skipped")
 
     def _evaluate(self, repo: str, n: int) -> str:
         if not self.owned(repo):
@@ -372,12 +373,12 @@ class Coordinator:
             if all(v[1] for v in logs.values()) and reruns < pol["max_flake_reruns"]:
                 ci = self.api(repo.split("/")[0], "ci")
                 if ci is not None:
-                    for r in failed:
-                        if (r.get("app") or {}).get("slug") == "github-actions":
-                            self.act(ci, "POST", f"/repos/{repo}/actions/jobs/{r['id']}/rerun")
-                    st.setdefault("reruns", {})[sha] = reruns + 1
-                    self.save_state(gh, repo, n, cid, st, f"rerunning infrastructure failures on `{sha[:7]}`")
-                    return self.say(repo, n, "rerun flaky jobs")
+                    ok = [self.act(ci, "POST", f"/repos/{repo}/actions/jobs/{r['id']}/rerun")[0] < 300
+                          for r in failed if (r.get("app") or {}).get("slug") == "github-actions"]
+                    if ok and all(ok):
+                        st.setdefault("reruns", {})[sha] = reruns + 1
+                        self.save_state(gh, repo, n, cid, st, f"rerunning infrastructure failures on `{sha[:7]}`")
+                        return self.say(repo, n, "rerun flaky jobs")
 
         if ms == "behind":
             self.act(gh, "PUT", f"/repos/{repo}/pulls/{n}/update-branch", {"expected_head_sha": sha})
@@ -390,7 +391,6 @@ class Coordinator:
         tpl = statuses.get("pr-template")
         if tpl and tpl["state"] in ("failure", "error"):
             blockers.append(f"pr-template: {tpl.get('description')}")
-        ai = statuses.get("ai-review")
         found = self.findings(gh, repo, n, sha, pol["blocking_severity"])
         if found:
             blockers += found
@@ -476,6 +476,8 @@ class Coordinator:
         sha = pr["head"]["sha"]
         self.label(gh, repo, n, labels, remove=[NEEDS_FIX])
         if OWNER_OK not in labels:
+            if repo.lower() == os.environ.get("GITHUB_REPOSITORY", "").lower():
+                return self.escalate(gh, repo, n, labels, cid, st, "changes the coordinator itself; owner approval needed")
             if pol.get("merge_deploys"):
                 return self.escalate(gh, repo, n, labels, cid, st, "merging this repository deploys; owner approval needed")
             hit = self.owner_paths_hit(gh, repo, n, list(pol.get("owner_paths", [])) + GOVERNANCE_PATHS)
@@ -522,14 +524,16 @@ class Coordinator:
             try:
                 verdict = json.loads(dry.stdout[dry.stdout.index("{"):])
             except ValueError:
-                return self.say(repo, n, "gate output unreadable; will retry")
+                return self.waiting(gh, repo, n, labels, cid, st, pol, "merge gate output unreadable")
             reasons = verdict.get("reasons") or []
             if verdict.get("verdict") == "pass":
                 if self.dry:
                     return self.say(repo, n, "would merge through gate")
                 real = subprocess.run([sys.executable, str(gate), "--repo", repo, "--pr", str(n)],
                                       capture_output=True, text=True, env=env, cwd=tmp)
-                return self.say(repo, n, "merged by gate" if real.returncode == 0 else "gate merge refused; will retry")
+                if real.returncode == 0:
+                    return self.say(repo, n, "merged by gate")
+                return self.waiting(gh, repo, n, labels, cid, st, pol, "merge gate refused the merge")
         if any("label" in r for r in reasons) and CLEAR not in labels and len(reasons) == 1:
             self.label(gh, repo, n, labels, add=[CLEAR])
             return self.say(repo, n, "labeled agent-approved")

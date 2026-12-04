@@ -119,7 +119,8 @@ start (screenshots, visual checks, long suites) are listed per repository in
 its PR; Autoland removes the label and, if the file is listed, starts the
 default-branch version of that workflow with the CI App and input `pr`, so a PR
 cannot change what runs. Listed workflows must accept `pr` and check out that
-pull request themselves. Results
+pull request themselves, and because they run pull request code they must use a
+read-only `GITHUB_TOKEN` and no secrets. Results
 come back as checks and artifacts, which the Builder App can read.
 
 Verification must not need real accounts or personal data: workflows render
@@ -160,6 +161,10 @@ repositories. Production checks that need real credentials stay with the owner.
 - State comments count only from the Coordinator bot account. Claims are posted
   by the Builder bot and coordinate cooperating agents; they are not a security
   boundary.
+- Pull requests that change this repository (the Coordinator itself) always go
+  to the owner.
+- The `coordinator` and `router-production` environments must allow deployments
+  from `main` only; otherwise a branch could run a modified workflow with the keys.
 - Only PRs that target the default branch are merged. GitHub API errors leave
   the PR undecided; they never read as "no checks".
 

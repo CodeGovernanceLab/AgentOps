@@ -19,24 +19,25 @@ test("signature: accepts a valid HMAC, rejects others", async () => {
 test("targets: pull_request from the Builder only, not drafts", () => {
   const pr = { number: 7, draft: false, user: { login: BUILDER } };
   assert.deepEqual(targets("pull_request", { action: "labeled", repository: repo, pull_request: pr }, BUILDER, OWNERS), [{ repo: "o/r", ref: "7" }]);
-  assert.deepEqual(targets("pull_request", { action: "labeled", repository: repo, pull_request: { ...pr, draft: true } }, BUILDER), []);
-  assert.deepEqual(targets("pull_request", { action: "labeled", repository: repo, pull_request: { ...pr, user: { login: "someone" } } }, BUILDER), []);
-  assert.deepEqual(targets("pull_request", { action: "synchronize", repository: repo, pull_request: pr }, BUILDER), []);
+  assert.deepEqual(targets("pull_request", { action: "labeled", repository: repo, pull_request: { ...pr, draft: true } }, BUILDER, OWNERS), []);
+  assert.deepEqual(targets("pull_request", { action: "labeled", repository: repo, pull_request: { ...pr, user: { login: "someone" } } }, BUILDER, OWNERS), []);
+  assert.deepEqual(targets("pull_request", { action: "synchronize", repository: repo, pull_request: pr }, BUILDER, OWNERS), []);
+  assert.deepEqual(targets("pull_request", { action: "labeled", repository: repo, pull_request: pr }, "", OWNERS), [], "no builder login dispatches nothing");
 });
 
 test("targets: check_suite maps PRs, ignores default-branch suites (no Autoland loop)", () => {
   const suite = (s) => ({ action: "completed", repository: repo, check_suite: s });
   assert.deepEqual(targets("check_suite", suite({ pull_requests: [{ number: 3, base: { repo: { full_name: "o/r" } } }] }), "", OWNERS), [{ repo: "o/r", ref: "3" }]);
-  assert.deepEqual(targets("check_suite", suite({ pull_requests: [], head_branch: "main", head_sha: "a".repeat(40) })), []);
+  assert.deepEqual(targets("check_suite", suite({ pull_requests: [], head_branch: "main", head_sha: "a".repeat(40) }), "", OWNERS), []);
   assert.deepEqual(targets("check_suite", suite({ pull_requests: [], head_branch: "feat/x", head_sha: "b".repeat(40) }), "", OWNERS), [{ repo: "o/r", ref: "b".repeat(40) }]);
 });
 
 test("targets: status only on success with a sha", () => {
   assert.deepEqual(targets("status", { state: "success", sha: "c".repeat(40), repository: repo }, "", OWNERS), [{ repo: "o/r", ref: "c".repeat(40) }]);
-  assert.deepEqual(targets("status", { state: "pending", sha: "c".repeat(40), repository: repo }), []);
-  assert.deepEqual(targets("push", { repository: repo }), []);
+  assert.deepEqual(targets("status", { state: "pending", sha: "c".repeat(40), repository: repo }, "", OWNERS), []);
+  assert.deepEqual(targets("push", { repository: repo }, "", OWNERS), []);
   const onMain = { state: "success", sha: "d".repeat(40), repository: repo, branches: [{ name: "main" }] };
-  assert.deepEqual(targets("status", onMain), []);
+  assert.deepEqual(targets("status", onMain, "", OWNERS), []);
 });
 
 test("targets: only allowed owners", () => {
