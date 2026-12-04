@@ -1,0 +1,66 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { generateKeyPairSync, createPublicKey, verify, createHmac } from "node:crypto";
+import worker, { verifySignature, targets, appJwt, dispatchAll } from "../src/index.js";
+
+const BUILDER = "cgl-agent-builder[bot]";
+const repo = { full_name: "o/r", default_branch: "main" };
+const sign = (secret, body) => "sha256=" + createHmac("sha256", secret).update(body).digest("hex");
+
+test("signature: accepts a valid HMAC, rejects others", async () => {
+  const body = '{"a":1}';
+  assert.equal(await verifySignature("s3cret", body, sign("s3cret", body)), true);
+  assert.equal(await verifySignature("s3cret", body, sign("other", body)), false);
+  assert.equal(await verifySignature("s3cret", body, null), false);
+  assert.equal(await verifySignature("", body, sign("", body)), false);
+});
+
+test("targets: pull_request from the Builder only, not drafts", () => {
+  const pr = { number: 7, draft: false, user: { login: BUILDER } };
+  assert.deepEqual(targets("pull_request", { action: "labeled", repository: repo, pull_request: pr }, BUILDER), [{ repo: "o/r", ref: "7" }]);
+  assert.deepEqual(targets("pull_request", { action: "labeled", repository: repo, pull_request: { ...pr, draft: true } }, BUILDER), []);
+  assert.deepEqual(targets("pull_request", { action: "labeled", repository: repo, pull_request: { ...pr, user: { login: "someone" } } }, BUILDER), []);
+  assert.deepEqual(targets("pull_request", { action: "synchronize", repository: repo, pull_request: pr }, BUILDER), []);
+});
+
+test("targets: check_suite maps PRs, ignores default-branch suites (no Autoland loop)", () => {
+  const suite = (s) => ({ action: "completed", repository: repo, check_suite: s });
+  assert.deepEqual(targets("check_suite", suite({ pull_requests: [{ number: 3, base: { repo: { full_name: "o/r" } } }] })), [{ repo: "o/r", ref: "3" }]);
+  assert.deepEqual(targets("check_suite", suite({ pull_requests: [], head_branch: "main", head_sha: "a".repeat(40) })), []);
+  assert.deepEqual(targets("check_suite", suite({ pull_requests: [], head_branch: "feat/x", head_sha: "b".repeat(40) })), [{ repo: "o/r", ref: "b".repeat(40) }]);
+});
+
+test("targets: status only on success with a sha", () => {
+  assert.deepEqual(targets("status", { state: "success", sha: "c".repeat(40), repository: repo }), [{ repo: "o/r", ref: "c".repeat(40) }]);
+  assert.deepEqual(targets("status", { state: "pending", sha: "c".repeat(40), repository: repo }), []);
+  assert.deepEqual(targets("push", { repository: repo }), []);
+});
+
+test("appJwt: signs with a PKCS#1 GitHub App key", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const pem = privateKey.export({ type: "pkcs1", format: "pem" });
+  const jwt = await appJwt("42", pem, 1_700_000_000);
+  const [h, c, s] = jwt.split(".");
+  assert.equal(JSON.parse(Buffer.from(c, "base64url")).iss, "42");
+  assert.ok(verify("sha256", Buffer.from(`${h}.${c}`), createPublicKey(privateKey), Buffer.from(s, "base64url")));
+});
+
+test("dispatchAll and fetch: one repository_dispatch per target, scoped token", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const env = { DISPATCH_REPO: "cg/AgentOps", COORDINATOR_APP_ID: "1", COORDINATOR_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }), WEBHOOK_SECRET: "w", BUILDER_LOGIN: BUILDER };
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push([init.method, url.replace("https://api.github.com", ""), init.body ? JSON.parse(init.body) : null]);
+    if (url.endsWith("/installation")) return new Response(JSON.stringify({ id: 9 }), { status: 200 });
+    if (url.endsWith("/access_tokens")) return new Response(JSON.stringify({ token: "t" }), { status: 201 });
+    return new Response(null, { status: 204 });
+  };
+  const body = JSON.stringify({ action: "completed", repository: repo, check_suite: { pull_requests: [{ number: 5, base: { repo: { full_name: "o/r" } } }] } });
+  const req = new Request("https://router.example/", { method: "POST", body, headers: { "x-github-event": "check_suite", "x-hub-signature-256": sign("w", body) } });
+  const res = await worker.fetch(req, env);
+  assert.equal(res.status, 202);
+  assert.deepEqual(calls[1][2], { repositories: ["AgentOps"], permissions: { contents: "write" } });
+  assert.deepEqual(calls[2], ["POST", "/repos/cg/AgentOps/dispatches", { event_type: "autoland", client_payload: { repo: "o/r", ref: "5" } }]);
+  const bad = new Request("https://router.example/", { method: "POST", body, headers: { "x-github-event": "check_suite", "x-hub-signature-256": sign("x", body) } });
+  assert.equal((await worker.fetch(bad, env)).status, 401);
+});

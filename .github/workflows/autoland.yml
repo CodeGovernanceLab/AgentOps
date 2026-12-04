@@ -7,7 +7,7 @@ on:
   repository_dispatch:
     types: [autoland]
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "23 * * * *"
   workflow_dispatch:
     inputs:
       repo:

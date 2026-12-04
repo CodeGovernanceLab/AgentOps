@@ -1,0 +1,10 @@
+name = "agentops-router"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[vars]
+COORDINATOR_APP_ID = "6049156"
+DISPATCH_REPO = "CodeGovernanceLab/AgentOps"
+BUILDER_LOGIN = "cgl-agent-builder[bot]"
+# Secrets (set by the deploy workflow): WEBHOOK_SECRET, COORDINATOR_PRIVATE_KEY

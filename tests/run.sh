@@ -132,5 +132,10 @@ land >/dev/null || true; nt grep -q '^merge' "$tmp/fx/actions.log"
 nt git grep -nE '([0-9]{1,3}\.){3}[0-9]{1,3}' -- ':!tests/run.sh' ':!.github/'
 nt git grep -n 'PRIVATE KEY-----' -- ':!tests/run.sh'
 
+# webhook router (Cloudflare Worker) unit tests
+if command -v node >/dev/null; then
+  if node --test router/test/*.test.mjs >/dev/null 2>&1; then pass=$((pass+1)); else echo "FAIL: router tests (node --test router/test/*.test.mjs)"; failn=$((failn+1)); fi
+else echo "skip: node not installed"; fi
+
 echo "tests: $pass passed, $failn failed"
 [ "$failn" = 0 ]

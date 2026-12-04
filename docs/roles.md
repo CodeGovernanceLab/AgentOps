@@ -30,7 +30,9 @@ environment (main branch only) and runs `bin/agentops-autoland`:
 
 - per pull request, when the webhook router dispatches an event (checks
   finished, review status changed, label added); and
-- as a reconcile pass on a schedule, for missed events.
+- as an hourly reconcile pass, for missed events.
+
+Setup and event flow: [router.md](router.md).
 
 Each run evaluates once and exits. It merges pull requests authored by the
 Builder App once every check has finished without failure and the repository's
