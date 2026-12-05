@@ -3,10 +3,13 @@
 // or head sha), and sends repository_dispatch "autoland" to the AgentOps repository.
 
 const API = "https://api.github.com";
+const TELEGRAM_API = "https://api.telegram.org";
 const UA = "agentops-router";
 const enc = new TextEncoder();
 const DISPATCH_STATUS_CONTEXTS = new Set(["risk-gate", "ai-review", "clearing-label"]);
 const DISPATCH_SUITE_CONCLUSIONS = new Set(["success", "failure", "cancelled", "timed_out"]);
+const ALERT_WORKFLOW_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure"]);
+const IGNORED_ALERT_WORKFLOW_EVENTS = new Set(["pull_request", "pull_request_target"]);
 
 export function hex(buf) {
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -113,6 +116,55 @@ export async function dispatchAll(env, list, fetchImpl = fetch) {
   }
 }
 
+export function telegramAlert(event, p, allowedOwners = "") {
+  const repo = p.repository?.full_name;
+  if (!repo) return null;
+  const owners = allowedOwners.split(/[\s,]+/).filter(Boolean).map((o) => o.toLowerCase());
+  if (!owners.includes(repo.split("/")[0].toLowerCase())) return null;
+  if (event === "workflow_run") {
+    const run = p.workflow_run;
+    if (p.action !== "completed" || !run) return null;
+    if (!ALERT_WORKFLOW_CONCLUSIONS.has(run.conclusion || "")) return null;
+    if (IGNORED_ALERT_WORKFLOW_EVENTS.has(run.event || "")) return null;
+    const lines = [
+      `[GitHub Actions 失败] ${repo}`,
+      `Workflow: ${run.name || "unknown"} (${run.event || "unknown"})`,
+      `结论: ${run.conclusion} | 分支: ${run.head_branch || "-"}`,
+    ];
+    if (run.html_url) lines.push(run.html_url);
+    return lines.join("\n");
+  }
+  if (event === "pull_request") {
+    const pr = p.pull_request;
+    if (p.action !== "labeled" || p.label?.name !== "needs-human" || !pr) return null;
+    const lines = [
+      `[PR 需人工处理] ${repo}#${pr.number}`,
+      `标题: ${pr.title || "-"}`,
+      `作者: ${pr.user?.login || "-"}`,
+    ];
+    if (pr.html_url) lines.push(pr.html_url);
+    return lines.join("\n");
+  }
+  return null;
+}
+
+export async function sendTelegramAlert(env, text, fetchImpl = fetch) {
+  const token = String(env.TELEGRAM_BOT_TOKEN || "").trim();
+  const chatId = String(env.TELEGRAM_CHAT_ID || "").trim();
+  if (!token || !chatId || !text) return false;
+  const res = await fetchImpl(`${TELEGRAM_API}/bot${token}/sendMessage`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "user-agent": UA },
+    body: JSON.stringify({
+      chat_id: chatId,
+      text,
+      disable_web_page_preview: true,
+    }),
+  });
+  if (!res.ok) throw new Error(`Telegram sendMessage: ${res.status}`);
+  return true;
+}
+
 export default {
   async fetch(request, env) {
     if (request.method !== "POST") return new Response("agentops-router\n", { status: 200 });
@@ -123,9 +175,18 @@ export default {
     const event = request.headers.get("x-github-event") || "";
     let payload;
     try { payload = JSON.parse(body); } catch { return new Response("bad json\n", { status: 400 }); }
+    const alertText = telegramAlert(event, payload, env.ALLOWED_OWNERS || "");
+    let alerted = false;
+    if (alertText) {
+      try {
+        alerted = await sendTelegramAlert(env, alertText);
+      } catch (err) {
+        console.error("telegram alert failed:", String(err));
+      }
+    }
     const seen = new Set();
     const list = targets(event, payload, env.BUILDER_LOGIN, env.ALLOWED_OWNERS || "").filter((t) => !seen.has(t.repo + t.ref) && seen.add(t.repo + t.ref));
-    if (!list.length) return new Response(null, { status: 204 });
+    if (!list.length) return new Response(null, { status: alerted ? 202 : 204 });
     try {
       await dispatchAll(env, list);
     } catch (err) {
