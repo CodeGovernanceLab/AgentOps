@@ -27,16 +27,20 @@ test("targets: pull_request from the Builder only, not drafts", () => {
 
 test("targets: check_suite maps PRs, ignores default-branch suites (no Autoland loop)", () => {
   const suite = (s) => ({ action: "completed", repository: repo, check_suite: s });
-  assert.deepEqual(targets("check_suite", suite({ pull_requests: [{ number: 3, base: { repo: { full_name: "o/r" } } }] }), "", OWNERS), [{ repo: "o/r", ref: "3" }]);
+  assert.deepEqual(targets("check_suite", suite({ conclusion: "success", pull_requests: [{ number: 3, base: { repo: { full_name: "o/r" } } }] }), "", OWNERS), [{ repo: "o/r", ref: "3" }]);
+  assert.deepEqual(targets("check_suite", suite({ conclusion: "skipped", pull_requests: [{ number: 3, base: { repo: { full_name: "o/r" } } }] }), "", OWNERS), []);
+  assert.deepEqual(targets("check_suite", suite({ conclusion: "neutral", pull_requests: [{ number: 3, base: { repo: { full_name: "o/r" } } }] }), "", OWNERS), []);
   assert.deepEqual(targets("check_suite", suite({ pull_requests: [], head_branch: "main", head_sha: "a".repeat(40) }), "", OWNERS), []);
   assert.deepEqual(targets("check_suite", suite({ pull_requests: [], head_branch: "feat/x", head_sha: "b".repeat(40) }), "", OWNERS), [{ repo: "o/r", ref: "b".repeat(40) }]);
 });
 
-test("targets: status only on success with a sha", () => {
-  assert.deepEqual(targets("status", { state: "success", sha: "c".repeat(40), repository: repo }, "", OWNERS), [{ repo: "o/r", ref: "c".repeat(40) }]);
-  assert.deepEqual(targets("status", { state: "pending", sha: "c".repeat(40), repository: repo }, "", OWNERS), []);
+test("targets: status only on success with a sha and relevant governance context", () => {
+  assert.deepEqual(targets("status", { state: "success", context: "risk-gate", sha: "c".repeat(40), repository: repo }, "", OWNERS), [{ repo: "o/r", ref: "c".repeat(40) }]);
+  assert.deepEqual(targets("status", { state: "success", context: "ai-review", sha: "c".repeat(40), repository: repo }, "", OWNERS), [{ repo: "o/r", ref: "c".repeat(40) }]);
+  assert.deepEqual(targets("status", { state: "success", context: "pr-template", sha: "c".repeat(40), repository: repo }, "", OWNERS), []);
+  assert.deepEqual(targets("status", { state: "pending", context: "risk-gate", sha: "c".repeat(40), repository: repo }, "", OWNERS), []);
   assert.deepEqual(targets("push", { repository: repo }, "", OWNERS), []);
-  const onMain = { state: "success", sha: "d".repeat(40), repository: repo, branches: [{ name: "main" }] };
+  const onMain = { state: "success", context: "risk-gate", sha: "d".repeat(40), repository: repo, branches: [{ name: "main" }] };
   assert.deepEqual(targets("status", onMain, "", OWNERS), []);
 });
 
