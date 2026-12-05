@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, createPublicKey, verify, createHmac } from "node:crypto";
-import worker, { verifySignature, targets, appJwt, dispatchAll } from "../src/index.js";
+import worker, { verifySignature, targets, telegramAlert, sendTelegramAlert, appJwt, dispatchAll } from "../src/index.js";
 
 const BUILDER = "cgl-agent-builder[bot]";
 const OWNERS = "o";
@@ -84,4 +84,50 @@ test("dispatchAll and fetch: one repository_dispatch per target, scoped token", 
   assert.deepEqual(calls[2], ["POST", "/repos/cg/AgentOps/dispatches", { event_type: "autoland", client_payload: { repo: "o/r", ref: "5" } }]);
   const bad = new Request("https://router.example/", { method: "POST", body, headers: { "x-github-event": "check_suite", "x-hub-signature-256": sign("x", body) } });
   assert.equal((await worker.fetch(bad, env)).status, 401);
+});
+
+test("telegramAlert: alerts on non-PR workflow_run failures and needs-human PR labels only", () => {
+  const wf = (overrides) => ({
+    action: "completed",
+    repository: repo,
+    workflow_run: { name: "nightly-sync", event: "schedule", conclusion: "failure", head_branch: "main", html_url: "https://github.com/o/r/actions/runs/1", ...overrides },
+  });
+  const msg = telegramAlert("workflow_run", wf({}), OWNERS);
+  assert.match(msg, /\[GitHub Actions 失败\] o\/r/);
+  assert.match(msg, /nightly-sync \(schedule\)/);
+  assert.equal(telegramAlert("workflow_run", wf({ conclusion: "success" }), OWNERS), null);
+  assert.equal(telegramAlert("workflow_run", wf({ event: "pull_request" }), OWNERS), null);
+  assert.equal(telegramAlert("workflow_run", wf({ event: "pull_request_target" }), OWNERS), null);
+  assert.equal(telegramAlert("workflow_run", wf({}), "other"), null);
+
+  const prPayload = {
+    action: "labeled",
+    label: { name: "needs-human" },
+    repository: repo,
+    pull_request: { number: 12, title: "Update workflow", user: { login: BUILDER }, html_url: "https://github.com/o/r/pull/12" },
+  };
+  const prMsg = telegramAlert("pull_request", prPayload, OWNERS);
+  assert.match(prMsg, /\[PR 需人工处理\] o\/r#12/);
+  assert.equal(telegramAlert("pull_request", { ...prPayload, label: { name: "autoland" } }, OWNERS), null);
+});
+
+test("sendTelegramAlert and fetch: forwards workflow_run failure without failing when unset", async () => {
+  assert.equal(await sendTelegramAlert({}, "hello"), false);
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push([url, JSON.parse(init.body)]);
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  const env = { WEBHOOK_SECRET: "w", ALLOWED_OWNERS: OWNERS, TELEGRAM_BOT_TOKEN: "tok123", TELEGRAM_CHAT_ID: "999" };
+  const body = JSON.stringify({
+    action: "completed",
+    repository: repo,
+    workflow_run: { name: "deploy", event: "push", conclusion: "failure", head_branch: "main", html_url: "https://github.com/o/r/actions/runs/2" },
+  });
+  const req = new Request("https://router.example/", { method: "POST", body, headers: { "x-github-event": "workflow_run", "x-hub-signature-256": sign("w", body) } });
+  const res = await worker.fetch(req, env);
+  assert.equal(res.status, 202);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], "https://api.telegram.org/bottok123/sendMessage");
+  assert.equal(calls[0][1].chat_id, "999");
 });
