@@ -561,6 +561,15 @@ class Coordinator:
                 self.label(gh, repo, n, labels, add=[CLEAR])
                 return self.say(repo, n, "labeled agent-approved")
             return self.waiting(gh, repo, n, labels, cid, st, pol, f"risk-gate: {desc}")
+        workflow_reason = (
+            "modifies .github/workflows (coordinator App lacks workflows permission; owner must merge manually)"
+        )
+        if (
+            st.get("escalated") == workflow_reason
+            and st.get("escalated_head") == sha
+            and NEEDS_HUMAN in labels
+        ):
+            return self.say(repo, n, f"needs human: {workflow_reason}")
         status, data = self.act(gh, "PUT", f"/repos/{repo}/pulls/{n}/merge",
                                 {"merge_method": pol["_merge_method"], "sha": sha})
         if status == 200:
@@ -570,6 +579,11 @@ class Coordinator:
             return self.say(repo, n, f"merged {((data or {}).get('sha') or sha)[:8]}")
         if status == 405:  # requirements not met yet (checks, labels, rules): wait, escalate only by time
             return self.waiting(gh, repo, n, labels, cid, st, pol, "GitHub reports merge requirements not met (405)")
+        if status == 403:
+            workflow_files = self.owner_paths_hit(gh, repo, n, [".github/workflows"])
+            if workflow_files:
+                st["escalated_head"] = sha
+                return self.escalate(gh, repo, n, labels, cid, st, workflow_reason, workflow_files[:5])
         refusals = st.setdefault("refusals", {})
         refusals[sha] = refusals.get(sha, 0) + 1
         if refusals[sha] >= 3:

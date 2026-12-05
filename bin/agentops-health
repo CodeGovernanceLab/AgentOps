@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Health check for event-driven Autoland: detect stale cleared PRs or silent
+webhook routing, auto-backfill Autoland, and maintain a deduplicated alert issue."""
+
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+BIN_DIR = Path(__file__).resolve().parent
+API = "https://api.github.com"
+ALERT_TITLE = "[Alert] Autoland event routing degraded"
+SKIP_LABELS = {"needs-human", "hold"}
+
+
+def parse_iso(ts: str):
+    if not ts:
+        return None
+    try:
+        return dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def find_stale_cleared_prs(prs, now=None, stale_minutes=30):
+    """Return open non-draft PRs whose risk-gate succeeded > stale_minutes ago."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    cutoff = now - dt.timedelta(minutes=stale_minutes)
+    stale = []
+    for pr in prs:
+        if str(pr.get("state", "open")).lower() != "open" or pr.get("draft"):
+            continue
+        labels = {
+            lbl.get("name") if isinstance(lbl, dict) else str(lbl)
+            for lbl in (pr.get("labels") or [])
+        }
+        if labels & SKIP_LABELS:
+            continue
+        if str(pr.get("risk_gate_state") or "").lower() != "success":
+            continue
+        cleared_at = parse_iso(pr.get("risk_gate_updated_at") or "")
+        if not cleared_at or cleared_at > cutoff:
+            continue
+        age_minutes = int((now - cleared_at).total_seconds() // 60)
+        stale.append({
+            "repo": pr.get("repo", ""),
+            "number": pr.get("number"),
+            "title": (pr.get("title") or "").strip(),
+            "url": pr.get("html_url") or "",
+            "cleared_at": pr.get("risk_gate_updated_at") or "",
+            "age_minutes": age_minutes,
+        })
+    stale.sort(key=lambda item: (-item["age_minutes"], item["repo"], item["number"] or 0))
+    return stale
+
+
+def evaluate_health(
+    stale_prs,
+    last_dispatch_at=None,
+    now=None,
+    router_silent_hours=6,
+    open_eligible_count=0,
+):
+    now = now or dt.datetime.now(dt.timezone.utc)
+    last_dt = parse_iso(last_dispatch_at) if isinstance(last_dispatch_at, str) else last_dispatch_at
+    reasons = []
+    router_silent = False
+
+    if stale_prs:
+        reasons.append(f"{len(stale_prs)} cleared PR(s) unmerged past threshold")
+        newest_cleared = max(
+            (parse_iso(p["cleared_at"]) for p in stale_prs if parse_iso(p["cleared_at"])),
+            default=None,
+        )
+        if last_dt is None or (newest_cleared and last_dt < newest_cleared):
+            router_silent = True
+            reasons.append(
+                f"no repository_dispatch received since newest cleared PR "
+                f"(last dispatch: {last_dt.isoformat() if last_dt else 'none'})"
+            )
+    elif open_eligible_count > 0:
+        if last_dt is None or (now - last_dt) > dt.timedelta(hours=router_silent_hours):
+            router_silent = True
+            reasons.append(
+                f"router silent for >{router_silent_hours}h with {open_eligible_count} open PR(s) "
+                f"(last dispatch: {last_dt.isoformat() if last_dt else 'none'})"
+            )
+
+    return {
+        "healthy": not reasons,
+        "router_silent": router_silent,
+        "reasons": reasons,
+        "stale_prs": stale_prs,
+        "last_dispatch_at": last_dt.isoformat() if last_dt else None,
+    }
+
+
+def format_health_report(result, owner_login="", backfill_results=None, stale_minutes=30):
+    lines = ["### Autoland Event Routing Health Check"]
+    if result["healthy"]:
+        lines.append(
+            f"- Status: **healthy** (last `repository_dispatch`: `{result['last_dispatch_at'] or 'n/a'}`)"
+        )
+        return "\n".join(lines)
+
+    if owner_login:
+        lines.append(f"@{owner_login} Autoland event routing health check detected an issue:")
+    lines.append("")
+    for reason in result["reasons"]:
+        lines.append(f"- {reason}")
+    if result["stale_prs"]:
+        lines.append(f"\n#### Cleared PRs Unmerged >{stale_minutes}m ({len(result['stale_prs'])})")
+        for item in result["stale_prs"]:
+            ref = f"{item['repo']}#{item['number']}"
+            link = f"[{ref}]({item['url']})" if item["url"] else ref
+            lines.append(f"- {link}: {item['title']} (cleared {item['age_minutes']}m ago)")
+    if backfill_results:
+        lines.append("\n#### Auto-Backfill Results")
+        for line in backfill_results:
+            lines.append(f"- {line}")
+    return "\n".join(lines)
+
+
+def token_for(owner: str) -> str:
+    out = subprocess.check_output(
+        [str(BIN_DIR / "agentops-token"), "coordinator", owner],
+        text=True,
+    ).strip()
+    if not out:
+        raise RuntimeError(f"empty coordinator token for {owner}")
+    return out
+
+
+def gh_request(token: str, method: str, path: str, body=None):
+    url = path if path.startswith("http") else f"{API}{path}"
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "agentops-health/1.0",
+            "X-GitHub-Api-Version": "2022-11-28",
+            **({"Content-Type": "application/json"} if data is not None else {}),
+        },
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw) if raw else {}
+
+
+def list_candidate_prs(owners, authors):
+    candidates = []
+    seen = set()
+    for owner in owners:
+        try:
+            token = token_for(owner)
+        except Exception as exc:
+            print(f"warning: coordinator token failed for {owner}: {exc}", file=sys.stderr)
+            continue
+        for author in authors:
+            who = f"app/{author[:-5]}" if author.endswith("[bot]") else author
+            q = f"is:pr is:open draft:false user:{owner} author:{who}"
+            try:
+                res = gh_request(token, "GET", f"/search/issues?q={urllib.parse.quote(q)}&per_page=100")
+            except urllib.error.HTTPError as exc:
+                print(f"warning: search failed for {owner}/{author}: {exc}", file=sys.stderr)
+                continue
+            for item in res.get("items") or []:
+                repo = item["repository_url"].split("/repos/")[1]
+                key = (repo, item["number"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                try:
+                    pr = gh_request(token, "GET", f"/repos/{repo}/pulls/{item['number']}")
+                    sha = (pr.get("head") or {}).get("sha") or ""
+                    combined = gh_request(token, "GET", f"/repos/{repo}/commits/{sha}/status") if sha else {}
+                except urllib.error.HTTPError:
+                    continue
+                risk_state = ""
+                risk_updated = ""
+                for st in combined.get("statuses") or []:
+                    if st.get("context") == "risk-gate":
+                        risk_state = st.get("state") or ""
+                        risk_updated = st.get("updated_at") or st.get("created_at") or ""
+                        break
+                candidates.append({
+                    "repo": repo,
+                    "number": pr.get("number"),
+                    "title": pr.get("title") or "",
+                    "html_url": pr.get("html_url") or "",
+                    "state": pr.get("state") or "open",
+                    "draft": bool(pr.get("draft")),
+                    "labels": pr.get("labels") or [],
+                    "risk_gate_state": risk_state,
+                    "risk_gate_updated_at": risk_updated,
+                })
+    return candidates
+
+
+def last_repository_dispatch_at(token: str, agentops_repo: str):
+    if not token or not agentops_repo:
+        return None
+    try:
+        res = gh_request(
+            token,
+            "GET",
+            f"/repos/{agentops_repo}/actions/workflows/autoland.yml/runs?event=repository_dispatch&per_page=1",
+        )
+        runs = res.get("workflow_runs") or []
+        return runs[0].get("created_at") if runs else None
+    except urllib.error.HTTPError:
+        return None
+
+
+def sync_alert_issue(token: str, agentops_repo: str, healthy: bool, body: str):
+    if not token or not agentops_repo:
+        return
+    try:
+        issues = gh_request(token, "GET", f"/repos/{agentops_repo}/issues?state=open&per_page=100")
+    except urllib.error.HTTPError as exc:
+        print(f"warning: failed to list alert issues: {exc}", file=sys.stderr)
+        return
+    existing = next((it for it in issues if it.get("title") == ALERT_TITLE and "pull_request" not in it), None)
+    if healthy:
+        if existing:
+            gh_request(
+                token,
+                "POST",
+                f"/repos/{agentops_repo}/issues/{existing['number']}/comments",
+                {"body": "Autoland event routing recovered; closing alert."},
+            )
+            gh_request(
+                token,
+                "PATCH",
+                f"/repos/{agentops_repo}/issues/{existing['number']}",
+                {"state": "closed"},
+            )
+        return
+    if existing:
+        gh_request(
+            token,
+            "PATCH",
+            f"/repos/{agentops_repo}/issues/{existing['number']}",
+            {"body": body},
+        )
+    else:
+        gh_request(
+            token,
+            "POST",
+            f"/repos/{agentops_repo}/issues",
+            {"title": ALERT_TITLE, "body": body},
+        )
+
+
+def main() -> int:
+    owners = os.environ.get("AGENTOPS_OWNERS", "").split()
+    authors = (
+        os.environ.get("AGENTOPS_AUTHORS")
+        or os.environ.get("AGENTOPS_BUILDER_LOGIN")
+        or ""
+    ).split()
+    owner_login = os.environ.get("AGENTOPS_OWNER_LOGIN", "").strip()
+    agentops_repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    stale_minutes = int(os.environ.get("AGENTOPS_STALE_MINUTES", "30"))
+    router_silent_hours = float(os.environ.get("AGENTOPS_ROUTER_SILENT_HOURS", "6"))
+    max_backfill = int(os.environ.get("AGENTOPS_MAX_BACKFILL", "10"))
+    auto_backfill = os.environ.get("AGENTOPS_AUTO_BACKFILL", "true").lower() != "false"
+    gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
+
+    if not owners or not authors:
+        print("AGENTOPS_OWNERS and AGENTOPS_AUTHORS must be configured", file=sys.stderr)
+        return 1
+
+    candidates = list_candidate_prs(owners, authors)
+    stale_prs = find_stale_cleared_prs(candidates, stale_minutes=stale_minutes)
+    last_dispatch = last_repository_dispatch_at(gh_token, agentops_repo)
+    result = evaluate_health(
+        stale_prs,
+        last_dispatch_at=last_dispatch,
+        router_silent_hours=router_silent_hours,
+        open_eligible_count=len(candidates),
+    )
+
+    backfill_results = []
+    if auto_backfill and stale_prs:
+        for item in stale_prs[:max_backfill]:
+            ref = f"{item['repo']}#{item['number']}"
+            proc = subprocess.run(
+                [sys.executable, str(BIN_DIR / "agentops-autoland"), item["repo"], str(item["number"])],
+                capture_output=True,
+                text=True,
+            )
+            summary = (proc.stdout or proc.stderr or f"exit {proc.returncode}").strip().splitlines()[-1]
+            backfill_results.append(f"`{ref}` -> {summary}")
+
+    report = format_health_report(
+        result,
+        owner_login=owner_login,
+        backfill_results=backfill_results,
+        stale_minutes=stale_minutes,
+    )
+    print(report)
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        with open(summary_path, "a", encoding="utf-8") as fh:
+            fh.write(report + "\n")
+
+    sync_alert_issue(gh_token, agentops_repo, result["healthy"], report)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
