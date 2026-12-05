@@ -47,7 +47,7 @@ jobs:
       AGENTOPS_COORDINATOR_LOGIN: ${{ vars.AGENTOPS_COORDINATOR_LOGIN }}
       AGENTOPS_REVIEWER_LOGINS: ${{ vars.AGENTOPS_REVIEWER_LOGINS }}
       AGENTOPS_STALE_MINUTES: ${{ inputs.stale_minutes || '30' }}
-      AGENTOPS_AUTO_BACKFILL: ${{ inputs.auto_backfill == false && 'false' || 'true' }}
+      AGENTOPS_AUTO_BACKFILL: ${{ github.event_name == 'workflow_dispatch' && inputs.auto_backfill == false && 'false' || 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -16,10 +16,10 @@ class HealthCheckTests(unittest.TestCase):
         now = dt.datetime(2026, 12, 5, 20, 30, tzinfo=dt.timezone.utc)
         prs = [
             {
-                "repo": "QuantStrategyLab/QuantAdvisorResearch",
+                "repo": "acme/example-service",
                 "number": 166,
                 "title": "feat: cleared 45m ago",
-                "html_url": "https://github.com/QuantStrategyLab/QuantAdvisorResearch/pull/166",
+                "html_url": "https://github.com/acme/example-service/pull/166",
                 "state": "open",
                 "draft": False,
                 "labels": [{"name": "owner-approved"}],
@@ -27,7 +27,7 @@ class HealthCheckTests(unittest.TestCase):
                 "risk_gate_updated_at": "2026-12-05T19:45:00Z",
             },
             {
-                "repo": "Pigbibi/App",
+                "repo": "acme/app",
                 "number": 10,
                 "title": "freshly cleared 10m ago",
                 "state": "open",
@@ -37,7 +37,7 @@ class HealthCheckTests(unittest.TestCase):
                 "risk_gate_updated_at": "2026-12-05T20:20:00Z",
             },
             {
-                "repo": "Pigbibi/App",
+                "repo": "acme/app",
                 "number": 11,
                 "title": "already needs-human",
                 "state": "open",
@@ -47,7 +47,7 @@ class HealthCheckTests(unittest.TestCase):
                 "risk_gate_updated_at": "2026-12-05T18:00:00Z",
             },
             {
-                "repo": "Pigbibi/App",
+                "repo": "acme/app",
                 "number": 12,
                 "title": "still pending risk-gate",
                 "state": "open",
@@ -61,28 +61,39 @@ class HealthCheckTests(unittest.TestCase):
         self.assertEqual([p["number"] for p in stale], [166])
         self.assertEqual(stale[0]["age_minutes"], 45)
 
-    def test_evaluate_health_detects_router_silence_and_formats_report(self):
+    def test_evaluate_health_detects_router_silence_and_redacts_public_alert(self):
         now = dt.datetime(2026, 12, 5, 20, 30, tzinfo=dt.timezone.utc)
         stale = [{
-            "repo": "QuantStrategyLab/QuantAdvisorResearch",
+            "repo": "acme/private-repo",
             "number": 166,
-            "title": "feat: cleared",
-            "url": "https://github.com/QuantStrategyLab/QuantAdvisorResearch/pull/166",
+            "title": "feat: secret title",
+            "url": "https://github.com/acme/private-repo/pull/166",
             "cleared_at": "2026-12-05T19:54:31Z",
             "age_minutes": 35,
         }]
         res = health.evaluate_health(stale, last_dispatch_at="2026-12-05T17:32:07Z", now=now)
         self.assertFalse(res["healthy"])
         self.assertTrue(res["router_silent"])
-        report = health.format_health_report(
+        detailed = health.format_health_report(
             res,
-            owner_login="Pigbibi",
-            backfill_results=["`QuantStrategyLab/QuantAdvisorResearch#166` -> merged abc12345"],
+            owner_login="boss",
+            backfill_results=["`acme/private-repo#166` -> merged abc12345"],
+            include_pr_details=True,
         )
-        self.assertIn("@Pigbibi", report)
-        self.assertIn("QuantAdvisorResearch#166", report)
-        self.assertIn("no repository_dispatch received", report)
-        self.assertIn("Auto-Backfill Results", report)
+        self.assertIn("@boss", detailed)
+        self.assertIn("acme/private-repo#166", detailed)
+        self.assertIn("Auto-Backfill Results", detailed)
+
+        public = health.format_health_report(
+            res,
+            owner_login="boss",
+            backfill_results=["`acme/private-repo#166` -> merged abc12345"],
+            include_pr_details=False,
+        )
+        self.assertIn("@boss", public)
+        self.assertIn("1 cleared PR(s) exceeded 30m", public)
+        self.assertNotIn("private-repo", public)
+        self.assertNotIn("secret title", public)
 
         ok = health.evaluate_health([], last_dispatch_at="2026-12-05T20:10:00Z", now=now, open_eligible_count=2)
         self.assertTrue(ok["healthy"])

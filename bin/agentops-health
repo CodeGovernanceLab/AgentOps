@@ -100,7 +100,13 @@ def evaluate_health(
     }
 
 
-def format_health_report(result, owner_login="", backfill_results=None, stale_minutes=30):
+def format_health_report(
+    result,
+    owner_login="",
+    backfill_results=None,
+    stale_minutes=30,
+    include_pr_details=True,
+):
     lines = ["### Autoland Event Routing Health Check"]
     if result["healthy"]:
         lines.append(
@@ -113,16 +119,23 @@ def format_health_report(result, owner_login="", backfill_results=None, stale_mi
     lines.append("")
     for reason in result["reasons"]:
         lines.append(f"- {reason}")
-    if result["stale_prs"]:
+    if result["stale_prs"] and include_pr_details:
         lines.append(f"\n#### Cleared PRs Unmerged >{stale_minutes}m ({len(result['stale_prs'])})")
         for item in result["stale_prs"]:
             ref = f"{item['repo']}#{item['number']}"
             link = f"[{ref}]({item['url']})" if item["url"] else ref
             lines.append(f"- {link}: {item['title']} (cleared {item['age_minutes']}m ago)")
-    if backfill_results:
+    elif result["stale_prs"]:
+        lines.append(
+            f"\n- {len(result['stale_prs'])} cleared PR(s) exceeded {stale_minutes}m; "
+            "see the workflow run summary for repository details (omitted from public issue)."
+        )
+    if backfill_results and include_pr_details:
         lines.append("\n#### Auto-Backfill Results")
         for line in backfill_results:
             lines.append(f"- {line}")
+    elif backfill_results:
+        lines.append(f"\n- Auto-backfill attempted for {len(backfill_results)} PR(s).")
     return "\n".join(lines)
 
 
@@ -230,35 +243,38 @@ def sync_alert_issue(token: str, agentops_repo: str, healthy: bool, body: str):
         print(f"warning: failed to list alert issues: {exc}", file=sys.stderr)
         return
     existing = next((it for it in issues if it.get("title") == ALERT_TITLE and "pull_request" not in it), None)
-    if healthy:
+    try:
+        if healthy:
+            if existing:
+                gh_request(
+                    token,
+                    "POST",
+                    f"/repos/{agentops_repo}/issues/{existing['number']}/comments",
+                    {"body": "Autoland event routing recovered; closing alert."},
+                )
+                gh_request(
+                    token,
+                    "PATCH",
+                    f"/repos/{agentops_repo}/issues/{existing['number']}",
+                    {"state": "closed"},
+                )
+            return
         if existing:
-            gh_request(
-                token,
-                "POST",
-                f"/repos/{agentops_repo}/issues/{existing['number']}/comments",
-                {"body": "Autoland event routing recovered; closing alert."},
-            )
             gh_request(
                 token,
                 "PATCH",
                 f"/repos/{agentops_repo}/issues/{existing['number']}",
-                {"state": "closed"},
+                {"body": body},
             )
-        return
-    if existing:
-        gh_request(
-            token,
-            "PATCH",
-            f"/repos/{agentops_repo}/issues/{existing['number']}",
-            {"body": body},
-        )
-    else:
-        gh_request(
-            token,
-            "POST",
-            f"/repos/{agentops_repo}/issues",
-            {"title": ALERT_TITLE, "body": body},
-        )
+        else:
+            gh_request(
+                token,
+                "POST",
+                f"/repos/{agentops_repo}/issues",
+                {"title": ALERT_TITLE, "body": body},
+            )
+    except urllib.error.HTTPError as exc:
+        print(f"warning: failed to update alert issue: {exc}", file=sys.stderr)
 
 
 def main() -> int:
@@ -299,7 +315,8 @@ def main() -> int:
                 capture_output=True,
                 text=True,
             )
-            summary = (proc.stdout or proc.stderr or f"exit {proc.returncode}").strip().splitlines()[-1]
+            raw_out = (proc.stdout or proc.stderr or "").strip().splitlines()
+            summary = raw_out[-1] if raw_out else f"exit {proc.returncode}"
             backfill_results.append(f"`{ref}` -> {summary}")
 
     report = format_health_report(
@@ -307,6 +324,7 @@ def main() -> int:
         owner_login=owner_login,
         backfill_results=backfill_results,
         stale_minutes=stale_minutes,
+        include_pr_details=True,
     )
     print(report)
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -314,7 +332,15 @@ def main() -> int:
         with open(summary_path, "a", encoding="utf-8") as fh:
             fh.write(report + "\n")
 
-    sync_alert_issue(gh_token, agentops_repo, result["healthy"], report)
+    # Never leak private repository/PR identifiers into issues on the public AgentOps repo.
+    public_alert = format_health_report(
+        result,
+        owner_login=owner_login,
+        backfill_results=backfill_results,
+        stale_minutes=stale_minutes,
+        include_pr_details=False,
+    )
+    sync_alert_issue(gh_token, agentops_repo, result["healthy"], public_alert)
     return 0
 
 
