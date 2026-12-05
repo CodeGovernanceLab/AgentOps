@@ -363,6 +363,36 @@ class AutolandTests(unittest.TestCase):
         self.assertEqual(len(c.findings(g, REPO, 1, SHA, "P3")), 2)
         self.assertIsNone(c.findings(g, REPO, 1, "c" * 40, "P1"))
 
+    def test_workflow_403_merge_refusal_escalates_immediately_without_retry(self):
+        extra = {f"/repos/{REPO}/pulls/1/files": [{"filename": ".github/workflows/ci.yml"}]}
+        r = routes(pr(labels=[{"name": "owner-approved"}]), [ok_run], [ai_ok, risk_ok], extra=extra)
+        r["merge_status"] = 403
+        _, fake, res = run(r)
+        self.assertIn("needs human", res)
+        self.assertIn(".github/workflows", res)
+        comments = [w[2]["body"] for w in fake.writes if w[0] == "POST" and w[1].endswith("/comments")]
+        self.assertTrue(any("@boss needs a human" in b and ".github/workflows" in b for b in comments))
+        self.assertTrue(any(w[0] == "POST" and w[1].endswith("/labels") and "needs-human" in w[2]["labels"] for w in fake.writes))
+
+        # Subsequent event on the same head after escalation does not retry PUT /merge.
+        state_comment = next(b for b in comments if "agentops-state" in b)
+        receipt = {
+            "id": 3,
+            "user": REVIEWER,
+            "body": '<!-- ai-review-receipt:v1 {"review":{"commit_sha":"%s","status":"completed","unresolved_findings":false}} -->' % SHA,
+        }
+        r2 = routes(
+            pr(labels=[{"name": "owner-approved"}, {"name": "needs-human"}]),
+            [ok_run],
+            [ai_ok, risk_ok],
+            comments=[receipt, {"id": 9, "user": {"login": "acme-coordinator[bot]", "type": "Bot"}, "body": state_comment}],
+            extra=extra,
+        )
+        r2["merge_status"] = 403
+        _, fake2, res2 = run(r2, {"AGENTOPS_COORDINATOR_LOGIN": "acme-coordinator[bot]"})
+        self.assertIn("needs human", res2)
+        self.assertFalse(any(w[0] == "PUT" and w[1].endswith("/merge") for w in fake2.writes))
+
 
 if __name__ == "__main__":
     unittest.main()

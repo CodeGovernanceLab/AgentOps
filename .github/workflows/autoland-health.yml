@@ -1,0 +1,82 @@
+name: Autoland health check
+
+# Periodic watchdog for event-driven Autoland: flags cleared PRs unmerged past
+# threshold or a silent webhook router, auto-backfills Autoland for stale PRs,
+# and maintains a single deduplicated alert issue on this repository.
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      stale_minutes:
+        description: "Flag cleared PRs unmerged for more than this many minutes"
+        required: false
+        default: "30"
+        type: string
+      auto_backfill:
+        description: "Run Autoland backfill for stale cleared PRs"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  issues: write
+  actions: read
+
+concurrency:
+  group: autoland-health
+  cancel-in-progress: false
+
+jobs:
+  health:
+    name: Autoland health check
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: coordinator
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+      AGENTOPS_OWNERS: ${{ vars.AGENTOPS_OWNERS }}
+      AGENTOPS_OWNER_LOGIN: ${{ vars.AGENTOPS_OWNER_LOGIN }}
+      AGENTOPS_COORDINATOR_APP_ID: ${{ vars.AGENTOPS_COORDINATOR_APP_ID }}
+      AGENTOPS_CI_APP_ID: ${{ vars.AGENTOPS_CI_APP_ID }}
+      AGENTOPS_POLICY_OVERRIDES: ${{ vars.AGENTOPS_POLICY_OVERRIDES }}
+      AGENTOPS_BUILDER_LOGIN: ${{ vars.AGENTOPS_BUILDER_LOGIN }}
+      AGENTOPS_AUTHORS: ${{ vars.AGENTOPS_AUTHORS }}
+      AGENTOPS_COORDINATOR_LOGIN: ${{ vars.AGENTOPS_COORDINATOR_LOGIN }}
+      AGENTOPS_REVIEWER_LOGINS: ${{ vars.AGENTOPS_REVIEWER_LOGINS }}
+      AGENTOPS_STALE_MINUTES: ${{ inputs.stale_minutes || '30' }}
+      AGENTOPS_AUTO_BACKFILL: ${{ github.event_name == 'workflow_dispatch' && inputs.auto_backfill == false && 'false' || 'true' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure coordinator identities
+        env:
+          COORDINATOR_PRIVATE_KEY: ${{ secrets.COORDINATOR_PRIVATE_KEY }}
+          CI_PRIVATE_KEY: ${{ secrets.CI_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          for v in AGENTOPS_OWNERS AGENTOPS_OWNER_LOGIN AGENTOPS_COORDINATOR_APP_ID AGENTOPS_REVIEWER_LOGINS COORDINATOR_PRIVATE_KEY; do
+            [ -n "${!v}" ] || { echo "$v is not configured"; exit 1; }
+          done
+          dir="$RUNNER_TEMP/agentops"; mkdir -p "$dir"; chmod 700 "$dir"
+          ( umask 077
+            printf '%s\n' "$COORDINATOR_PRIVATE_KEY" > "$dir/coordinator.pem"
+            [ -z "$CI_PRIVATE_KEY" ] || printf '%s\n' "$CI_PRIVATE_KEY" > "$dir/ci.pem"
+            {
+              echo "AGENTOPS_OWNERS=\"$AGENTOPS_OWNERS\""
+              echo "AGENTOPS_COORDINATOR_APP_ID=$AGENTOPS_COORDINATOR_APP_ID"
+              echo "AGENTOPS_COORDINATOR_KEY=$dir/coordinator.pem"
+              echo "AGENTOPS_OWNER_LOGIN=$AGENTOPS_OWNER_LOGIN"
+              if [ -n "$CI_PRIVATE_KEY" ] && [ -n "$AGENTOPS_CI_APP_ID" ]; then
+                echo "AGENTOPS_CI_APP_ID=$AGENTOPS_CI_APP_ID"
+                echo "AGENTOPS_CI_KEY=$dir/ci.pem"
+              fi
+            } > "$dir/config" )
+          echo "AGENTOPS_CONFIG=$dir/config" >> "$GITHUB_ENV"
+      - name: Run Autoland health check
+        run: |
+          set -euo pipefail
+          python3 bin/agentops-health

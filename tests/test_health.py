@@ -1,0 +1,104 @@
+import datetime as dt
+import importlib.machinery
+import importlib.util
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+loader = importlib.machinery.SourceFileLoader("agentops_health", str(ROOT / "bin" / "agentops-health"))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+health = importlib.util.module_from_spec(spec)
+loader.exec_module(health)
+
+
+class HealthCheckTests(unittest.TestCase):
+    def test_find_stale_cleared_prs_filters_threshold_and_labels(self):
+        now = dt.datetime(2026, 12, 5, 20, 30, tzinfo=dt.timezone.utc)
+        prs = [
+            {
+                "repo": "acme/example-service",
+                "number": 166,
+                "title": "feat: cleared 45m ago",
+                "html_url": "https://github.com/acme/example-service/pull/166",
+                "state": "open",
+                "draft": False,
+                "labels": [{"name": "owner-approved"}],
+                "risk_gate_state": "success",
+                "risk_gate_updated_at": "2026-12-05T19:45:00Z",
+            },
+            {
+                "repo": "acme/app",
+                "number": 10,
+                "title": "freshly cleared 10m ago",
+                "state": "open",
+                "draft": False,
+                "labels": [],
+                "risk_gate_state": "success",
+                "risk_gate_updated_at": "2026-12-05T20:20:00Z",
+            },
+            {
+                "repo": "acme/app",
+                "number": 11,
+                "title": "already needs-human",
+                "state": "open",
+                "draft": False,
+                "labels": [{"name": "needs-human"}],
+                "risk_gate_state": "success",
+                "risk_gate_updated_at": "2026-12-05T18:00:00Z",
+            },
+            {
+                "repo": "acme/app",
+                "number": 12,
+                "title": "still pending risk-gate",
+                "state": "open",
+                "draft": False,
+                "labels": [],
+                "risk_gate_state": "pending",
+                "risk_gate_updated_at": "2026-12-05T18:00:00Z",
+            },
+        ]
+        stale = health.find_stale_cleared_prs(prs, now=now, stale_minutes=30)
+        self.assertEqual([p["number"] for p in stale], [166])
+        self.assertEqual(stale[0]["age_minutes"], 45)
+
+    def test_evaluate_health_detects_router_silence_and_redacts_public_alert(self):
+        now = dt.datetime(2026, 12, 5, 20, 30, tzinfo=dt.timezone.utc)
+        stale = [{
+            "repo": "acme/private-repo",
+            "number": 166,
+            "title": "feat: secret title",
+            "url": "https://github.com/acme/private-repo/pull/166",
+            "cleared_at": "2026-12-05T19:54:31Z",
+            "age_minutes": 35,
+        }]
+        res = health.evaluate_health(stale, last_dispatch_at="2026-12-05T17:32:07Z", now=now)
+        self.assertFalse(res["healthy"])
+        self.assertTrue(res["router_silent"])
+        detailed = health.format_health_report(
+            res,
+            owner_login="boss",
+            backfill_results=["`acme/private-repo#166` -> merged abc12345"],
+            include_pr_details=True,
+        )
+        self.assertIn("@boss", detailed)
+        self.assertIn("acme/private-repo#166", detailed)
+        self.assertIn("Auto-Backfill Results", detailed)
+
+        public = health.format_health_report(
+            res,
+            owner_login="boss",
+            backfill_results=["`acme/private-repo#166` -> merged abc12345"],
+            include_pr_details=False,
+        )
+        self.assertIn("@boss", public)
+        self.assertIn("1 cleared PR(s) exceeded 30m", public)
+        self.assertNotIn("private-repo", public)
+        self.assertNotIn("secret title", public)
+
+        ok = health.evaluate_health([], last_dispatch_at="2026-12-05T20:10:00Z", now=now, open_eligible_count=2)
+        self.assertTrue(ok["healthy"])
+        self.assertFalse(ok["router_silent"])
+
+
+if __name__ == "__main__":
+    unittest.main()
