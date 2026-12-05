@@ -5,6 +5,8 @@
 const API = "https://api.github.com";
 const UA = "agentops-router";
 const enc = new TextEncoder();
+const DISPATCH_STATUS_CONTEXTS = new Set(["risk-gate", "ai-review", "clearing-label"]);
+const DISPATCH_SUITE_CONCLUSIONS = new Set(["success", "failure", "cancelled", "timed_out"]);
 
 export function hex(buf) {
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -40,6 +42,7 @@ export function targets(event, p, builderLogin, allowedOwners = "") {
     case "check_suite": {
       const s = p.check_suite;
       if (p.action !== "completed" || !s) return [];
+      if (s.conclusion && !DISPATCH_SUITE_CONCLUSIONS.has(s.conclusion)) return [];
       const prs = (s.pull_requests || []).filter((pr) => pr.base?.repo?.full_name === repo || !pr.base?.repo);
       if (prs.length) return prs.map((pr) => ({ repo, ref: String(pr.number) }));
       // Default-branch suites carry no PR (including Autoland's own runs): nothing to land.
@@ -48,6 +51,7 @@ export function targets(event, p, builderLogin, allowedOwners = "") {
     }
     case "status": {
       if (p.state !== "success" || !/^[0-9a-f]{40}$/.test(p.sha || "")) return [];
+      if (p.context && !DISPATCH_STATUS_CONTEXTS.has(p.context)) return [];
       const branches = (p.branches || []).map((b) => b.name);
       if (branches.length && branches.every((b) => b === p.repository.default_branch)) return [];
       return [{ repo, ref: p.sha }];
