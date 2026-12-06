@@ -43,7 +43,7 @@ FLAKE_RE = re.compile(
 RUN_LABEL = "agentops:run/"
 # Changes to the rules themselves always go to the owner.
 GOVERNANCE_PATHS = [".github/governance", "governance/policy.json", "governance/merge_gate.py", "CODEOWNERS", ".github/CODEOWNERS"]
-DEFAULTS = {"enabled": True, "merge_deploys": False, "blocking_severity": "P1", "owner_paths": [],
+DEFAULTS = {"enabled": True, "merge_deploys": False, "blocking_severity": "P2", "owner_paths": [],
             "dependabot_auto": ["patch", "minor"], "dependabot_major": "review",
             "agent_dispatch": [],
             "lease_hours": 12, "max_flake_reruns": 3,
