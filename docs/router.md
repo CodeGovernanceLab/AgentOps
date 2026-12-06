@@ -3,9 +3,10 @@
 The coordinator role runs in this repository, not on a development host:
 
 ```
-GitHub (checks done, review status, label) --webhook--> agentops-router (Cloudflare Worker)
+GitHub (checks done, review receipt comment, label) --webhook--> agentops-router (Cloudflare Worker)
     --repository_dispatch "autoland" {repo, ref}--> Autoland workflow --> merge or leave a note
-Autoland schedule (hourly) --> reconcile pass for missed events
+agentops-router Cron Trigger (hourly)
+    --repository_dispatch "autoland-reconcile"--> Autoland workflow --> reconcile pass for missed events
 ```
 
 ## Owner setup (once)
@@ -31,8 +32,8 @@ Autoland schedule (hourly) --> reconcile pass for missed events
 5. **Deploy** with the "Deploy webhook router" workflow and approve it; the log
    shows the `workers.dev` URL.
 6. **Webhook** on the Coordinator App: active, URL = router, secret =
-   `ROUTER_WEBHOOK_SECRET`, events *Check suite*, *Pull request*, *Pull request
-   review*, *Status*.
+   `ROUTER_WEBHOOK_SECRET`, events *Check suite*, *Issue comments*,
+   *Pull request*, *Pull request review*, *Status*, *Workflow run*.
 7. **Repository rules**: do not require conversation resolution (review gating
    uses head-bound receipts).
 8. Remove Coordinator keys from development hosts.

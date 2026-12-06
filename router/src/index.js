@@ -26,13 +26,14 @@ export async function verifySignature(secret, body, header) {
 }
 
 // Map a webhook to the pull requests Autoland should evaluate.
-export function targets(event, p, builderLogin, allowedOwners = "") {
+export function targets(event, p, builderLogin, allowedOwners = "", reviewerLogins = "") {
   const repo = p.repository?.full_name;
   if (!repo) return [];
   const owners = allowedOwners.split(/[\s,]+/).filter(Boolean).map((o) => o.toLowerCase());
   // Fail closed: without an allowlist nothing is dispatched.
   if (!owners.includes(repo.split("/")[0].toLowerCase())) return [];
   const authors = String(builderLogin || "").split(/[\s,]+/).filter(Boolean);
+  const reviewers = String(reviewerLogins || "").split(/[\s,]+/).filter(Boolean);
   const fromBuilder = (pr) => authors.includes(pr?.user?.login);
   switch (event) {
     case "pull_request":
@@ -42,6 +43,14 @@ export function targets(event, p, builderLogin, allowedOwners = "") {
     case "pull_request_review":
       if (p.action !== "submitted" || !fromBuilder(p.pull_request)) return [];
       return [{ repo, ref: String(p.pull_request.number) }];
+    case "issue_comment": {
+      if (!["created", "edited"].includes(p.action)) return [];
+      if (!p.issue?.pull_request || p.issue?.number == null) return [];
+      if (p.issue.state && p.issue.state !== "open") return [];
+      if (!reviewers.includes(p.comment?.user?.login)) return [];
+      if (!String(p.comment?.body || "").includes("ai-review-receipt")) return [];
+      return [{ repo, ref: String(p.issue.number) }];
+    }
     case "check_suite": {
       const s = p.check_suite;
       if (p.action !== "completed" || !s) return [];
@@ -106,14 +115,19 @@ async function gh(fetchImpl, method, path, token, body) {
   return res.status === 204 ? null : res.json();
 }
 
-export async function dispatchAll(env, list, fetchImpl = fetch) {
+export async function dispatchAll(env, list, fetchImpl = fetch, eventType = "autoland") {
   const [owner, name] = env.DISPATCH_REPO.split("/");
   const jwt = await appJwt(env.COORDINATOR_APP_ID, env.COORDINATOR_PRIVATE_KEY);
   const inst = await gh(fetchImpl, "GET", `/repos/${owner}/${name}/installation`, jwt);
   const tok = await gh(fetchImpl, "POST", `/app/installations/${inst.id}/access_tokens`, jwt, { repositories: [name], permissions: { contents: "write" } });
   for (const t of list) {
-    await gh(fetchImpl, "POST", `/repos/${owner}/${name}/dispatches`, tok.token, { event_type: "autoland", client_payload: t });
+    await gh(fetchImpl, "POST", `/repos/${owner}/${name}/dispatches`, tok.token, { event_type: eventType, client_payload: t });
   }
+}
+
+export async function dispatchReconcile(env, cron = "", fetchImpl = fetch) {
+  const payload = cron ? { source: "router-cron", cron } : { source: "router-cron" };
+  await dispatchAll(env, [payload], fetchImpl, "autoland-reconcile");
 }
 
 export function telegramAlert(event, p, allowedOwners = "") {
@@ -185,7 +199,8 @@ export default {
       }
     }
     const seen = new Set();
-    const list = targets(event, payload, env.BUILDER_LOGIN, env.ALLOWED_OWNERS || "").filter((t) => !seen.has(t.repo + t.ref) && seen.add(t.repo + t.ref));
+    const reviewerLogins = env.REVIEWER_LOGINS || env.AGENTOPS_REVIEWER_LOGINS || "";
+    const list = targets(event, payload, env.BUILDER_LOGIN, env.ALLOWED_OWNERS || "", reviewerLogins).filter((t) => !seen.has(t.repo + t.ref) && seen.add(t.repo + t.ref));
     if (!list.length) return new Response(null, { status: alerted ? 202 : 204 });
     try {
       await dispatchAll(env, list);
@@ -194,5 +209,14 @@ export default {
       return new Response("dispatch failed\n", { status: 502 });
     }
     return new Response(null, { status: 202 });
+  },
+
+  async scheduled(controller, env) {
+    try {
+      await dispatchReconcile(env, controller?.cron || "");
+    } catch (err) {
+      console.error("scheduled reconcile failed:", String(err));
+      throw err;
+    }
   },
 };

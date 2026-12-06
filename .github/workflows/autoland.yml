@@ -1,11 +1,12 @@
 name: Autoland
 
 # The coordinator role: evaluate Builder pull requests and merge the green ones.
-# repository_dispatch carries one PR from the webhook router (event-driven);
-# the schedule is the reconcile pass for missed events; workflow_dispatch is manual.
+# repository_dispatch "autoland" carries one PR from the webhook router (event-driven);
+# "autoland-reconcile" is triggered hourly by the router Cloudflare Cron Trigger for
+# reliable full reconciliation; schedule is a secondary backup; workflow_dispatch is manual.
 on:
   repository_dispatch:
-    types: [autoland]
+    types: [autoland, autoland-reconcile]
   schedule:
     - cron: "23 * * * *"
   workflow_dispatch:

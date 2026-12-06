@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, createPublicKey, verify, createHmac } from "node:crypto";
-import worker, { verifySignature, targets, telegramAlert, sendTelegramAlert, appJwt, dispatchAll } from "../src/index.js";
+import worker, { verifySignature, targets, telegramAlert, sendTelegramAlert, appJwt, dispatchAll, dispatchReconcile } from "../src/index.js";
 
 const BUILDER = "cgl-agent-builder[bot]";
+const REVIEWERS = "reviewer-a[bot] reviewer-b[bot]";
 const OWNERS = "o";
 const repo = { full_name: "o/r", default_branch: "main" };
 const sign = (secret, body) => "sha256=" + createHmac("sha256", secret).update(body).digest("hex");
@@ -55,6 +56,53 @@ test("targets: reviews on Builder PRs only", () => {
   const ev = (login) => ({ action: "submitted", repository: repo, pull_request: { number: 8, user: { login } } });
   assert.deepEqual(targets("pull_request_review", ev(BUILDER), BUILDER, OWNERS), [{ repo: "o/r", ref: "8" }]);
   assert.deepEqual(targets("pull_request_review", ev("someone"), BUILDER, OWNERS), []);
+});
+
+test("targets: issue_comment dispatches only for PR review receipts from listed reviewers", () => {
+  const commentEvent = (overrides = {}) => ({
+    action: "created",
+    repository: repo,
+    issue: { number: 42, state: "open", pull_request: { url: "https://api.github.com/repos/o/r/pulls/42" } },
+    comment: {
+      user: { login: "reviewer-a[bot]", type: "Bot" },
+      body: '<!-- ai-review-receipt:v1 {"review":{"status":"completed"}} -->\nLGTM',
+    },
+    ...overrides,
+  });
+  assert.deepEqual(targets("issue_comment", commentEvent(), BUILDER, OWNERS, REVIEWERS), [{ repo: "o/r", ref: "42" }]);
+  assert.deepEqual(
+    targets(
+      "issue_comment",
+      commentEvent({ action: "edited", comment: { user: { login: "reviewer-b[bot]", type: "Bot" }, body: "ai-review-receipt" } }),
+      BUILDER,
+      OWNERS,
+      REVIEWERS,
+    ),
+    [{ repo: "o/r", ref: "42" }],
+  );
+  assert.deepEqual(targets("issue_comment", commentEvent({ action: "deleted" }), BUILDER, OWNERS, REVIEWERS), []);
+  assert.deepEqual(
+    targets("issue_comment", commentEvent({ comment: { user: { login: "someone", type: "User" }, body: "<!-- ai-review-receipt:v1 {} -->" } }), BUILDER, OWNERS, REVIEWERS),
+    [],
+    "non-reviewer comment does not dispatch",
+  );
+  assert.deepEqual(targets("issue_comment", commentEvent(), BUILDER, OWNERS, ""), [], "empty reviewer allowlist dispatches nothing");
+  assert.deepEqual(
+    targets("issue_comment", commentEvent({ issue: { number: 42, state: "open" } }), BUILDER, OWNERS, REVIEWERS),
+    [],
+    "non-PR issue comment does not dispatch",
+  );
+  assert.deepEqual(
+    targets("issue_comment", commentEvent({ issue: { number: 42, state: "closed", pull_request: {} } }), BUILDER, OWNERS, REVIEWERS),
+    [],
+    "closed PR comment does not dispatch",
+  );
+  assert.deepEqual(
+    targets("issue_comment", commentEvent({ comment: { user: { login: "reviewer-a[bot]", type: "Bot" }, body: "plain comment" } }), BUILDER, OWNERS, REVIEWERS),
+    [],
+    "comment without receipt marker does not dispatch",
+  );
+  assert.deepEqual(targets("issue_comment", commentEvent(), BUILDER, "other", REVIEWERS), []);
 });
 
 test("appJwt: signs with a PKCS#1 GitHub App key", async () => {
@@ -130,4 +178,85 @@ test("sendTelegramAlert and fetch: forwards workflow_run failure without failing
   assert.equal(calls.length, 1);
   assert.equal(calls[0][0], "https://api.telegram.org/bottok123/sendMessage");
   assert.equal(calls[0][1].chat_id, "999");
+});
+
+test("fetch: issue_comment receipt dispatches autoland and ignores non-reviewer comments", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const env = {
+    DISPATCH_REPO: "cg/AgentOps",
+    COORDINATOR_APP_ID: "1",
+    COORDINATOR_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
+    WEBHOOK_SECRET: "w",
+    BUILDER_LOGIN: BUILDER,
+    ALLOWED_OWNERS: OWNERS,
+    REVIEWER_LOGINS: REVIEWERS,
+  };
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push([init.method, url.replace("https://api.github.com", ""), init.body ? JSON.parse(init.body) : null]);
+    if (url.endsWith("/installation")) return new Response(JSON.stringify({ id: 9 }), { status: 200 });
+    if (url.endsWith("/access_tokens")) return new Response(JSON.stringify({ token: "t" }), { status: 201 });
+    return new Response(null, { status: 204 });
+  };
+  const receiptBody = JSON.stringify({
+    action: "created",
+    repository: repo,
+    issue: { number: 199, state: "open", pull_request: {} },
+    comment: { user: { login: "reviewer-a[bot]" }, body: "<!-- ai-review-receipt:v1 {} -->" },
+  });
+  const okReq = new Request("https://router.example/", {
+    method: "POST",
+    body: receiptBody,
+    headers: { "x-github-event": "issue_comment", "x-hub-signature-256": sign("w", receiptBody) },
+  });
+  assert.equal((await worker.fetch(okReq, env)).status, 202);
+  assert.deepEqual(calls[2], ["POST", "/repos/cg/AgentOps/dispatches", { event_type: "autoland", client_payload: { repo: "o/r", ref: "199" } }]);
+
+  calls.length = 0;
+  const ignoredBody = JSON.stringify({
+    action: "created",
+    repository: repo,
+    issue: { number: 199, state: "open", pull_request: {} },
+    comment: { user: { login: "human-user" }, body: "<!-- ai-review-receipt:v1 {} -->" },
+  });
+  const ignoredReq = new Request("https://router.example/", {
+    method: "POST",
+    body: ignoredBody,
+    headers: { "x-github-event": "issue_comment", "x-hub-signature-256": sign("w", ignoredBody) },
+  });
+  assert.equal((await worker.fetch(ignoredReq, env)).status, 204);
+  assert.equal(calls.length, 0);
+});
+
+test("scheduled and dispatchReconcile: dispatches autoland-reconcile without repo/ref", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const env = {
+    DISPATCH_REPO: "cg/AgentOps",
+    COORDINATOR_APP_ID: "1",
+    COORDINATOR_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
+  };
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push([init.method, url.replace("https://api.github.com", ""), init.body ? JSON.parse(init.body) : null]);
+    if (url.endsWith("/installation")) return new Response(JSON.stringify({ id: 9 }), { status: 200 });
+    if (url.endsWith("/access_tokens")) return new Response(JSON.stringify({ token: "t" }), { status: 201 });
+    return new Response(null, { status: 204 });
+  };
+  await worker.scheduled({ cron: "23 * * * *" }, env);
+  assert.deepEqual(calls[1][2], { repositories: ["AgentOps"], permissions: { contents: "write" } });
+  assert.deepEqual(calls[2], [
+    "POST",
+    "/repos/cg/AgentOps/dispatches",
+    { event_type: "autoland-reconcile", client_payload: { source: "router-cron", cron: "23 * * * *" } },
+  ]);
+  assert.equal("repo" in calls[2][2].client_payload, false);
+  assert.equal("ref" in calls[2][2].client_payload, false);
+
+  calls.length = 0;
+  await dispatchReconcile(env, "", globalThis.fetch);
+  assert.deepEqual(calls[2], [
+    "POST",
+    "/repos/cg/AgentOps/dispatches",
+    { event_type: "autoland-reconcile", client_payload: { source: "router-cron" } },
+  ]);
 });
