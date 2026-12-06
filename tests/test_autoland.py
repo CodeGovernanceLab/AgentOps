@@ -497,6 +497,17 @@ class AutolandTests(unittest.TestCase):
         self.assertIn("deploys", run(routes(pr(labels=[{"name": "owner-approved"}]), [ok_run], [ai_ok, risk_ok, owner_clear],
                                             policy={"autoland": {"merge_deploys": True}}, extra=replay_tl))[2])
 
+    def test_escalation_includes_owner_decision_card(self):
+        rich_pr = pr(changed_files=4, additions=82, deletions=15)
+        _, fake, res = run(routes(rich_pr, [ok_run], [ai_ok, risk_ok], policy={"autoland": {"merge_deploys": True}}))
+        self.assertIn("deploys", res)
+        comments = [w[2]["body"] for w in fake.writes if w[0] == "POST" and w[1].endswith("/comments")]
+        card = next(b for b in comments if "Owner Decision Card" in b)
+        self.assertIn("@boss needs a human:", card)
+        self.assertIn("4 file(s) (+82/-15)", card)
+        self.assertIn("clean (0 blocking findings)", card)
+        self.assertIn("`owner-approved`", card)
+
     def test_policy_inherits_top_level_blocking_severity(self):
         med = receipt(True, "- **[MEDIUM]** `a.py`: logic bug")
         # Top-level P1 makes MEDIUM advisory without needing an autoland sub-block override.
