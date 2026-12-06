@@ -317,7 +317,14 @@ class AutolandTests(unittest.TestCase):
         files = {f"/repos/{REPO}/pulls/1/files": [{"filename": "infra/prod.tf"}]}
         res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], policy={"autoland": {"owner_paths": ["infra"]}}, extra=files))[2]
         self.assertIn("owner paths", res)
-        merged = run(routes(pr(labels=[{"name": "owner-approved"}]), [ok_run], [ai_ok, risk_ok],
+        # Unverified owner-approved label (no clearing-label status or owner timeline event) must NOT bypass.
+        unverified = run(routes(pr(labels=[{"name": "owner-approved"}]), [ok_run], [ai_ok, risk_ok],
+                                policy={"autoland": {"merge_deploys": True}}))[2]
+        self.assertIn("deploys", unverified)
+        # Verified clearing-label status bound to this head allows merge.
+        owner_clear = {"context": "clearing-label", "state": "success",
+                       "description": "owner-approved for PR 1 at event 99 on this head", "creator": GHA}
+        merged = run(routes(pr(labels=[{"name": "owner-approved"}]), [ok_run], [ai_ok, risk_ok, owner_clear],
                             policy={"autoland": {"merge_deploys": True}}))[2]
         self.assertTrue(merged.startswith("merged"))
 
@@ -367,7 +374,9 @@ class AutolandTests(unittest.TestCase):
 
     def test_workflow_403_merge_refusal_escalates_immediately_without_retry(self):
         extra = {f"/repos/{REPO}/pulls/1/files": [{"filename": ".github/workflows/ci.yml"}]}
-        r = routes(pr(labels=[{"name": "owner-approved"}]), [ok_run], [ai_ok, risk_ok], extra=extra)
+        r = routes(pr(labels=[{"name": "owner-approved"}]), [ok_run], [ai_ok, risk_ok,
+                   {"context": "clearing-label", "state": "success",
+                    "description": "owner-approved for PR 1 at event 10 on this head", "creator": GHA}], extra=extra)
         r["merge_status"] = 403
         _, fake, res = run(r)
         self.assertIn("needs human", res)
@@ -386,7 +395,9 @@ class AutolandTests(unittest.TestCase):
         r2 = routes(
             pr(labels=[{"name": "owner-approved"}, {"name": "needs-human"}]),
             [ok_run],
-            [ai_ok, risk_ok],
+            [ai_ok, risk_ok,
+             {"context": "clearing-label", "state": "success",
+              "description": "owner-approved for PR 1 at event 10 on this head", "creator": GHA}],
             comments=[receipt, {"id": 9, "user": {"login": "acme-coordinator[bot]", "type": "Bot"}, "body": state_comment}],
             extra=extra,
         )
@@ -394,6 +405,103 @@ class AutolandTests(unittest.TestCase):
         _, fake2, res2 = run(r2, {"AGENTOPS_COORDINATOR_LOGIN": "acme-coordinator[bot]"})
         self.assertIn("needs human", res2)
         self.assertFalse(any(w[0] == "PUT" and w[1].endswith("/merge") for w in fake2.writes))
+
+    def test_empty_coordinator_login_env_falls_back_to_default(self):
+        st = {"waiting_head": SHA, "waiting_since": "2000-01-01T00:00:00Z"}
+        comment = {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                   "body": f"{al.STATE_MARK}{json.dumps(st)} -->\nx"}
+        res = run(routes(pr(), [ok_run], [risk_ok], comments=[comment]),
+                  {"AGENTOPS_COORDINATOR_LOGIN": ""})[2]
+        self.assertIn("waiting too long", res)
+
+    def test_dual_provider_findings_cannot_be_erased_by_newer_clean_receipt(self):
+        rev_a = {"login": "acme-opencode-reviewer[bot]", "type": "Bot"}
+        rev_b = {"login": "acme-ai-reviewer[bot]", "type": "Bot"}
+        cfg = {"AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot] acme-ai-reviewer[bot]"}
+        bad_a = receipt(True, "- **[HIGH]** `a.py`: injection", user=rev_a)
+        clean_b = receipt(False, "Looks good.", user=rev_b)
+        res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[bad_a, clean_b]), cfg)[2]
+        self.assertIn("needs fix", res)
+
+    def test_partial_coverage_and_unknown_severity_fail_closed(self):
+        partial = {"id": 80, "user": REVIEWER,
+                   "body": '<!-- ai-review-receipt:v1 {"review":{"commit_sha":"%s","status":"completed","coverage":"partial","unresolved_findings":false}} -->' % SHA}
+        res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[partial]))[2]
+        self.assertIn("needs fix", res)
+        unknown_sev = receipt(True, "- **[BOGUS]** `a.py`: weird severity")
+        res2 = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[unknown_sev]))[2]
+        self.assertIn("needs fix", res2)
+
+    def test_owner_approved_timeline_verification_rejects_bots_and_stale_commits(self):
+        bot_tl = {f"/repos/{REPO}/issues/1/timeline": [
+            {"event": "committed", "sha": SHA},
+            {"event": "labeled", "label": {"name": "owner-approved"}, "actor": {"login": "cgl-agent-builder[bot]", "type": "Bot"}},
+        ]}
+        self.assertIn("deploys", run(routes(pr(labels=[{"name": "owner-approved"}]), [ok_run], [ai_ok, risk_ok],
+                                            policy={"autoland": {"merge_deploys": True}}, extra=bot_tl))[2])
+        stale_tl = {f"/repos/{REPO}/issues/1/timeline": [
+            {"event": "labeled", "label": {"name": "owner-approved"}, "actor": {"login": "boss", "type": "User"}},
+            {"event": "committed", "sha": SHA},
+        ]}
+        self.assertIn("deploys", run(routes(pr(labels=[{"name": "owner-approved"}]), [ok_run], [ai_ok, risk_ok],
+                                            policy={"autoland": {"merge_deploys": True}}, extra=stale_tl))[2])
+        valid_tl = {f"/repos/{REPO}/issues/1/timeline": [
+            {"event": "committed", "sha": SHA},
+            {"event": "labeled", "label": {"name": "owner-approved"}, "actor": {"login": "boss", "type": "User"}},
+        ]}
+        self.assertTrue(run(routes(pr(labels=[{"name": "owner-approved"}]), [ok_run], [ai_ok, risk_ok],
+                                   policy={"autoland": {"merge_deploys": True}}, extra=valid_tl))[2].startswith("merged"))
+        # Re-approval flow: committed old -> labeled -> committed SHA -> unlabeled -> labeled by owner -> accepted.
+        reapprove_tl = {f"/repos/{REPO}/issues/1/timeline": [
+            {"event": "committed", "sha": "0" * 40},
+            {"event": "labeled", "label": {"name": "owner-approved"}, "actor": {"login": "boss", "type": "User"}},
+            {"event": "committed", "sha": SHA},
+            {"event": "unlabeled", "label": {"name": "owner-approved"}, "actor": {"login": "boss", "type": "User"}},
+            {"event": "labeled", "label": {"name": "owner-approved"}, "actor": {"login": "boss", "type": "User"}},
+        ]}
+        self.assertTrue(run(routes(pr(labels=[{"name": "owner-approved"}]), [ok_run], [ai_ok, risk_ok],
+                                   policy={"autoland": {"merge_deploys": True}}, extra=reapprove_tl))[2].startswith("merged"))
+        # Empty owner login fails closed.
+        self.assertIn("deploys", run(routes(pr(labels=[{"name": "owner-approved"}]), [ok_run], [ai_ok, risk_ok],
+                                            policy={"autoland": {"merge_deploys": True}}, extra=valid_tl),
+                                     {"AGENTOPS_OWNER_LOGIN": ""})[2])
+
+    def test_structured_findings_and_max_severity_fallback(self):
+        c, _, _ = run(routes(pr(), [ok_run], [ai_ok]))
+        structured_body = '<!-- ai-review-receipt:v1 {"review":{"commit_sha":"%s","status":"completed","unresolved_findings":true,"findings":[{"severity":"HIGH","file":"a.py","message":"bad"}]}} -->\n- **[MEDIUM]** `b.py`: extra markdown bug' % SHA
+        g = Fake({f"/repos/{REPO}/issues/1/comments": [{"id": 1, "user": REVIEWER, "body": structured_body}]})
+        found = c.findings(g, REPO, 1, SHA, "P2")
+        self.assertEqual(len(found), 2)
+        max_only = '<!-- ai-review-receipt:v1 {"review":{"commit_sha":"%s","status":"completed","unresolved_findings":true,"max_severity":"HIGH"}} -->' % SHA
+        g2 = Fake({f"/repos/{REPO}/issues/1/comments": [{"id": 2, "user": REVIEWER, "body": max_only}]})
+        self.assertEqual(len(c.findings(g2, REPO, 1, SHA, "P1")), 1)
+        self.assertEqual(c.findings(g2, REPO, 1, SHA, "P0"), [])
+        # Malformed non-dict entries in structured findings fail closed.
+        malformed = '<!-- ai-review-receipt:v1 {"review":{"commit_sha":"%s","status":"completed","unresolved_findings":true,"findings":["bad"]}} -->' % SHA
+        g3 = Fake({f"/repos/{REPO}/issues/1/comments": [{"id": 3, "user": REVIEWER, "body": malformed}]})
+        self.assertEqual(len(c.findings(g3, REPO, 1, SHA, "P2")), 1)
+        # Off-head newer receipt from same reviewer cannot mask on-head blocking receipt.
+        on_head_bad = receipt(True, "- **[HIGH]** `a.py`: on-head bug")
+        off_head_clean = {"id": 99, "user": REVIEWER,
+                          "body": '<!-- ai-review-receipt:v1 {"review":{"commit_sha":"%s","status":"completed","unresolved_findings":false}} -->' % ("9" * 40)}
+        g4 = Fake({f"/repos/{REPO}/issues/1/comments": [on_head_bad, off_head_clean]})
+        self.assertEqual(len(c.findings(g4, REPO, 1, SHA, "P2")), 1)
+        # Stale clearing-label cannot be reused after owner unlabels and non-owner re-labels.
+        owner_clear = {"context": "clearing-label", "state": "success",
+                       "description": "owner-approved for PR 1 at event 10 on this head", "creator": GHA}
+        replay_tl = {f"/repos/{REPO}/issues/1/timeline": [
+            {"id": 10, "event": "labeled", "label": {"name": "owner-approved"}, "actor": {"login": "boss", "type": "User"}},
+            {"id": 11, "event": "unlabeled", "label": {"name": "owner-approved"}, "actor": {"login": "boss", "type": "User"}},
+            {"id": 12, "event": "labeled", "label": {"name": "owner-approved"}, "actor": {"login": "cgl-agent-builder[bot]", "type": "Bot"}},
+        ]}
+        self.assertIn("deploys", run(routes(pr(labels=[{"name": "owner-approved"}]), [ok_run], [ai_ok, risk_ok, owner_clear],
+                                            policy={"autoland": {"merge_deploys": True}}, extra=replay_tl))[2])
+
+    def test_policy_inherits_top_level_blocking_severity(self):
+        med = receipt(True, "- **[MEDIUM]** `a.py`: logic bug")
+        # Top-level P1 makes MEDIUM advisory without needing an autoland sub-block override.
+        res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[med], policy={"blocking_severity": "P1"}))[2]
+        self.assertTrue(res.startswith("merged"))
 
 
 if __name__ == "__main__":

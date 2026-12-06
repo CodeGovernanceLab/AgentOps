@@ -185,11 +185,11 @@ class Coordinator:
     def __init__(self, cfg: dict, token_fn=mint, client=GitHub, dry=False, out=print):
         self.cfg, self.token_fn, self.client, self.dry, self.out = cfg, token_fn, client, dry, out
         self.owners = cfg.get("AGENTOPS_OWNERS", "").split()
-        self.builder = norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN", "cgl-agent-builder"))
-        self.coordinator = norm_login(cfg.get("AGENTOPS_COORDINATOR_LOGIN", "cgl-agent-coordinator"))
-        self.owner_login = cfg.get("AGENTOPS_OWNER_LOGIN", "")
+        self.builder = norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN") or "cgl-agent-builder")
+        self.coordinator = norm_login(cfg.get("AGENTOPS_COORDINATOR_LOGIN") or "cgl-agent-coordinator")
+        self.owner_login = (cfg.get("AGENTOPS_OWNER_LOGIN") or "").strip()
         # PR authors Autoland acts for: "<app>[bot]" entries must be App bots, others user accounts.
-        self.authors = cfg.get("AGENTOPS_AUTHORS", "").split() or [f"{self.builder}[bot]"]
+        self.authors = (cfg.get("AGENTOPS_AUTHORS") or "").split() or [f"{self.builder}[bot]"]
         allow = json.loads((ROOT / "gates/allowlist.json").read_text())
         self.gate_hashes = set(allow.get("merge_gate_sha256", []))
         self.gh: dict[str, GitHub] = {}
@@ -200,8 +200,8 @@ class Coordinator:
         except (ValueError, AttributeError) as err:
             raise SystemExit(f"AGENTOPS_POLICY_OVERRIDES is not a JSON object: {err}")
         # Review receipts count only from these bot accounts (space separated). Empty: none count.
-        self.reviewers = set(cfg.get("AGENTOPS_REVIEWER_LOGINS", "").split())
-        self.status_creator = cfg.get("AGENTOPS_GOVERNANCE_STATUS_CREATOR", "github-actions[bot]")
+        self.reviewers = set((cfg.get("AGENTOPS_REVIEWER_LOGINS") or "").split())
+        self.status_creator = cfg.get("AGENTOPS_GOVERNANCE_STATUS_CREATOR") or "github-actions[bot]"
 
     # ---- plumbing -------------------------------------------------------
     def api(self, owner: str, role="coordinator") -> GitHub | None:
@@ -237,7 +237,10 @@ class Coordinator:
         layers = [self.file_json(gh, f"{owner}/.github", "governance/autoland.json", "HEAD") or {}]
         private_policy = self.file_json(gh, repo, "governance/policy.json", branch)
         public_policy = self.file_json(gh, repo, ".github/governance/policy.json", branch)
-        layers.append(((private_policy or public_policy) or {}).get("autoland", {}))
+        repo_policy = (private_policy or public_policy) or {}
+        if isinstance(repo_policy.get("blocking_severity"), str) and repo_policy["blocking_severity"].upper() in SEVERITY:
+            layers.append({"blocking_severity": repo_policy["blocking_severity"].upper()})
+        layers.append(repo_policy.get("autoland", {}))
         layers.append(self.overrides.get(repo.lower(), {}))
         for i, layer in enumerate(layers):
             for k, v in (layer or {}).items():
@@ -305,10 +308,16 @@ class Coordinator:
         return first, bool(FLAKE_RE.search(text[-20000:]))
 
     def findings(self, gh, repo, n, sha, threshold):
-        """Blocking findings from the newest review receipt on this head; None if no receipt yet."""
+        """Blocking findings aggregated across every reviewer bot's newest receipt on this head; None if no receipt yet."""
         limit = SEVERITY.get(str(threshold).upper(), 1)
+        complete_values = {"complete", "completed", "full", "reported_complete", "all"}
+        latest_by_reviewer: dict[str, tuple[dict, str]] = {}
         for c in reversed(gh.pages(f"/repos/{repo}/issues/{n}/comments")):
-            if not self.is_reviewer(c.get("user") or {}):
+            user = c.get("user") or {}
+            if not self.is_reviewer(user):
+                continue
+            login = user.get("login", "")
+            if login in latest_by_reviewer:
                 continue
             body = c.get("body") or ""
             m = re.search(r"<!-- ai-review-receipt:v1 (\{.*?\}) -->", body)
@@ -318,18 +327,111 @@ class Coordinator:
                 review = json.loads(m.group(1)).get("review", {})
             except ValueError:
                 continue
-            if review.get("commit_sha") != sha:
-                return None
-            if review.get("status") != "completed":
-                return None
+            if not isinstance(review, dict) or review.get("commit_sha") != sha:
+                continue
+            latest_by_reviewer[login] = (review, body)
+
+        on_head = [
+            (login, review, body)
+            for login, (review, body) in latest_by_reviewer.items()
+            if review.get("status") == "completed"
+        ]
+        if not on_head:
+            return None
+
+        all_items: list[str] = []
+        for login, review, body in on_head:
+            coverage = review.get("coverage")
+            if isinstance(coverage, str) and coverage.strip() and coverage.strip().lower() not in complete_values:
+                all_items.append(f"finding ({login}): incomplete review coverage ({coverage.strip()})")
+            if not review.get("unresolved_findings"):
+                continue
             items = []
-            for sev, rest in re.findall(r"^- \*\*\[([A-Z0-9]+)\]\*\*\s*(.+)$", body, re.M):
-                if SEVERITY.get(sev, 3) <= limit:
-                    items.append(f"finding [{sev}] {rest[:160]}")
-            if review.get("unresolved_findings") and not items and not re.search(r"^- \*\*\[[A-Z0-9]+\]\*\*", body, re.M):
-                return ["finding: reviewer reported unresolved findings that could not be parsed"]
-            return items if review.get("unresolved_findings") else []
-        return None
+            parsed_structured = 0
+            # Scan both structured JSON findings and markdown bullets so neither source can be silently dropped.
+            structured = review.get("findings")
+            if isinstance(structured, list):
+                for f in structured:
+                    if not isinstance(f, dict):
+                        continue
+                    parsed_structured += 1
+                    sev = str(f.get("severity") or "").upper()
+                    if SEVERITY.get(sev, 0) <= limit:
+                        loc = f.get("file") or "general"
+                        msg = str(f.get("message") or "").strip()[:160]
+                        items.append(f"finding [{sev or 'UNKNOWN'}] `{loc}`: {msg}")
+            md_bullets = re.findall(r"^- \*\*\[([A-Z0-9]+)\]\*\*\s*(.+)$", body, re.M)
+            if parsed_structured == 0:
+                for sev, rest in md_bullets:
+                    if SEVERITY.get(sev, 0) <= limit:
+                        items.append(f"finding [{sev}] {rest[:160]}")
+            else:
+                seen_msgs = {it.lower() for it in items}
+                for sev, rest in md_bullets:
+                    if SEVERITY.get(sev, 0) <= limit:
+                        cand = f"finding [{sev}] {rest[:160]}"
+                        if cand.lower() not in seen_msgs and not any(rest[:40].lower() in s for s in seen_msgs):
+                            items.append(cand)
+            max_sev = str(review.get("max_severity") or "").upper()
+            if not items and max_sev and SEVERITY.get(max_sev, 0) <= limit:
+                items.append(f"finding [{max_sev}] ({login}): reviewer reported blocking max_severity")
+            elif not items and not md_bullets and parsed_structured == 0 and not max_sev:
+                items.append(f"finding ({login}): reviewer reported unresolved findings that could not be parsed")
+            all_items.extend(items)
+        return all_items
+
+    def is_owner_approved(self, gh, repo, n, sha, labels, statuses) -> bool:
+        """True only when owner-approved is bound to this head and applied by the configured owner."""
+        if OWNER_OK not in labels or not self.owner_login:
+            return False
+        timeline = gh.pages(f"/repos/{repo}/issues/{n}/timeline")
+        last_label_idx = -1
+        last_label_id = None
+        last_label_ok = False
+        latest_commit_sha = None
+        approved_commit_sha = None
+        commit_after = False
+        for idx, ev in enumerate(timeline):
+            etype = ev.get("event")
+            if etype in ("labeled", "unlabeled") and (ev.get("label") or {}).get("name") == OWNER_OK:
+                last_label_idx = idx
+                last_label_id = ev.get("id")
+                actor = ev.get("actor") or {}
+                last_label_ok = (
+                    etype == "labeled"
+                    and actor.get("type") != "Bot"
+                    and (actor.get("login") or "").lower() == self.owner_login.lower()
+                )
+                approved_commit_sha = latest_commit_sha if last_label_ok else None
+                commit_after = False
+            elif etype == "committed":
+                latest_commit_sha = ev.get("sha")
+                if last_label_idx >= 0:
+                    commit_after = True
+            elif etype == "head_ref_force_pushed" and last_label_idx >= 0:
+                commit_after = True
+
+        clearing = statuses.get("clearing-label")
+        clearing_ok = False
+        if clearing and clearing.get("state") == "success":
+            creator = (clearing.get("creator") or {}).get("login")
+            desc = clearing.get("description") or ""
+            if (
+                creator == self.status_creator
+                and desc.startswith(f"{OWNER_OK} for PR {n} ")
+                and " on this head" in desc
+            ):
+                if last_label_idx < 0:
+                    clearing_ok = True
+                elif last_label_ok and (last_label_id is None or f"at event {last_label_id} " in desc):
+                    clearing_ok = True
+        if clearing_ok:
+            return True
+        if not last_label_ok or commit_after:
+            return False
+        if approved_commit_sha and approved_commit_sha != sha:
+            return False
+        return True
 
     def is_author(self, user: dict) -> bool:
         login = user.get("login", "")
@@ -444,7 +546,7 @@ class Coordinator:
             kind = self.dependabot_update_type(gh, repo, n)
             if kind in pol.get("dependabot_auto", []):
                 return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses)
-            if kind is not None and pol.get("dependabot_major") == "owner" and OWNER_OK not in labels:
+            if kind is not None and pol.get("dependabot_major") == "owner" and not self.is_owner_approved(gh, repo, n, sha, labels, statuses):
                 return self.escalate(gh, repo, n, labels, cid, st, f"Dependabot {kind} update needs the owner")
             # Otherwise a major/grouped/modified update is ordinary work: AI review and green checks.
         found = self.findings(gh, repo, n, sha, pol["blocking_severity"])
@@ -542,7 +644,7 @@ class Coordinator:
     def green(self, gh, repo, n, pr, labels, cid, st, pol, statuses):
         sha = pr["head"]["sha"]
         self.label(gh, repo, n, labels, remove=[NEEDS_FIX])
-        if OWNER_OK not in labels:
+        if not self.is_owner_approved(gh, repo, n, sha, labels, statuses):
             if repo.lower() == os.environ.get("GITHUB_REPOSITORY", "").lower():
                 return self.escalate(gh, repo, n, labels, cid, st, "changes the coordinator itself; owner approval needed")
             if pol.get("merge_deploys"):
