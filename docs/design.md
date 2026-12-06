@@ -98,7 +98,7 @@ repository overrides only what differs.
 "autoland": {
   "enabled": true,
   "merge_deploys": false,
-  "blocking_severity": "P1",
+  "blocking_severity": "P2",
   "owner_paths": [],
   "lease_hours": 12,
   "stuck": { "same_fingerprint": 3, "oscillation": true, "max_hours": 72 }

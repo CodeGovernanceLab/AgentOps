@@ -356,12 +356,14 @@ class AutolandTests(unittest.TestCase):
 
     def test_findings_respect_blocking_severity(self):
         body = ('<!-- ai-review-receipt:v1 {"review":{"commit_sha":"%s","status":"completed","unresolved_findings":true}} -->\n'
-                "- **[HIGH]** `a.py`: real bug\n- **[LOW]** `b.py`: nit\n") % SHA
+                "- **[HIGH]** `a.py`: real bug\n- **[MEDIUM]** `m.py`: logic bug\n- **[LOW]** `b.py`: nit\n") % SHA
         c, _, _ = run(routes(pr(), [ok_run], [ai_ok]))
         g = Fake({f"/repos/{REPO}/issues/1/comments": [{"id": 1, "user": REVIEWER, "body": body}]})
+        self.assertEqual(al.DEFAULTS["blocking_severity"], "P2")
         self.assertEqual(len(c.findings(g, REPO, 1, SHA, "P1")), 1)
-        self.assertEqual(len(c.findings(g, REPO, 1, SHA, "P3")), 2)
-        self.assertIsNone(c.findings(g, REPO, 1, "c" * 40, "P1"))
+        self.assertEqual(len(c.findings(g, REPO, 1, SHA, "P2")), 2)
+        self.assertEqual(len(c.findings(g, REPO, 1, SHA, "P3")), 3)
+        self.assertIsNone(c.findings(g, REPO, 1, "c" * 40, "P2"))
 
     def test_workflow_403_merge_refusal_escalates_immediately_without_retry(self):
         extra = {f"/repos/{REPO}/pulls/1/files": [{"filename": ".github/workflows/ci.yml"}]}
