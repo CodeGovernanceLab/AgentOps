@@ -62,7 +62,7 @@ test("targets: issue_comment dispatches only for PR review receipts from listed 
   const commentEvent = (overrides = {}) => ({
     action: "created",
     repository: repo,
-    issue: { number: 42, state: "open", pull_request: { url: "https://api.github.com/repos/o/r/pulls/42" } },
+    issue: { number: 42, state: "open", user: { login: BUILDER }, pull_request: { url: "https://api.github.com/repos/o/r/pulls/42" } },
     comment: {
       user: { login: "reviewer-a[bot]", type: "Bot" },
       body: '<!-- ai-review-receipt:v1 {"review":{"status":"completed"}} -->\nLGTM',
@@ -73,7 +73,7 @@ test("targets: issue_comment dispatches only for PR review receipts from listed 
   assert.deepEqual(
     targets(
       "issue_comment",
-      commentEvent({ action: "edited", comment: { user: { login: "reviewer-b[bot]", type: "Bot" }, body: "ai-review-receipt" } }),
+      commentEvent({ action: "edited", comment: { user: { login: "reviewer-b[bot]", type: "Bot" }, body: "<!-- ai-review-receipt:v1 {} -->" } }),
       BUILDER,
       OWNERS,
       REVIEWERS,
@@ -82,25 +82,30 @@ test("targets: issue_comment dispatches only for PR review receipts from listed 
   );
   assert.deepEqual(targets("issue_comment", commentEvent({ action: "deleted" }), BUILDER, OWNERS, REVIEWERS), []);
   assert.deepEqual(
+    targets("issue_comment", commentEvent({ issue: { number: 42, state: "open", user: { login: "someone" }, pull_request: {} } }), BUILDER, OWNERS, REVIEWERS),
+    [],
+    "non-builder PR does not dispatch",
+  );
+  assert.deepEqual(
     targets("issue_comment", commentEvent({ comment: { user: { login: "someone", type: "User" }, body: "<!-- ai-review-receipt:v1 {} -->" } }), BUILDER, OWNERS, REVIEWERS),
     [],
     "non-reviewer comment does not dispatch",
   );
   assert.deepEqual(targets("issue_comment", commentEvent(), BUILDER, OWNERS, ""), [], "empty reviewer allowlist dispatches nothing");
   assert.deepEqual(
-    targets("issue_comment", commentEvent({ issue: { number: 42, state: "open" } }), BUILDER, OWNERS, REVIEWERS),
+    targets("issue_comment", commentEvent({ issue: { number: 42, state: "open", user: { login: BUILDER } } }), BUILDER, OWNERS, REVIEWERS),
     [],
     "non-PR issue comment does not dispatch",
   );
   assert.deepEqual(
-    targets("issue_comment", commentEvent({ issue: { number: 42, state: "closed", pull_request: {} } }), BUILDER, OWNERS, REVIEWERS),
+    targets("issue_comment", commentEvent({ issue: { number: 42, state: "closed", user: { login: BUILDER }, pull_request: {} } }), BUILDER, OWNERS, REVIEWERS),
     [],
     "closed PR comment does not dispatch",
   );
   assert.deepEqual(
-    targets("issue_comment", commentEvent({ comment: { user: { login: "reviewer-a[bot]", type: "Bot" }, body: "plain comment" } }), BUILDER, OWNERS, REVIEWERS),
+    targets("issue_comment", commentEvent({ comment: { user: { login: "reviewer-a[bot]", type: "Bot" }, body: "mentions ai-review-receipt in prose" } }), BUILDER, OWNERS, REVIEWERS),
     [],
-    "comment without receipt marker does not dispatch",
+    "comment without HTML receipt marker does not dispatch",
   );
   assert.deepEqual(targets("issue_comment", commentEvent(), BUILDER, "other", REVIEWERS), []);
 });
@@ -201,7 +206,7 @@ test("fetch: issue_comment receipt dispatches autoland and ignores non-reviewer 
   const receiptBody = JSON.stringify({
     action: "created",
     repository: repo,
-    issue: { number: 199, state: "open", pull_request: {} },
+    issue: { number: 199, state: "open", user: { login: BUILDER }, pull_request: {} },
     comment: { user: { login: "reviewer-a[bot]" }, body: "<!-- ai-review-receipt:v1 {} -->" },
   });
   const okReq = new Request("https://router.example/", {
@@ -216,7 +221,7 @@ test("fetch: issue_comment receipt dispatches autoland and ignores non-reviewer 
   const ignoredBody = JSON.stringify({
     action: "created",
     repository: repo,
-    issue: { number: 199, state: "open", pull_request: {} },
+    issue: { number: 199, state: "open", user: { login: BUILDER }, pull_request: {} },
     comment: { user: { login: "human-user" }, body: "<!-- ai-review-receipt:v1 {} -->" },
   });
   const ignoredReq = new Request("https://router.example/", {

@@ -41,12 +41,12 @@ jobs:
           DISPATCH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          for v in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID ROUTER_WEBHOOK_SECRET ROUTER_COORDINATOR_PRIVATE_KEY COORDINATOR_APP_ID BUILDER_LOGIN ALLOWED_OWNERS REVIEWER_LOGINS; do
+          for v in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID ROUTER_WEBHOOK_SECRET ROUTER_COORDINATOR_PRIVATE_KEY COORDINATOR_APP_ID BUILDER_LOGIN ALLOWED_OWNERS; do
             [ -n "${!v}" ] || { echo "$v is not set (router-production secret or repository variable)"; exit 1; }
           done
           W="npx --yes --package wrangler@4.167.0 -- wrangler"
           $W deploy --var "COORDINATOR_APP_ID:$COORDINATOR_APP_ID" --var "BUILDER_LOGIN:$BUILDER_LOGIN" \
-            --var "ALLOWED_OWNERS:$ALLOWED_OWNERS" --var "REVIEWER_LOGINS:$REVIEWER_LOGINS" \
+            --var "ALLOWED_OWNERS:$ALLOWED_OWNERS" --var "REVIEWER_LOGINS:${REVIEWER_LOGINS:-}" \
             --var "DISPATCH_REPO:$DISPATCH_REPO"
           printf '%s' "$ROUTER_WEBHOOK_SECRET" | $W secret put WEBHOOK_SECRET
           printf '%s\n' "$ROUTER_COORDINATOR_PRIVATE_KEY" | $W secret put COORDINATOR_PRIVATE_KEY

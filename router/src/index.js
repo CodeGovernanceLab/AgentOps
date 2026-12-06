@@ -47,8 +47,9 @@ export function targets(event, p, builderLogin, allowedOwners = "", reviewerLogi
       if (!["created", "edited"].includes(p.action)) return [];
       if (!p.issue?.pull_request || p.issue?.number == null) return [];
       if (p.issue.state && p.issue.state !== "open") return [];
+      if (!fromBuilder(p.issue)) return [];
       if (!reviewers.includes(p.comment?.user?.login)) return [];
-      if (!String(p.comment?.body || "").includes("ai-review-receipt")) return [];
+      if (!String(p.comment?.body || "").includes("<!-- ai-review-receipt:")) return [];
       return [{ repo, ref: String(p.issue.number) }];
     }
     case "check_suite": {
