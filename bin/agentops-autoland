@@ -327,14 +327,14 @@ class Coordinator:
                 review = json.loads(m.group(1)).get("review", {})
             except ValueError:
                 continue
-            if not isinstance(review, dict):
+            if not isinstance(review, dict) or review.get("commit_sha") != sha:
                 continue
             latest_by_reviewer[login] = (review, body)
 
         on_head = [
             (login, review, body)
             for login, (review, body) in latest_by_reviewer.items()
-            if review.get("commit_sha") == sha and review.get("status") == "completed"
+            if review.get("status") == "completed"
         ]
         if not on_head:
             return None
@@ -347,19 +347,21 @@ class Coordinator:
             if not review.get("unresolved_findings"):
                 continue
             items = []
+            parsed_structured = 0
             # Scan both structured JSON findings and markdown bullets so neither source can be silently dropped.
             structured = review.get("findings")
             if isinstance(structured, list):
                 for f in structured:
                     if not isinstance(f, dict):
                         continue
+                    parsed_structured += 1
                     sev = str(f.get("severity") or "").upper()
                     if SEVERITY.get(sev, 0) <= limit:
                         loc = f.get("file") or "general"
                         msg = str(f.get("message") or "").strip()[:160]
                         items.append(f"finding [{sev or 'UNKNOWN'}] `{loc}`: {msg}")
             md_bullets = re.findall(r"^- \*\*\[([A-Z0-9]+)\]\*\*\s*(.+)$", body, re.M)
-            if not (isinstance(structured, list) and structured):
+            if parsed_structured == 0:
                 for sev, rest in md_bullets:
                     if SEVERITY.get(sev, 0) <= limit:
                         items.append(f"finding [{sev}] {rest[:160]}")
@@ -373,7 +375,7 @@ class Coordinator:
             max_sev = str(review.get("max_severity") or "").upper()
             if not items and max_sev and SEVERITY.get(max_sev, 0) <= limit:
                 items.append(f"finding [{max_sev}] ({login}): reviewer reported blocking max_severity")
-            elif not items and not md_bullets and not (isinstance(structured, list) and structured) and not max_sev:
+            elif not items and not md_bullets and parsed_structured == 0 and not max_sev:
                 items.append(f"finding ({login}): reviewer reported unresolved findings that could not be parsed")
             all_items.extend(items)
         return all_items
@@ -382,13 +384,9 @@ class Coordinator:
         """True only when owner-approved is bound to this head and applied by the configured owner."""
         if OWNER_OK not in labels or not self.owner_login:
             return False
-        clearing = statuses.get("clearing-label")
-        if clearing and clearing.get("state") == "success":
-            desc = clearing.get("description") or ""
-            if desc.startswith(f"{OWNER_OK} for PR {n} ") and " on this head" in desc:
-                return True
         timeline = gh.pages(f"/repos/{repo}/issues/{n}/timeline")
         last_label_idx = -1
+        last_label_id = None
         last_label_ok = False
         latest_commit_sha = None
         approved_commit_sha = None
@@ -397,6 +395,7 @@ class Coordinator:
             etype = ev.get("event")
             if etype in ("labeled", "unlabeled") and (ev.get("label") or {}).get("name") == OWNER_OK:
                 last_label_idx = idx
+                last_label_id = ev.get("id")
                 actor = ev.get("actor") or {}
                 last_label_ok = (
                     etype == "labeled"
@@ -411,6 +410,23 @@ class Coordinator:
                     commit_after = True
             elif etype == "head_ref_force_pushed" and last_label_idx >= 0:
                 commit_after = True
+
+        clearing = statuses.get("clearing-label")
+        clearing_ok = False
+        if clearing and clearing.get("state") == "success":
+            creator = (clearing.get("creator") or {}).get("login")
+            desc = clearing.get("description") or ""
+            if (
+                creator == self.status_creator
+                and desc.startswith(f"{OWNER_OK} for PR {n} ")
+                and " on this head" in desc
+            ):
+                if last_label_idx < 0:
+                    clearing_ok = True
+                elif last_label_ok and (last_label_id is None or f"at event {last_label_id} " in desc):
+                    clearing_ok = True
+        if clearing_ok:
+            return True
         if not last_label_ok or commit_after:
             return False
         if approved_commit_sha and approved_commit_sha != sha:
