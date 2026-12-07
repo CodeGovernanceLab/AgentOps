@@ -852,12 +852,20 @@ class AutolandTests(unittest.TestCase):
         self.assertIn(("POST", f"/repos/{REPO}/issues/1/comments", {"body": "@dependabot rebase"}), fake.writes)
         self.assertTrue(any(m == "DELETE" and "agent%3Aneeds-fix" in p for m, p, _ in fake.writes))
 
+        # Owner-approved polluted/behind Dependabot PR escalates instead of rebasing and invalidating approval.
+        dep_owner = dict(dep_pr, labels=[{"name": "dependencies"}, {"name": "owner-approved"}])
+        r_owner = routes(dep_owner, [ok_run], [risk_ok], comments=[], extra={f"/repos/{REPO}/pulls/1/commits": polluted_commits})
+        _, fake_owner, res_owner = run(r_owner, cfg)
+        self.assertIn("needs human", res_owner)
+        self.assertIn("owner-approved", res_owner)
+        self.assertFalse(any(w[2] == {"body": "@dependabot rebase"} for w in fake_owner.writes))
+
     def test_dependabot_needs_fix_never_applies_agent_needs_fix_label(self):
         cfg = {"AGENTOPS_AUTHORS": "cgl-agent-builder[bot] dependabot[bot]"}
         dep_pr = pr(
             user={"login": "dependabot[bot]", "type": "Bot"},
             mergeable_state="blocked",
-            labels=[{"name": "dependencies"}, {"name": "agent:needs-fix"}],
+            labels=[{"name": "dependencies"}, {"name": "agent:needs-fix"}, {"name": "needs-human"}],
             head={"sha": SHA, "ref": "dependabot/pip/x", "repo": {"full_name": REPO}},
         )
         pure_dep = [{"author": {"login": "dependabot[bot]"}, "commit": {"message": "Bump x\n\n---\nupdated-dependencies:\n- dependency-name: x\n  update-type: version-update:semver-patch\n", "verification": {"verified": True}}}]
@@ -866,6 +874,7 @@ class AutolandTests(unittest.TestCase):
         self.assertIn("needs fix", res)
         self.assertFalse(any(m == "POST" and p.endswith("/labels") and "agent:needs-fix" in (b or {}).get("labels", []) for m, p, b in fake.writes))
         self.assertTrue(any(m == "DELETE" and "agent%3Aneeds-fix" in p for m, p, _ in fake.writes))
+        self.assertFalse(any(m == "DELETE" and "needs-human" in p for m, p, _ in fake.writes))
 
     def test_merge_queue_enqueues_via_graphql_instead_of_direct_merge(self):
         mq_pr = pr(node_id="PR_kwDO12345")
@@ -875,6 +884,8 @@ class AutolandTests(unittest.TestCase):
         gql_posts = [w for w in fake.writes if w[0] == "POST" and w[1] == "/graphql"]
         self.assertEqual(len(gql_posts), 1)
         self.assertEqual(gql_posts[0][2]["variables"]["id"], "PR_kwDO12345")
+        self.assertEqual(gql_posts[0][2]["variables"]["oid"], SHA)
+        self.assertIn("expectedHeadOid", gql_posts[0][2]["query"])
         self.assertFalse(any(w[0] == "PUT" and w[1].endswith("/merge") for w in fake.writes))
 
     def test_targeted_commit_lookup_handles_api_error_gracefully(self):

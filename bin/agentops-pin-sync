@@ -160,7 +160,10 @@ def resolve_recommended_sha(gh: GitHubClient, override: str = "") -> str:
 def list_owner_repos(gh: GitHubClient, owner: str) -> list[dict]:
     # Prefer /installation/repositories so personal-account private repos are included and
     # App tokens do not hit 403 on /users/{owner}/repos.
-    inst_repos = gh.pages("/installation/repositories", key="repositories")
+    try:
+        inst_repos = gh.pages("/installation/repositories", key="repositories")
+    except ApiError:
+        inst_repos = None
     if inst_repos:
         matched = [
             r for r in inst_repos

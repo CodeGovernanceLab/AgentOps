@@ -62,14 +62,14 @@ pr_land() {
     grep -q "ai-review=failure=Reviewer reported unresolved findings" <<<"$st" && { echo "$R#$N STOP: ai-review findings"; exit 5; }
     [ "$ms" = DIRTY ] && { echo "$R#$N STOP: merge conflict"; exit 4; }
     if [ "$ms" = BEHIND ]; then
+      if [ "$owner_ok" = true ]; then
+        echo "$R#$N STOP: behind base while owner-approved (update manually to preserve approval)"; exit 4
+      fi
       if [ "$author" = "dependabot[bot]" ] || [ "$author" = "app/dependabot" ]; then
         if [ "$asked" != "rebase:$sha" ]; then
           gh pr comment "$N" -R "$R" --body "@dependabot rebase" >/dev/null 2>&1 && asked="rebase:$sha"
         fi
         sleep "$POLL"; continue
-      fi
-      if [ "$owner_ok" = true ]; then
-        echo "$R#$N STOP: behind base while owner-approved (update manually to preserve approval)"; exit 4
       fi
       gh pr update-branch "$N" -R "$R" >/dev/null 2>&1 && sleep 10 && ask_review; asked=""; sleep "$POLL"; continue
     fi

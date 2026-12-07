@@ -649,6 +649,12 @@ class Coordinator:
                 # Also auto-heal historical polluted Dependabot PRs via @dependabot rebase.
                 if NEEDS_HUMAN in labels:
                     return self.say(repo, n, "needs human (behind/polluted; skipped dependabot rebase)")
+                if OWNER_OK in labels:
+                    return self.escalate(
+                        gh, repo, n, labels, cid, st,
+                        "Dependabot branch is behind/polluted while owner-approved; rebase manually to avoid silently invalidating approval",
+                        context={"pr": pr, "runs": runs, "statuses": statuses, "found": None},
+                    )
                 if NEEDS_FIX in labels:
                     self.label(gh, repo, n, labels, remove=[NEEDS_FIX])
                     labels.discard(NEEDS_FIX)
@@ -785,8 +791,9 @@ class Coordinator:
         st.pop("escalated", None)
         is_dependabot = (pr.get("user") or {}).get("login") == DEPENDABOT
         if is_dependabot:
-            # Dependabot cannot respond to agent:needs-fix; avoid polluting agent task queues.
-            self.label(gh, repo, n, labels, remove=[NEEDS_FIX, NEEDS_HUMAN])
+            # Dependabot cannot respond to agent:needs-fix; avoid polluting agent task queues
+            # while preserving any existing needs-human escalation label.
+            self.label(gh, repo, n, labels, remove=[NEEDS_FIX])
             lines = "\n".join(f"- {b}" for b in blockers)
             self.save_state(gh, repo, n, cid, st,
                             f"`{sha[:7]}` (Dependabot) is blocked:\n\n{lines}")
@@ -1139,7 +1146,7 @@ class Coordinator:
         return self.say(repo, n, f"merge refused ({status}); will retry on the next event")
 
     def enqueue_merge_queue(self, gh, repo, n, pr, labels, cid, st, pol):
-        """Enqueue a green PR into GitHub Merge Queue via GraphQL enqueuePullRequest."""
+        """Enqueue a green PR into GitHub Merge Queue via GraphQL enqueuePullRequest bound to head SHA."""
         sha = pr["head"]["sha"]
         node_id = pr.get("node_id")
         if not node_id:
@@ -1147,10 +1154,10 @@ class Coordinator:
         if st.get("enqueued") == sha:
             return self.waiting(gh, repo, n, labels, cid, st, pol, f"already enqueued in merge queue ({sha[:7]})")
         mutation = (
-            "mutation($id: ID!) { enqueuePullRequest(input: {pullRequestId: $id}) "
+            "mutation($id: ID!, $oid: GitObjectID!) { enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $oid}) "
             "{ mergeQueueEntry { id state } } }"
         )
-        status, data = self.act(gh, "POST", "/graphql", {"query": mutation, "variables": {"id": node_id}})
+        status, data = self.act(gh, "POST", "/graphql", {"query": mutation, "variables": {"id": node_id, "oid": sha}})
         errs = (data or {}).get("errors") if isinstance(data, dict) else None
         if status == 200 and not errs:
             st["enqueued"] = sha
