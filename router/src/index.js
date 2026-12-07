@@ -10,6 +10,8 @@ const DISPATCH_STATUS_CONTEXTS = new Set(["risk-gate", "ai-review", "clearing-la
 const DISPATCH_SUITE_CONCLUSIONS = new Set(["success", "failure", "cancelled", "timed_out"]);
 const ALERT_WORKFLOW_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure"]);
 const IGNORED_ALERT_WORKFLOW_EVENTS = new Set(["pull_request", "pull_request_target"]);
+const DEFAULT_MAX_STALE_MINUTES = 150;
+const DEFAULT_ALERT_LOOKBACK_MINUTES = 130;
 
 export function hex(buf) {
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -116,19 +118,105 @@ async function gh(fetchImpl, method, path, token, body) {
   return res.status === 204 ? null : res.json();
 }
 
-export async function dispatchAll(env, list, fetchImpl = fetch, eventType = "autoland") {
+async function installationToken(env, permissions, fetchImpl = fetch) {
   const [owner, name] = env.DISPATCH_REPO.split("/");
   const jwt = await appJwt(env.COORDINATOR_APP_ID, env.COORDINATOR_PRIVATE_KEY);
   const inst = await gh(fetchImpl, "GET", `/repos/${owner}/${name}/installation`, jwt);
-  const tok = await gh(fetchImpl, "POST", `/app/installations/${inst.id}/access_tokens`, jwt, { repositories: [name], permissions: { contents: "write" } });
+  const tok = await gh(fetchImpl, "POST", `/app/installations/${inst.id}/access_tokens`, jwt, {
+    repositories: [name],
+    permissions,
+  });
+  return { owner, name, token: tok.token };
+}
+
+export async function dispatchAll(env, list, fetchImpl = fetch, eventType = "autoland") {
+  const { owner, name, token } = await installationToken(env, { contents: "write" }, fetchImpl);
   for (const t of list) {
-    await gh(fetchImpl, "POST", `/repos/${owner}/${name}/dispatches`, tok.token, { event_type: eventType, client_payload: t });
+    await gh(fetchImpl, "POST", `/repos/${owner}/${name}/dispatches`, token, { event_type: eventType, client_payload: t });
   }
 }
 
 export async function dispatchReconcile(env, cron = "", fetchImpl = fetch) {
   const payload = cron ? { source: "router-cron", cron } : { source: "router-cron" };
   await dispatchAll(env, [payload], fetchImpl, "autoland-reconcile");
+}
+
+function positiveMinutes(val, fallback) {
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+export function evaluateAutolandWatchdog(runs, repo, opts = {}) {
+  const nowMs = Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+  const maxStaleMinutes = positiveMinutes(opts.maxStaleMinutes, DEFAULT_MAX_STALE_MINUTES);
+  const lookbackMinutes = positiveMinutes(opts.lookbackMinutes, DEFAULT_ALERT_LOOKBACK_MINUTES);
+  const list = Array.isArray(runs) ? runs : [];
+
+  let lastSuccessMs = null;
+  let lastSuccessAt = null;
+  const recentFailures = [];
+
+  for (const run of list) {
+    if (!run || typeof run !== "object") continue;
+    const tsRaw = run.updated_at || run.created_at || "";
+    const tsMs = Date.parse(tsRaw);
+    const conclusion = run.conclusion || "";
+    if (conclusion === "success" && Number.isFinite(tsMs)) {
+      if (lastSuccessMs === null || tsMs > lastSuccessMs) {
+        lastSuccessMs = tsMs;
+        lastSuccessAt = tsRaw;
+      }
+      continue;
+    }
+    if (!ALERT_WORKFLOW_CONCLUSIONS.has(conclusion)) continue;
+    const withinLookback = Number.isFinite(tsMs) && (nowMs - tsMs) <= lookbackMinutes * 60_000;
+    if (!withinLookback) continue;
+    const isStartupFailure = conclusion === "startup_failure";
+    const isReconcileFailure = run.display_title === "autoland-reconcile";
+    if (isStartupFailure || isReconcileFailure) {
+      recentFailures.push({
+        conclusion,
+        title: run.display_title || run.name || "Autoland",
+        event: run.event || "unknown",
+        at: tsRaw || "-",
+        url: run.html_url || "",
+      });
+    }
+  }
+
+  const reasons = [];
+  const stale = lastSuccessMs === null || (nowMs - lastSuccessMs) > maxStaleMinutes * 60_000;
+  if (stale) {
+    if (lastSuccessMs === null) {
+      reasons.push(`Autoland 超过 ${maxStaleMinutes} 分钟无成功运行 (近期无成功记录)`);
+    } else {
+      const ageMin = Math.floor((nowMs - lastSuccessMs) / 60_000);
+      reasons.push(`Autoland 已 ${ageMin} 分钟无成功运行 (阈值 ${maxStaleMinutes} 分钟，上次成功: ${lastSuccessAt})`);
+    }
+  }
+  if (recentFailures.length) {
+    reasons.push(`近 ${lookbackMinutes} 分钟内检测到 ${recentFailures.length} 次 Autoland 异常 (${recentFailures.map((f) => f.conclusion).join(", ")})`);
+  }
+  if (!reasons.length) return null;
+
+  const lines = [`[Autoland 告警] ${repo || "AgentOps"}`, ...reasons.map((r) => `- ${r}`)];
+  for (const f of recentFailures.slice(0, 3)) {
+    lines.push(`- ${f.title} (${f.event}): ${f.conclusion} @ ${f.at}${f.url ? `\n  ${f.url}` : ""}`);
+  }
+  return lines.join("\n");
+}
+
+export async function checkAutolandWatchdog(env, fetchImpl = fetch, nowMs = Date.now()) {
+  const { owner, name, token } = await installationToken(env, { actions: "read" }, fetchImpl);
+  const data = await gh(fetchImpl, "GET", `/repos/${owner}/${name}/actions/workflows/autoland.yml/runs?per_page=50`, token);
+  const msg = evaluateAutolandWatchdog(data?.workflow_runs || [], env.DISPATCH_REPO, {
+    nowMs,
+    maxStaleMinutes: env.AUTOLAND_MAX_STALE_MINUTES,
+    lookbackMinutes: env.AUTOLAND_ALERT_LOOKBACK_MINUTES,
+  });
+  if (!msg) return { alerted: false, message: null };
+  const alerted = await sendTelegramAlert(env, msg, fetchImpl);
+  return { alerted, message: msg };
 }
 
 export function telegramAlert(event, p, allowedOwners = "") {
@@ -214,9 +302,24 @@ export default {
 
   async scheduled(controller, env) {
     try {
+      await checkAutolandWatchdog(env);
+    } catch (err) {
+      console.error("autoland watchdog failed:", String(err));
+      try {
+        await sendTelegramAlert(env, `[Autoland 告警] ${env.DISPATCH_REPO || "AgentOps"}\n- Watchdog 健康检查失败: ${String(err)}`);
+      } catch (alertErr) {
+        console.error("watchdog telegram alert failed:", String(alertErr));
+      }
+    }
+    try {
       await dispatchReconcile(env, controller?.cron || "");
     } catch (err) {
       console.error("scheduled reconcile failed:", String(err));
+      try {
+        await sendTelegramAlert(env, `[Autoland 告警] ${env.DISPATCH_REPO || "AgentOps"}\n- Reconcile 定时触发失败: ${String(err)}`);
+      } catch (alertErr) {
+        console.error("reconcile telegram alert failed:", String(alertErr));
+      }
       throw err;
     }
   },

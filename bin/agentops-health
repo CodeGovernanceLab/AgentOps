@@ -16,6 +16,7 @@ BIN_DIR = Path(__file__).resolve().parent
 API = "https://api.github.com"
 ALERT_TITLE = "[Alert] Autoland event routing degraded"
 SKIP_LABELS = {"needs-human", "hold"}
+FAILED_CONCLUSIONS = {"failure", "timed_out", "startup_failure"}
 
 
 def parse_iso(ts: str):
@@ -65,11 +66,17 @@ def evaluate_health(
     now=None,
     router_silent_hours=6,
     open_eligible_count=0,
+    recent_failures=None,
 ):
     now = now or dt.datetime.now(dt.timezone.utc)
     last_dt = parse_iso(last_dispatch_at) if isinstance(last_dispatch_at, str) else last_dispatch_at
     reasons = []
     router_silent = False
+    failures = list(recent_failures or [])
+
+    if failures:
+        kinds = ", ".join(sorted({f.get("conclusion") or "failure" for f in failures}))
+        reasons.append(f"{len(failures)} recent Autoland run failure(s) ({kinds})")
 
     if stale_prs:
         reasons.append(f"{len(stale_prs)} cleared PR(s) unmerged past threshold")
@@ -80,15 +87,15 @@ def evaluate_health(
         if last_dt is None or (newest_cleared and last_dt < newest_cleared):
             router_silent = True
             reasons.append(
-                f"no repository_dispatch received since newest cleared PR "
-                f"(last dispatch: {last_dt.isoformat() if last_dt else 'none'})"
+                f"no successful repository_dispatch received since newest cleared PR "
+                f"(last success: {last_dt.isoformat() if last_dt else 'none'})"
             )
     elif open_eligible_count > 0:
         if last_dt is None or (now - last_dt) > dt.timedelta(hours=router_silent_hours):
             router_silent = True
             reasons.append(
                 f"router silent for >{router_silent_hours}h with {open_eligible_count} open PR(s) "
-                f"(last dispatch: {last_dt.isoformat() if last_dt else 'none'})"
+                f"(last success: {last_dt.isoformat() if last_dt else 'none'})"
             )
 
     return {
@@ -96,6 +103,7 @@ def evaluate_health(
         "router_silent": router_silent,
         "reasons": reasons,
         "stale_prs": stale_prs,
+        "recent_failures": failures,
         "last_dispatch_at": last_dt.isoformat() if last_dt else None,
     }
 
@@ -219,19 +227,51 @@ def list_candidate_prs(owners, authors):
     return candidates
 
 
+def inspect_autoland_runs(runs, now=None, lookback_minutes=130):
+    """Return (last_success_at, recent_failures) from Autoland workflow runs.
+
+    Only conclusion == 'success' counts as a successful dispatch; startup_failure
+    and failed autoland-reconcile runs within lookback_minutes are surfaced.
+    """
+    now = now or dt.datetime.now(dt.timezone.utc)
+    cutoff = now - dt.timedelta(minutes=lookback_minutes)
+    last_success_dt = None
+    last_success_at = None
+    recent_failures = []
+    for run in runs or []:
+        if not isinstance(run, dict):
+            continue
+        ts_raw = run.get("updated_at") or run.get("created_at") or ""
+        ts = parse_iso(ts_raw)
+        conclusion = str(run.get("conclusion") or "").lower()
+        if conclusion == "success" and ts is not None:
+            if last_success_dt is None or ts > last_success_dt:
+                last_success_dt = ts
+                last_success_at = ts_raw
+            continue
+        if conclusion in FAILED_CONCLUSIONS and ts is not None and ts >= cutoff:
+            if conclusion == "startup_failure" or run.get("display_title") == "autoland-reconcile":
+                recent_failures.append({
+                    "conclusion": conclusion,
+                    "title": run.get("display_title") or run.get("name") or "Autoland",
+                    "at": ts_raw,
+                    "url": run.get("html_url") or "",
+                })
+    return last_success_at, recent_failures
+
+
 def last_repository_dispatch_at(token: str, agentops_repo: str):
     if not token or not agentops_repo:
-        return None
+        return None, []
     try:
         res = gh_request(
             token,
             "GET",
-            f"/repos/{agentops_repo}/actions/workflows/autoland.yml/runs?event=repository_dispatch&per_page=1",
+            f"/repos/{agentops_repo}/actions/workflows/autoland.yml/runs?event=repository_dispatch&per_page=30",
         )
-        runs = res.get("workflow_runs") or []
-        return runs[0].get("created_at") if runs else None
+        return inspect_autoland_runs(res.get("workflow_runs") or [])
     except urllib.error.HTTPError:
-        return None
+        return None, []
 
 
 def sync_alert_issue(token: str, agentops_repo: str, healthy: bool, body: str):
@@ -298,12 +338,13 @@ def main() -> int:
 
     candidates = list_candidate_prs(owners, authors)
     stale_prs = find_stale_cleared_prs(candidates, stale_minutes=stale_minutes)
-    last_dispatch = last_repository_dispatch_at(gh_token, agentops_repo)
+    last_dispatch, recent_failures = last_repository_dispatch_at(gh_token, agentops_repo)
     result = evaluate_health(
         stale_prs,
         last_dispatch_at=last_dispatch,
         router_silent_hours=router_silent_hours,
         open_eligible_count=len(candidates),
+        recent_failures=recent_failures,
     )
 
     backfill_results = []

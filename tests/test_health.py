@@ -99,6 +99,29 @@ class HealthCheckTests(unittest.TestCase):
         self.assertTrue(ok["healthy"])
         self.assertFalse(ok["router_silent"])
 
+    def test_inspect_autoland_runs_flags_startup_failure_and_ignores_failed_as_success(self):
+        now = dt.datetime(2026, 12, 7, 20, 0, tzinfo=dt.timezone.utc)
+        runs = [
+            {
+                "conclusion": "startup_failure",
+                "display_title": "autoland-reconcile",
+                "updated_at": "2026-12-07T19:27:24Z",
+                "html_url": "https://github.com/acme/AgentOps/actions/runs/1",
+            },
+            {
+                "conclusion": "success",
+                "display_title": "autoland",
+                "updated_at": "2026-12-07T19:04:55Z",
+            },
+        ]
+        last_ok, failures = health.inspect_autoland_runs(runs, now=now, lookback_minutes=130)
+        self.assertEqual(last_ok, "2026-12-07T19:04:55Z")
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(failures[0]["conclusion"], "startup_failure")
+        res = health.evaluate_health([], last_dispatch_at=last_ok, now=now, recent_failures=failures)
+        self.assertFalse(res["healthy"])
+        self.assertIn("startup_failure", res["reasons"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

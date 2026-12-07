@@ -1,7 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, createPublicKey, verify, createHmac } from "node:crypto";
-import worker, { verifySignature, targets, telegramAlert, sendTelegramAlert, appJwt, dispatchAll, dispatchReconcile } from "../src/index.js";
+import worker, {
+  verifySignature,
+  targets,
+  telegramAlert,
+  sendTelegramAlert,
+  appJwt,
+  dispatchAll,
+  dispatchReconcile,
+  evaluateAutolandWatchdog,
+  checkAutolandWatchdog,
+} from "../src/index.js";
 
 const BUILDER = "cgl-agent-builder[bot]";
 const REVIEWERS = "reviewer-a[bot] reviewer-b[bot]";
@@ -148,6 +158,8 @@ test("telegramAlert: alerts on non-PR workflow_run failures and needs-human PR l
   const msg = telegramAlert("workflow_run", wf({}), OWNERS);
   assert.match(msg, /\[GitHub Actions 失败\] o\/r/);
   assert.match(msg, /nightly-sync \(schedule\)/);
+  const sfMsg = telegramAlert("workflow_run", wf({ name: "Autoland", event: "repository_dispatch", conclusion: "startup_failure" }), OWNERS);
+  assert.match(sfMsg, /结论: startup_failure/);
   assert.equal(telegramAlert("workflow_run", wf({ conclusion: "success" }), OWNERS), null);
   assert.equal(telegramAlert("workflow_run", wf({ event: "pull_request" }), OWNERS), null);
   assert.equal(telegramAlert("workflow_run", wf({ event: "pull_request_target" }), OWNERS), null);
@@ -233,7 +245,7 @@ test("fetch: issue_comment receipt dispatches autoland and ignores non-reviewer 
   assert.equal(calls.length, 0);
 });
 
-test("scheduled and dispatchReconcile: dispatches autoland-reconcile without repo/ref", async () => {
+test("scheduled and dispatchReconcile: runs watchdog then dispatches autoland-reconcile", async () => {
   const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const env = {
     DISPATCH_REPO: "cg/AgentOps",
@@ -241,21 +253,26 @@ test("scheduled and dispatchReconcile: dispatches autoland-reconcile without rep
     COORDINATOR_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
   };
   const calls = [];
+  const recentSuccess = new Date(Date.now() - 10 * 60_000).toISOString();
   globalThis.fetch = async (url, init) => {
     calls.push([init.method, url.replace("https://api.github.com", ""), init.body ? JSON.parse(init.body) : null]);
     if (url.endsWith("/installation")) return new Response(JSON.stringify({ id: 9 }), { status: 200 });
     if (url.endsWith("/access_tokens")) return new Response(JSON.stringify({ token: "t" }), { status: 201 });
+    if (url.includes("/actions/workflows/autoland.yml/runs")) {
+      return new Response(JSON.stringify({ workflow_runs: [{ conclusion: "success", updated_at: recentSuccess }] }), { status: 200 });
+    }
     return new Response(null, { status: 204 });
   };
-  await worker.scheduled({ cron: "23 * * * *" }, env);
-  assert.deepEqual(calls[1][2], { repositories: ["AgentOps"], permissions: { contents: "write" } });
-  assert.deepEqual(calls[2], [
+  await worker.scheduled({ cron: "23 */2 * * *" }, env);
+  assert.deepEqual(calls[1][2], { repositories: ["AgentOps"], permissions: { actions: "read" } });
+  assert.deepEqual(calls[4][2], { repositories: ["AgentOps"], permissions: { contents: "write" } });
+  assert.deepEqual(calls[5], [
     "POST",
     "/repos/cg/AgentOps/dispatches",
-    { event_type: "autoland-reconcile", client_payload: { source: "router-cron", cron: "23 * * * *" } },
+    { event_type: "autoland-reconcile", client_payload: { source: "router-cron", cron: "23 */2 * * *" } },
   ]);
-  assert.equal("repo" in calls[2][2].client_payload, false);
-  assert.equal("ref" in calls[2][2].client_payload, false);
+  assert.equal("repo" in calls[5][2].client_payload, false);
+  assert.equal("ref" in calls[5][2].client_payload, false);
 
   calls.length = 0;
   await dispatchReconcile(env, "", globalThis.fetch);
@@ -264,4 +281,106 @@ test("scheduled and dispatchReconcile: dispatches autoland-reconcile without rep
     "/repos/cg/AgentOps/dispatches",
     { event_type: "autoland-reconcile", client_payload: { source: "router-cron" } },
   ]);
+});
+
+test("evaluateAutolandWatchdog: alerts on stale Autoland, startup_failure, and failed reconcile", () => {
+  const nowMs = Date.parse("2026-12-07T21:23:00Z");
+  // Healthy: recent success, no failures
+  assert.equal(
+    evaluateAutolandWatchdog(
+      [{ conclusion: "success", display_title: "autoland", event: "repository_dispatch", updated_at: "2026-12-07T20:10:00Z" }],
+      "cg/AgentOps",
+      { nowMs, maxStaleMinutes: 150, lookbackMinutes: 130 },
+    ),
+    null,
+  );
+
+  // Stale: last success > 150m ago, startup_failure does NOT count as success
+  const staleMsg = evaluateAutolandWatchdog(
+    [
+      {
+        conclusion: "startup_failure",
+        display_title: "autoland-reconcile",
+        event: "repository_dispatch",
+        updated_at: "2026-12-07T19:27:24Z",
+        html_url: "https://github.com/cg/AgentOps/actions/runs/47900607596",
+      },
+      { conclusion: "success", display_title: "autoland", event: "repository_dispatch", updated_at: "2026-12-07T18:30:00Z" },
+    ],
+    "cg/AgentOps",
+    { nowMs, maxStaleMinutes: 150, lookbackMinutes: 130 },
+  );
+  assert.match(staleMsg, /\[Autoland 告警\] cg\/AgentOps/);
+  assert.match(staleMsg, /已 173 分钟无成功运行/);
+  assert.match(staleMsg, /startup_failure/);
+  assert.match(staleMsg, /47900607596/);
+
+  // startup_failure within lookback still alerts even when another run succeeded recently
+  const sfOnlyMsg = evaluateAutolandWatchdog(
+    [
+      { conclusion: "success", display_title: "autoland", event: "repository_dispatch", updated_at: "2026-12-07T21:10:00Z" },
+      {
+        conclusion: "startup_failure",
+        display_title: "autoland-reconcile",
+        event: "repository_dispatch",
+        updated_at: "2026-12-07T19:27:24Z",
+        html_url: "https://github.com/cg/AgentOps/actions/runs/1",
+      },
+    ],
+    "cg/AgentOps",
+    { nowMs, maxStaleMinutes: 150, lookbackMinutes: 130 },
+  );
+  assert.match(sfOnlyMsg, /startup_failure/);
+  assert.doesNotMatch(sfOnlyMsg, /无成功运行/);
+
+  // Empty run list alerts as stale
+  const emptyMsg = evaluateAutolandWatchdog([], "cg/AgentOps", { nowMs });
+  assert.match(emptyMsg, /近期无成功记录/);
+});
+
+test("checkAutolandWatchdog and scheduled: sends Telegram alert on startup_failure or dispatch error", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const env = {
+    DISPATCH_REPO: "cg/AgentOps",
+    COORDINATOR_APP_ID: "1",
+    COORDINATOR_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
+    TELEGRAM_BOT_TOKEN: "tok123",
+    TELEGRAM_CHAT_ID: "999",
+  };
+  const tgMessages = [];
+  const nowMs = Date.parse("2026-12-07T21:23:00Z");
+  globalThis.fetch = async (url, init) => {
+    if (url.startsWith("https://api.telegram.org/")) {
+      tgMessages.push(JSON.parse(init.body).text);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    if (url.endsWith("/installation")) return new Response(JSON.stringify({ id: 9 }), { status: 200 });
+    if (url.endsWith("/access_tokens")) return new Response(JSON.stringify({ token: "t" }), { status: 201 });
+    if (url.includes("/actions/workflows/autoland.yml/runs")) {
+      return new Response(
+        JSON.stringify({
+          workflow_runs: [
+            {
+              conclusion: "startup_failure",
+              display_title: "autoland-reconcile",
+              event: "repository_dispatch",
+              updated_at: "2026-12-07T19:27:24Z",
+              html_url: "https://github.com/cg/AgentOps/actions/runs/47900607596",
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response("upstream down", { status: 502 });
+  };
+
+  const res = await checkAutolandWatchdog(env, globalThis.fetch, nowMs);
+  assert.equal(res.alerted, true);
+  assert.match(tgMessages[0], /startup_failure/);
+
+  // scheduled() sends alert on reconcile dispatch failure and still rethrows
+  tgMessages.length = 0;
+  await assert.rejects(() => worker.scheduled({ cron: "23 */2 * * *" }, env), /502/);
+  assert.ok(tgMessages.some((m) => m.includes("Reconcile 定时触发失败")));
 });
