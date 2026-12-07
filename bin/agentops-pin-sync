@@ -225,18 +225,45 @@ def open_upgrade_pr(
     if not updated_paths:
         return False, "no workflow files changed"
     file_bullets = "\n".join(f"- `{p}`" for p in updated_paths)
-    body = (
-        "## Summary\n"
-        f"Update pinned `CodeGovernanceLab/PrGovernance` workflow references to `{target_sha}` (`{short}`).\n\n"
-        "Modified workflow files (SHA pin replacements only):\n"
-        f"{file_bullets}\n\n"
-        "## Risk\n"
-        "Low — pure 40-character SHA pin update targeting a verified commit on `CodeGovernanceLab/PrGovernance` default branch.\n\n"
-        "## Testing\n"
-        "Verified via repository PR risk-gate and workflow checks.\n\n"
-        "## Rollback\n"
-        "Revert the squash commit to restore the previous `PrGovernance` pin.\n"
+    tpl_obj = builder_gh.get(
+        f"/repos/{repo}/contents/.github/pull_request_template.md?ref={urllib.parse.quote(default_branch, safe='')}"
     )
+    tpl_text = ""
+    if isinstance(tpl_obj, dict) and "content" in tpl_obj:
+        try:
+            tpl_text = base64.b64decode(tpl_obj["content"]).decode("utf-8", "replace")
+        except ValueError:
+            tpl_text = ""
+    if "## 改动内容" in tpl_text:
+        body = (
+            "## 改动内容\n"
+            f"将工作流中的 `CodeGovernanceLab/PrGovernance` 固定版本更新至 `{target_sha}`（`{short}`），仅替换 40 位 SHA：\n"
+            f"{file_bullets}\n\n"
+            "## 不改会怎样\n"
+            "工作流继续停留在旧版 `PrGovernance`，无法获得已合入的门禁修复与规则更新。\n\n"
+            "## 怎么验证的\n"
+            "由仓库 `PR risk gate` 与工作流检查自动验证。\n\n"
+            "## 涉及隐私、权限或数据流的改动\n"
+            "不涉及。\n\n"
+            "## AI 辅助\n"
+            "由 `AgentOps` 自动化脚本 `bin/agentops-pin-sync` 生成（纯 SHA 替换）。\n\n"
+            "## 风险\n"
+            f"低：仅替换 `CodeGovernanceLab/PrGovernance` 默认分支已核验提交 `{short}`，回滚仅需 `git revert`。\n"
+        )
+    else:
+        body = (
+            "## AI assistance\n"
+            "- Model / agent: Automated `AgentOps` `bin/agentops-pin-sync` (deterministic SHA pin update).\n\n"
+            "## What changed\n"
+            f"- Update pinned `CodeGovernanceLab/PrGovernance` workflow references to `{target_sha}` (`{short}`):\n"
+            f"{file_bullets}\n\n"
+            "## How verified\n"
+            "- Verified via repository PR risk-gate and workflow checks.\n\n"
+            "## Why\n"
+            "- Keep repository governance workflows aligned with the recommended `PrGovernance` commit.\n\n"
+            "## Risk\n"
+            f"- Low: pure 40-character SHA pin replacement targeting `{short}` on `CodeGovernanceLab/PrGovernance` default branch; rollback via `git revert`.\n"
+        )
     st_pr, pr_data = builder_gh.call(
         "POST",
         f"/repos/{repo}/pulls",
