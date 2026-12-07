@@ -2,13 +2,11 @@ name: Autoland
 
 # The coordinator role: evaluate Builder pull requests and merge the green ones.
 # repository_dispatch "autoland" carries one PR from the webhook router (event-driven);
-# "autoland-reconcile" is triggered hourly by the router Cloudflare Cron Trigger for
-# reliable full reconciliation; schedule is a secondary backup; workflow_dispatch is manual.
+# "autoland-reconcile" is triggered by the router Cloudflare Cron Trigger for
+# reliable full reconciliation; workflow_dispatch is manual.
 on:
   repository_dispatch:
     types: [autoland, autoland-reconcile]
-  schedule:
-    - cron: "53 * * * *"
   workflow_dispatch:
     inputs:
       repo:
@@ -24,7 +22,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: autoland-${{ github.event.client_payload.repo || inputs.repo || 'reconcile' }}-${{ github.event.client_payload.ref || inputs.ref || 'all' }}
+  group: autoland-${{ github.event.client_payload.repo || inputs.repo || 'reconcile' }}
   cancel-in-progress: false
 
 jobs:

@@ -79,25 +79,69 @@ def dump_state(st: dict) -> str:
 
 DEPENDABOT = "dependabot[bot]"
 UPDATE_TYPE_RE = re.compile(r"^\s*update-type:\s*version-update:semver-(patch|minor|major)\s*$", re.M | re.I)
+DEP_NAME_RE = re.compile(r"^\s*-\s+dependency-name:\s*[\"']?([^\s\"']+)[\"']?\s*$", re.I)
 ZERO_MINOR_RE = re.compile(r"from v?0\.(\d+)\S* to v?0\.(\d+)", re.I)
+VERSION_TRANSITION_RE = re.compile(r"from v?\d+(?:\.\d+)*\S* to v?\d+(?:\.\d+)*\S*", re.I)
+
+
+def _line_mentions_dependency(line: str, name: str) -> bool:
+    escaped = re.escape(name)
+    return bool(re.search(rf"(?<![A-Za-z0-9_./@-]){escaped}(?![A-Za-z0-9_./@-])", line, re.I))
+
+
+def _parse_dependabot_entries(block: str) -> list[tuple[str, str | None]]:
+    entries: list[list[str | None]] = []
+    cur: list[str | None] | None = None
+    for line in block.splitlines():
+        m_dep = DEP_NAME_RE.match(line)
+        if m_dep:
+            cur = [m_dep.group(1).strip(), None]
+            entries.append(cur)
+            continue
+        m_type = UPDATE_TYPE_RE.match(line)
+        if m_type:
+            if cur is None or cur[1] is not None:
+                cur = ["", m_type.group(1).lower()]
+                entries.append(cur)
+            else:
+                cur[1] = m_type.group(1).lower()
+    return [(e[0] or "", e[1]) for e in entries]
 
 
 def update_type_from_commit(message: str) -> str:
-    """semver class from a Dependabot commit message's updated-dependencies metadata (ignores PR title)."""
+    """semver class from a Dependabot commit message's updated-dependencies metadata (ignores PR title).
+
+    Supports both single-package and grouped Dependabot updates: returns the highest
+    semver level among all updated-dependencies entries (patch < minor < major),
+    treats any 0.x -> 0.y minor bump as major, and fails closed to unknown if any
+    dependency lacks an update-type or any grouped semver-minor dependency lacks an
+    exact-name version transition line.
+    """
     msg = message or ""
     if "updated-dependencies:" not in msg:
         return "unknown"
     block = msg.split("updated-dependencies:", 1)[1]
-    found = [m.lower() for m in UPDATE_TYPE_RE.findall(block)]
-    if len(found) != 1:
+    entries = _parse_dependabot_entries(block)
+    if not entries or any(kind is None for _, kind in entries):
         return "unknown"
-    kind = found[0]
-    if kind == "minor":
-        first_line = msg.splitlines()[0] if msg.splitlines() else ""
-        m = ZERO_MINOR_RE.search(first_line)
-        if m and m.group(1) != m.group(2):
-            return "major"  # 0.x minor bumps may break
-    return kind
+    found = [kind for _, kind in entries if kind is not None]
+    if "major" in found:
+        return "major"
+    if "minor" in found:
+        for m in ZERO_MINOR_RE.finditer(msg):
+            if m.group(1) != m.group(2):
+                return "major"  # 0.x minor bumps may break
+        if len(entries) > 1:
+            msg_lines = msg.splitlines()
+            for name, kind in entries:
+                if kind != "minor":
+                    continue
+                if not name:
+                    return "unknown"
+                if not any(_line_mentions_dependency(ln, name) and VERSION_TRANSITION_RE.search(ln) for ln in msg_lines):
+                    return "unknown"
+        return "minor"
+    return "patch"
 
 
 def norm_login(login: str) -> str:
@@ -131,6 +175,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 class GitHub:
     def __init__(self, token: str):
         self.token = token
+        self.last_error = ""
 
     def call(self, method: str, path: str, body=None, accept="application/vnd.github+json"):
         url = path if path.startswith("http") else API + path
@@ -140,6 +185,7 @@ class GitHub:
             "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "agentops-autoland"})
         if not accept.endswith("+json"):
             return self._text(req)
+        self.last_error = ""
         try:
             with urllib.request.urlopen(req, timeout=60) as res:
                 raw = res.read()
@@ -147,7 +193,24 @@ class GitHub:
                     return res.status, (json.loads(raw) if raw else None)
                 return res.status, raw.decode("utf-8", "replace")
         except urllib.error.HTTPError as err:
-            return err.code, None
+            parsed = None
+            try:
+                raw = err.read()
+                if raw:
+                    parsed = json.loads(raw)
+            except Exception:
+                parsed = None
+            details = []
+            if isinstance(parsed, dict) and parsed.get("message"):
+                details.append(str(parsed["message"]))
+            rem = err.headers.get("X-RateLimit-Remaining") if err.headers else None
+            reset = err.headers.get("X-RateLimit-Reset") if err.headers else None
+            if rem is not None:
+                details.append(f"rate_limit_remaining={rem}")
+            if reset:
+                details.append(f"reset={reset}")
+            self.last_error = "; ".join(details)
+            return err.code, parsed
 
     def _text(self, req):
         """Log downloads redirect to storage on another host: follow without the token."""
@@ -167,7 +230,8 @@ class GitHub:
             return data
         if status == 404:
             return None
-        raise ApiError(f"GET {path}: {status}")
+        suffix = f" ({self.last_error})" if self.last_error else ""
+        raise ApiError(f"GET {path}: {status}{suffix}")
 
     def pages(self, path, key=None):
         out, page = [], 1
@@ -260,8 +324,9 @@ class Coordinator:
         merged["_merge_method"] = (private_policy or public_policy or {}).get("merge_method", "squash")
         return merged
 
-    def state(self, gh, repo, n):
-        for c in reversed(gh.pages(f"/repos/{repo}/issues/{n}/comments")):
+    def state(self, gh, repo, n, comments=None):
+        all_comments = comments if comments is not None else gh.pages(f"/repos/{repo}/issues/{n}/comments")
+        for c in reversed(all_comments):
             body = c.get("body") or ""
             if is_bot(c["user"], self.coordinator) and body.startswith(STATE_MARK):
                 try:
@@ -313,12 +378,13 @@ class Coordinator:
                 break
         return first, bool(FLAKE_RE.search(text[-20000:]))
 
-    def findings(self, gh, repo, n, sha, threshold):
+    def findings(self, gh, repo, n, sha, threshold, comments=None):
         """Blocking findings aggregated across every reviewer bot's newest receipt on this head; None if no receipt yet."""
         limit = SEVERITY.get(str(threshold).upper(), 1)
         complete_values = {"complete", "completed", "full", "reported_complete", "all"}
         latest_by_reviewer: dict[str, tuple[dict, str]] = {}
-        for c in reversed(gh.pages(f"/repos/{repo}/issues/{n}/comments")):
+        all_comments = comments if comments is not None else gh.pages(f"/repos/{repo}/issues/{n}/comments")
+        for c in reversed(all_comments):
             user = c.get("user") or {}
             if not self.is_reviewer(user):
                 continue
@@ -498,7 +564,8 @@ class Coordinator:
         sha, ms = pr["head"]["sha"], pr.get("mergeable_state", "unknown")
         if ms == "unknown":
             return "wait"
-        cid, st = self.state(gh, repo, n)
+        comments = gh.pages(f"/repos/{repo}/issues/{n}/comments")
+        cid, st = self.state(gh, repo, n, comments=comments)
         st["_head"] = sha
 
         runs, statuses = self.checks(gh, repo, sha)
@@ -572,22 +639,33 @@ class Coordinator:
         if tpl and tpl["state"] in ("failure", "error"):
             blockers.append(f"pr-template: {tpl.get('description')}")
         dependabot = (pr.get("user") or {}).get("login") == DEPENDABOT
-
-        found = None
-        found_checked = False
-        if ms == "behind":
-            if dependabot:
+        dependabot_commits = None
+        if dependabot and ms in ("behind", "blocked"):
+            dependabot_commits = gh.pages(f"/repos/{repo}/pulls/{n}/commits")
+            polluted = self.has_coordinator_merge_pollution(dependabot_commits)
+            if ms == "behind" or polluted:
                 # Never call update-branch on Dependabot PRs: a coordinator merge commit breaks
                 # PrGovernance's verified-Dependabot commit check and dependabot_template_exemption.
+                # Also auto-heal historical polluted Dependabot PRs via @dependabot rebase.
                 if NEEDS_HUMAN in labels:
-                    return self.say(repo, n, "needs human (behind base; skipped dependabot rebase)")
+                    return self.say(repo, n, "needs human (behind/polluted; skipped dependabot rebase)")
+                if OWNER_OK in labels:
+                    return self.escalate(
+                        gh, repo, n, labels, cid, st,
+                        "Dependabot branch is behind/polluted while owner-approved; rebase manually to avoid silently invalidating approval",
+                        context={"pr": pr, "runs": runs, "statuses": statuses, "found": None},
+                    )
+                if NEEDS_FIX in labels:
+                    self.label(gh, repo, n, labels, remove=[NEEDS_FIX])
+                    labels.discard(NEEDS_FIX)
                 if st.get("dependabot_rebase_head") == sha:
                     # waiting() escalates to needs-human after stuck.max_hours if Dependabot ignores rebase.
                     return self.waiting(gh, repo, n, labels, cid, st, pol, "Dependabot rebase for this head")
                 status, data = self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": "@dependabot rebase"})
                 if status < 300:
                     st["dependabot_rebase_head"] = sha
-                    self.save_state(gh, repo, n, cid, st, f"requested `@dependabot rebase` for `{sha[:7]}`")
+                    reason_tag = "polluted history" if polluted else "behind base"
+                    self.save_state(gh, repo, n, cid, st, f"requested `@dependabot rebase` ({reason_tag}) for `{sha[:7]}`")
                     return self.say(repo, n, "requested dependabot rebase")
                 err_msg = (data or {}).get("message") if isinstance(data, dict) else ""
                 detail = f"{status} ({err_msg})" if err_msg else str(status)
@@ -600,9 +678,13 @@ class Coordinator:
                         context={"pr": pr, "runs": runs, "statuses": statuses, "found": None},
                     )
                 return self.waiting(gh, repo, n, labels, cid, st, pol, f"Dependabot rebase comment failed ({detail})")
+
+        found = None
+        found_checked = False
+        if ms == "behind" and not dependabot:
             if not blockers:
                 if OWNER_OK in labels:
-                    found = self.findings(gh, repo, n, sha, pol["blocking_severity"])
+                    found = self.findings(gh, repo, n, sha, pol["blocking_severity"], comments=comments)
                     found_checked = True
                     if found == [] or (found is None and not pol.get("require_review", True)):
                         return self.escalate(
@@ -615,7 +697,7 @@ class Coordinator:
                 elif NEEDS_HUMAN in labels:
                     return self.say(repo, n, "needs human (behind base; skipped automatic branch update)")
                 else:
-                    found = self.findings(gh, repo, n, sha, pol["blocking_severity"])
+                    found = self.findings(gh, repo, n, sha, pol["blocking_severity"], comments=comments)
                     found_checked = True
                     ai_st = statuses.get("ai-review") or {}
                     base_outdated = ai_st.get("state") == "failure" and "base-outdated" in (ai_st.get("description") or "")
@@ -626,7 +708,7 @@ class Coordinator:
                         return self.waiting(gh, repo, n, labels, cid, st, pol, "AI review evidence for this head")
 
         if dependabot and not blockers:
-            kind = self.dependabot_update_type(gh, repo, n)
+            kind = self.dependabot_update_type(gh, repo, n, commits=dependabot_commits)
             if kind in pol.get("dependabot_auto", []):
                 return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses, runs=runs, found=None)
             if kind is not None and pol.get("dependabot_major") == "owner" and not self.is_owner_approved(gh, repo, n, sha, labels, statuses):
@@ -634,7 +716,7 @@ class Coordinator:
                                      context={"pr": pr, "runs": runs, "statuses": statuses, "found": None})
             # Otherwise a major/grouped/modified update is ordinary work: AI review and green checks.
         if not found_checked:
-            found = self.findings(gh, repo, n, sha, pol["blocking_severity"])
+            found = self.findings(gh, repo, n, sha, pol["blocking_severity"], comments=comments)
         if found:
             blockers += found
         review_ok = found == []  # receipts from listed reviewer bots only; statuses can be forged by workflows
@@ -662,9 +744,28 @@ class Coordinator:
                              {"ref": pr["base"]["ref"], "inputs": {"pr": str(n)}})
         return self.say(repo, n, f"agent run {wf}: {'started' if status < 300 else f'failed ({status})'}")
 
-    def dependabot_update_type(self, gh, repo, n):
+    def has_coordinator_merge_pollution(self, commits) -> bool:
+        """True when a Dependabot PR has coordinator/branch-update merge commits mixed in."""
+        if not commits or len(commits) < 2:
+            return False
+        has_dep = any((c.get("author") or {}).get("login") == DEPENDABOT for c in commits)
+        if not has_dep:
+            return False
+        coord_bot = f"{self.coordinator}[bot]"
+        foreign = [c for c in commits if (c.get("author") or {}).get("login") != DEPENDABOT]
+        if not foreign:
+            return False
+        for c in foreign:
+            author = (c.get("author") or {}).get("login") or ""
+            msg = ((c.get("commit") or {}).get("message") or "").splitlines()[0] if (c.get("commit") or {}).get("message") else ""
+            if author == coord_bot or msg.startswith(("Merge branch ", "Merge remote-tracking branch ")):
+                continue
+            return False
+        return True
+
+    def dependabot_update_type(self, gh, repo, n, commits=None):
         """Return semver class from verified Dependabot commit metadata, or None if commits are not pure Dependabot."""
-        commits = gh.pages(f"/repos/{repo}/pulls/{n}/commits")
+        commits = commits if commits is not None else gh.pages(f"/repos/{repo}/pulls/{n}/commits")
         if not commits or any((c.get("author") or {}).get("login") != DEPENDABOT
                               or not ((c.get("commit") or {}).get("verification") or {}).get("verified")
                               for c in commits):
@@ -688,6 +789,15 @@ class Coordinator:
         if stuck:
             return self.escalate(gh, repo, n, labels, cid, st, f"no progress ({stuck})", blockers, context=context)
         st.pop("escalated", None)
+        is_dependabot = (pr.get("user") or {}).get("login") == DEPENDABOT
+        if is_dependabot:
+            # Dependabot cannot respond to agent:needs-fix; avoid polluting agent task queues
+            # while preserving any existing needs-human escalation label.
+            self.label(gh, repo, n, labels, remove=[NEEDS_FIX])
+            lines = "\n".join(f"- {b}" for b in blockers)
+            self.save_state(gh, repo, n, cid, st,
+                            f"`{sha[:7]}` (Dependabot) is blocked:\n\n{lines}")
+            return self.say(repo, n, f"needs fix ({len(blockers)} blockers)")
         self.label(gh, repo, n, labels, add=[NEEDS_FIX], remove=[NEEDS_HUMAN])
         lines = "\n".join(f"- {b}" for b in blockers)
         self.save_state(gh, repo, n, cid, st,
@@ -1009,6 +1119,8 @@ class Coordinator:
             and NEEDS_HUMAN in labels
         ):
             return self.say(repo, n, f"needs human: {workflow_reason}")
+        if pol.get("merge_queue"):
+            return self.enqueue_merge_queue(gh, repo, n, pr, labels, cid, st, pol)
         status, data = self.act(gh, "PUT", f"/repos/{repo}/pulls/{n}/merge",
                                 {"merge_method": pol["_merge_method"], "sha": sha})
         if status == 200:
@@ -1016,7 +1128,10 @@ class Coordinator:
                 self.act(gh, "DELETE", f"/repos/{repo}/git/refs/heads/{urllib.parse.quote(pr['head']['ref'], safe='/')}")
             st["merged"] = sha
             return self.say(repo, n, f"merged {((data or {}).get('sha') or sha)[:8]}")
-        if status == 405:  # requirements not met yet (checks, labels, rules): wait, escalate only by time
+        if status == 405:  # requirements not met yet (checks, labels, rules, or merge queue):
+            err_msg = str((data or {}).get("message") or "") if isinstance(data, dict) else ""
+            if "merge queue" in err_msg.lower() and pr.get("node_id"):
+                return self.enqueue_merge_queue(gh, repo, n, pr, labels, cid, st, pol)
             return self.waiting(gh, repo, n, labels, cid, st, pol, "GitHub reports merge requirements not met (405)")
         if status == 403:
             workflow_files = self.owner_paths_hit(gh, repo, n, [".github/workflows"])
@@ -1029,6 +1144,30 @@ class Coordinator:
             return self.escalate(gh, repo, n, labels, cid, st, f"GitHub refused the merge {refusals[sha]} times ({status})")
         self.save_state(gh, repo, n, cid, st, f"merge refused ({status}); retrying on the next event")
         return self.say(repo, n, f"merge refused ({status}); will retry on the next event")
+
+    def enqueue_merge_queue(self, gh, repo, n, pr, labels, cid, st, pol):
+        """Enqueue a green PR into GitHub Merge Queue via GraphQL enqueuePullRequest bound to head SHA."""
+        sha = pr["head"]["sha"]
+        node_id = pr.get("node_id")
+        if not node_id:
+            return self.waiting(gh, repo, n, labels, cid, st, pol, "missing pull request node_id for merge queue")
+        if st.get("enqueued") == sha:
+            return self.waiting(gh, repo, n, labels, cid, st, pol, f"already enqueued in merge queue ({sha[:7]})")
+        mutation = (
+            "mutation($id: ID!, $oid: GitObjectID!) { enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $oid}) "
+            "{ mergeQueueEntry { id state } } }"
+        )
+        status, data = self.act(gh, "POST", "/graphql", {"query": mutation, "variables": {"id": node_id, "oid": sha}})
+        errs = (data or {}).get("errors") if isinstance(data, dict) else None
+        if status == 200 and not errs:
+            st["enqueued"] = sha
+            self.save_state(gh, repo, n, cid, st, f"enqueued `{sha[:7]}` in GitHub Merge Queue")
+            return self.say(repo, n, f"enqueued {sha[:8]}")
+        detail = "; ".join(str(e.get("message") or "") for e in (errs or []) if isinstance(e, dict)) or str(status)
+        if "already in the merge queue" in detail.lower() or "already queued" in detail.lower():
+            st["enqueued"] = sha
+            return self.waiting(gh, repo, n, labels, cid, st, pol, f"already in merge queue ({sha[:7]})")
+        return self.waiting(gh, repo, n, labels, cid, st, pol, f"merge queue enqueue pending ({detail[:120]})")
 
     def gate_merge(self, gh, repo, n, pr, labels, cid, st, pol):
         data = gh.get(f"/repos/{repo}/contents/governance/merge_gate.py")
@@ -1081,7 +1220,13 @@ class Coordinator:
         if not re.fullmatch(r"[0-9a-f]{40}", ref):
             raise SystemExit("invalid ref")
         gh = self.api(repo.split("/")[0]) if self.owned(repo) else None
-        prs = gh.get(f"/repos/{repo}/commits/{ref}/pulls") if gh else []
+        if not gh:
+            return []
+        try:
+            prs = gh.get(f"/repos/{repo}/commits/{ref}/pulls")
+        except (ApiError, urllib.error.URLError, TimeoutError) as err:
+            self.out(f"{repo}@{ref[:8]}: GitHub API error ({err}); skipping targeted dispatch")
+            return []
         return [self.evaluate(repo, p["number"]) for p in prs or [] if p.get("state") == "open"]
 
     def reconcile(self):

@@ -46,8 +46,11 @@ class FakeClient:
     def get(self, path: str):
         return self._lookup(path)
 
-    def pages(self, path: str):
+    def pages(self, path: str, key=None):
         data = self._lookup(path)
+        if key and isinstance(data, dict):
+            val = data.get(key)
+            return list(val) if isinstance(val, list) else None
         return list(data) if isinstance(data, list) else None
 
 
@@ -150,6 +153,48 @@ class PinSyncTests(unittest.TestCase):
         self.assertEqual(report["alerts"][0]["repo"], "GdeiAssistant/GdeiAssistant-iOS")
         alert_writes = clients["alert-tok"].writes
         self.assertTrue(any(w[0] == "POST" and w[1] == "/repos/CodeGovernanceLab/AgentOps/issues" for w in alert_writes))
+
+    def test_prefers_release_tag_installation_repos_and_throttles_max_prs(self):
+        wf_old = f"uses: CodeGovernanceLab/PrGovernance/pr-governance@{OLD_SHA}\n"
+        routes = {
+            "/repos/CodeGovernanceLab/PrGovernance/releases/latest": {"tag_name": "v3.2.0"},
+            "/repos/CodeGovernanceLab/PrGovernance/commits/v3.2.0": {"sha": NEW_SHA},
+            "/installation/repositories": {
+                "repositories": [
+                    {"full_name": "Pigbibi/PrivateA", "owner": {"login": "Pigbibi"}, "default_branch": "main", "archived": False},
+                    {"full_name": "Pigbibi/PrivateB", "owner": {"login": "Pigbibi"}, "default_branch": "main", "archived": False},
+                ]
+            },
+            "/repos/Pigbibi/PrivateA/contents/.github/workflows": [
+                {"type": "file", "name": "risk-gate.yml", "path": ".github/workflows/risk-gate.yml"},
+            ],
+            "/repos/Pigbibi/PrivateA/contents/.github/workflows/risk-gate.yml": b64_text(wf_old, "sha-a"),
+            "/repos/Pigbibi/PrivateA/pulls": [],
+            "/repos/Pigbibi/PrivateA/git/ref/heads/main": {"object": {"sha": "a" * 40}},
+            "/repos/Pigbibi/PrivateB/contents/.github/workflows": [
+                {"type": "file", "name": "risk-gate.yml", "path": ".github/workflows/risk-gate.yml"},
+            ],
+            "/repos/Pigbibi/PrivateB/contents/.github/workflows/risk-gate.yml": b64_text(wf_old, "sha-b"),
+            "/repos/Pigbibi/PrivateB/pulls": [],
+        }
+        clients = {}
+
+        def make_client(tok):
+            if tok not in clients:
+                clients[tok] = FakeClient(routes, token=tok)
+            return clients[tok]
+
+        report = ps.run_audit(
+            ["Pigbibi"],
+            token_fn=lambda role, owner: f"{role}:{owner}",
+            client_cls=make_client,
+            max_prs=1,
+            out=lambda *_: None,
+        )
+        self.assertEqual(report["recommended_sha"], NEW_SHA)
+        self.assertEqual(len(report["opened_pr"]), 1)
+        self.assertEqual(len(report["alerts"]), 1)
+        self.assertIn("throttled", report["alerts"][0]["note"])
 
 
 if __name__ == "__main__":

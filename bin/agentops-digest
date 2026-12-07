@@ -80,7 +80,7 @@ def token_for(owner: str) -> str:
     return out
 
 
-def gh_get_pages(token: str, path: str):
+def gh_get_pages(token: str, path: str, key: str | None = None):
     items = []
     url = f"{API}{path}"
     while url:
@@ -94,8 +94,9 @@ def gh_get_pages(token: str, path: str):
         )
         with urllib.request.urlopen(req, timeout=30) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            if isinstance(data, list):
-                items.extend(data)
+            batch = data.get(key) if (key and isinstance(data, dict)) else data
+            if isinstance(batch, list):
+                items.extend(batch)
             link = resp.headers.get("Link") or ""
             next_url = None
             for part in link.split(","):
@@ -109,20 +110,38 @@ def gh_get_pages(token: str, path: str):
 def list_owner_open_prs(owner: str):
     token = token_for(owner)
     repos = []
-    for path in (f"/orgs/{owner}/repos?per_page=100&type=all", f"/users/{owner}/repos?per_page=100&type=owner"):
-        try:
-            repos = gh_get_pages(token, path)
-            break
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                continue
+    try:
+        inst_repos = gh_get_pages(token, "/installation/repositories?per_page=100", key="repositories")
+        repos = [
+            r for r in inst_repos
+            if isinstance(r, dict)
+            and ((r.get("owner") or {}).get("login") or (r.get("full_name") or "").split("/")[0]).lower() == owner.lower()
+        ]
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (403, 404):
             raise
+    if not repos:
+        for path in (f"/orgs/{owner}/repos?per_page=100&type=all", f"/users/{owner}/repos?per_page=100&type=owner"):
+            try:
+                repos = gh_get_pages(token, path)
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    continue
+                raise
     prs = []
     for repo in repos:
-        if repo.get("archived"):
+        if repo.get("archived") or repo.get("disabled"):
             continue
         full = repo.get("full_name") or f"{owner}/{repo.get('name')}"
-        for pr in gh_get_pages(token, f"/repos/{full}/pulls?state=open&per_page=100"):
+        try:
+            open_prs = gh_get_pages(token, f"/repos/{full}/pulls?state=open&per_page=100")
+        except urllib.error.HTTPError as exc:
+            if exc.code in (403, 404):
+                print(f"warning: skipping {full} ({exc.code})", file=sys.stderr)
+                continue
+            raise
+        for pr in open_prs:
             pr["repo"] = full
             prs.append(pr)
     return prs

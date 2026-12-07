@@ -133,7 +133,17 @@ class AutolandTests(unittest.TestCase):
         self.assertEqual(t(msg("Bump actions/checkout from 4.1.0 to 5.0.0", "semver-major")), "major")
         self.assertEqual(t(msg("Bump foo from 0.3.1 to 0.4.0", "semver-minor")), "major")
         self.assertEqual(t(msg("Bump foo from 0.5.1 to 1.5.0", "semver-major")), "major")
-        self.assertEqual(t(msg("Bump group", "semver-patch", "semver-minor")), "unknown")
+        def grouped_msg(subject, *pairs):
+            deps = "\n".join(f"- dependency-name: {name}\n  update-type: version-update:{ut}" for name, ut in pairs)
+            return f"{subject}\n\n---\nupdated-dependencies:\n{deps}\n...\n"
+        self.assertEqual(t(grouped_msg("Bump group\nUpdates a from 1.0.0 to 1.0.1\nUpdates b from 2.1.0 to 2.2.0", ("a", "semver-patch"), ("b", "semver-minor"))), "minor")
+        self.assertEqual(t(grouped_msg("Bump group\nUpdates a from 1.0.0 to 1.0.1", ("a", "semver-patch"), ("b", "semver-minor"))), "unknown")
+        self.assertEqual(t(grouped_msg("Bump group\nUpdates foobar from 1.0.0 to 1.0.1", ("foobar", "semver-patch"), ("foo", "semver-minor"))), "unknown")
+        self.assertEqual(t("Bump group\n\n---\nupdated-dependencies:\n- dependency-name: a\n  update-type: version-update:semver-patch\n- dependency-name: b\n"), "unknown")
+        self.assertEqual(t(msg("Bump group without versions", "semver-patch", "semver-minor")), "unknown")
+        self.assertEqual(t(msg("Bump group", "semver-patch", "semver-patch")), "patch")
+        self.assertEqual(t(msg("Bump group", "semver-patch", "semver-major")), "major")
+        self.assertEqual(t(msg("Bump group foo from 0.2.0 to 0.3.0", "semver-patch", "semver-minor")), "major")
         self.assertEqual(t("Bump x from 1.0.0 to 1.0.1"), "unknown")
 
     def test_dependabot_minor_merges_without_review_major_escalates(self):
@@ -823,6 +833,76 @@ class AutolandTests(unittest.TestCase):
         _, fake_human, res_human = run(routes(human_pr, [ok_run], [ai_ok, risk_ok], policy={"autoland": {"merge_deploys": True}}))
         self.assertIn("needs human", res_human)
         self.assertEqual(fake_human.writes, [])
+
+    def test_blocked_polluted_dependabot_pr_auto_requests_rebase_and_clears_needs_fix(self):
+        cfg = {"AGENTOPS_AUTHORS": "cgl-agent-builder[bot] dependabot[bot]"}
+        dep_pr = pr(
+            user={"login": "dependabot[bot]", "type": "Bot"},
+            mergeable_state="blocked",
+            labels=[{"name": "dependencies"}, {"name": "agent:needs-fix"}],
+            head={"sha": SHA, "ref": "dependabot/npm/vite", "repo": {"full_name": REPO}},
+        )
+        polluted_commits = [
+            {"author": {"login": "dependabot[bot]"}, "commit": {"message": "chore: bump vite", "verification": {"verified": True}}},
+            {"author": {"login": "cgl-agent-coordinator[bot]"}, "commit": {"message": "Merge branch 'main' into dependabot/npm/vite", "verification": {"verified": True}}},
+        ]
+        r = routes(dep_pr, [ok_run], [risk_ok], comments=[], extra={f"/repos/{REPO}/pulls/1/commits": polluted_commits})
+        _, fake, res = run(r, cfg)
+        self.assertIn("dependabot rebase", res)
+        self.assertIn(("POST", f"/repos/{REPO}/issues/1/comments", {"body": "@dependabot rebase"}), fake.writes)
+        self.assertTrue(any(m == "DELETE" and "agent%3Aneeds-fix" in p for m, p, _ in fake.writes))
+
+        # Owner-approved polluted/behind Dependabot PR escalates instead of rebasing and invalidating approval.
+        dep_owner = dict(dep_pr, labels=[{"name": "dependencies"}, {"name": "owner-approved"}])
+        r_owner = routes(dep_owner, [ok_run], [risk_ok], comments=[], extra={f"/repos/{REPO}/pulls/1/commits": polluted_commits})
+        _, fake_owner, res_owner = run(r_owner, cfg)
+        self.assertIn("needs human", res_owner)
+        self.assertIn("owner-approved", res_owner)
+        self.assertFalse(any(w[2] == {"body": "@dependabot rebase"} for w in fake_owner.writes))
+
+    def test_dependabot_needs_fix_never_applies_agent_needs_fix_label(self):
+        cfg = {"AGENTOPS_AUTHORS": "cgl-agent-builder[bot] dependabot[bot]"}
+        dep_pr = pr(
+            user={"login": "dependabot[bot]", "type": "Bot"},
+            mergeable_state="blocked",
+            labels=[{"name": "dependencies"}, {"name": "agent:needs-fix"}, {"name": "needs-human"}],
+            head={"sha": SHA, "ref": "dependabot/pip/x", "repo": {"full_name": REPO}},
+        )
+        pure_dep = [{"author": {"login": "dependabot[bot]"}, "commit": {"message": "Bump x\n\n---\nupdated-dependencies:\n- dependency-name: x\n  update-type: version-update:semver-patch\n", "verification": {"verified": True}}}]
+        r = routes(dep_pr, [bad_run], [risk_ok], comments=[], extra={f"/repos/{REPO}/pulls/1/commits": pure_dep})
+        _, fake, res = run(r, cfg)
+        self.assertIn("needs fix", res)
+        self.assertFalse(any(m == "POST" and p.endswith("/labels") and "agent:needs-fix" in (b or {}).get("labels", []) for m, p, b in fake.writes))
+        self.assertTrue(any(m == "DELETE" and "agent%3Aneeds-fix" in p for m, p, _ in fake.writes))
+        self.assertFalse(any(m == "DELETE" and "needs-human" in p for m, p, _ in fake.writes))
+
+    def test_merge_queue_enqueues_via_graphql_instead_of_direct_merge(self):
+        mq_pr = pr(node_id="PR_kwDO12345")
+        r = routes(mq_pr, [ok_run], [ai_ok, risk_ok], policy={"autoland": {"merge_queue": True}})
+        _, fake, res = run(r)
+        self.assertTrue(res.startswith("enqueued"))
+        gql_posts = [w for w in fake.writes if w[0] == "POST" and w[1] == "/graphql"]
+        self.assertEqual(len(gql_posts), 1)
+        self.assertEqual(gql_posts[0][2]["variables"]["id"], "PR_kwDO12345")
+        self.assertEqual(gql_posts[0][2]["variables"]["oid"], SHA)
+        self.assertIn("expectedHeadOid", gql_posts[0][2]["query"])
+        self.assertFalse(any(w[0] == "PUT" and w[1].endswith("/merge") for w in fake.writes))
+
+    def test_targeted_commit_lookup_handles_api_error_gracefully(self):
+        class FailingClient(Fake):
+            def get(self, path):
+                raise al.ApiError(f"GET {path}: 403 (rate_limit_remaining=0)")
+
+        out = []
+        c = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme"},
+            token_fn=lambda role, owner: "tok",
+            client=lambda tok: FailingClient({}),
+            out=out.append,
+        )
+        res = c.targeted(REPO, SHA)
+        self.assertEqual(res, [])
+        self.assertTrue(any("403" in line for line in out))
 
 
 if __name__ == "__main__":
