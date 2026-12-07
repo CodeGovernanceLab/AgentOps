@@ -528,13 +528,10 @@ class Coordinator:
             retry = all(v[1] or r.get("conclusion") == "cancelled" for r in failed for v in [logs[r["id"]]])
             if retry and reruns < pol["max_flake_reruns"]:
                 ci = self.api(repo.split("/")[0], "ci")
-                if ci is not None:
-                    ok = [self.act(ci, "POST", f"/repos/{repo}/actions/jobs/{r['id']}/rerun")[0] < 300
-                          for r in failed if (r.get("app") or {}).get("slug") == "github-actions"]
-                    if ok and all(ok):
-                        st.setdefault("reruns", {})[sha] = reruns + 1
-                        self.save_state(gh, repo, n, cid, st, f"rerunning infrastructure failures on `{sha[:7]}`")
-                        return self.say(repo, n, "rerun flaky jobs")
+                if ci is not None and self._rerun_actions_jobs(ci, repo, failed):
+                    st.setdefault("reruns", {})[sha] = reruns + 1
+                    self.save_state(gh, repo, n, cid, st, f"rerunning infrastructure failures on `{sha[:7]}`")
+                    return self.say(repo, n, "rerun flaky jobs")
             allowlist = {str(x).strip() for x in (pol.get("flake_rerun_jobs") or []) if str(x).strip()}
             if allowlist:
                 run_counts: dict[str, int] = {}
@@ -559,16 +556,13 @@ class Coordinator:
                         break
                 if all_eligible and allow_hits:
                     ci = self.api(repo.split("/")[0], "ci")
-                    if ci is not None:
-                        ok = [self.act(ci, "POST", f"/repos/{repo}/actions/jobs/{r['id']}/rerun")[0] < 300
-                              for r in failed if (r.get("app") or {}).get("slug") == "github-actions"]
-                        if ok and all(ok):
-                            recorded = sorted(prev_allow | set(allow_hits))
-                            st.setdefault("allowlist_reruns", {})[sha] = recorded
-                            names_str = ", ".join(sorted(set(allow_hits)))
-                            self.save_state(gh, repo, n, cid, st,
-                                            f"rerunning allowlisted flaky job(s) once on `{sha[:7]}`: {names_str}")
-                            return self.say(repo, n, f"rerun allowlisted flaky jobs: {names_str}")
+                    if ci is not None and self._rerun_actions_jobs(ci, repo, failed):
+                        recorded = sorted(prev_allow | set(allow_hits))
+                        st.setdefault("allowlist_reruns", {})[sha] = recorded
+                        names_str = ", ".join(sorted(set(allow_hits)))
+                        self.save_state(gh, repo, n, cid, st,
+                                        f"rerunning allowlisted flaky job(s) once on `{sha[:7]}`: {names_str}")
+                        return self.say(repo, n, f"rerun allowlisted flaky jobs: {names_str}")
 
         if ms == "behind":
             self.act(gh, "PUT", f"/repos/{repo}/pulls/{n}/update-branch", {"expected_head_sha": sha})
@@ -727,6 +721,23 @@ class Coordinator:
         self.save_state(gh, repo, n, cid, st, f"escalated to the owner: {reason}")
         return self.say(repo, n, f"needs human: {reason}")
 
+    def _rerun_actions_jobs(self, ci, repo: str, failed: list[dict]) -> bool:
+        """Rerun failed GitHub Actions jobs (for github-actions check runs, check_run.id == Actions job_id)."""
+        job_ids = []
+        for r in failed:
+            if (r.get("app") or {}).get("slug") != "github-actions":
+                continue
+            # GitHub Actions check runs share the numeric Actions job id; cross-check details_url when present.
+            jid = r.get("id")
+            m_url = re.search(r"/job/(\d+)(?:$|[/?#])", str(r.get("details_url") or ""))
+            if m_url:
+                jid = int(m_url.group(1))
+            if jid is not None:
+                job_ids.append(jid)
+        if not job_ids:
+            return False
+        return all(self.act(ci, "POST", f"/repos/{repo}/actions/jobs/{jid}/rerun")[0] < 300 for jid in job_ids)
+
     def owner_paths_hit(self, gh, repo, n, paths):
         if not paths:
             return []
@@ -738,31 +749,69 @@ class Coordinator:
         return [f for f in files if any(f == p or f.startswith(p.rstrip("/") + "/") for p in paths)]
 
     @staticmethod
-    def parse_pure_workflow_sha_patch(patch: str) -> tuple[bool, list[tuple[str, str]], str]:
+    def _is_real_workflow_uses_line(full_lines: list[str], line_idx: int) -> tuple[bool, str]:
+        """Verify using the full YAML file that line_idx is a step/job `uses:` entry, never under run/with/env."""
+        if line_idx < 0 or line_idx >= len(full_lines):
+            return False, "changed line out of file bounds"
+        line = full_lines[line_idx]
+        cur_indent = len(line) - len(line.lstrip(" \t"))
+        non_pin_parent = re.compile(r"^\s*(?:-\s*)?(?:run|with|env)\s*:")
+        saw_steps_or_jobs = False
+        for prev in reversed(full_lines[:line_idx]):
+            stripped = prev.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            prev_indent = len(prev) - len(prev.lstrip(" \t"))
+            if prev_indent < cur_indent:
+                if non_pin_parent.match(prev):
+                    return False, "uses line nested under run/with/env block"
+                if re.match(r"^\s*(?:steps|jobs)\s*:", prev):
+                    saw_steps_or_jobs = True
+                cur_indent = prev_indent
+                if cur_indent == 0:
+                    break
+        if not saw_steps_or_jobs:
+            return False, "uses line not under steps/jobs section"
+        return True, ""
+
+    @staticmethod
+    def parse_pure_workflow_sha_patch(
+        patch: str,
+        full_lines: list[str] | None = None,
+    ) -> tuple[bool, list[tuple[str, str]], str]:
         """Accept only line-for-line `uses: owner/repo[/path]@<40-hex-sha>` replacements."""
         if not isinstance(patch, str) or not patch.strip():
             return False, [], "missing patch"
         replacements: list[tuple[str, str]] = []
         removed: list[str] = []
-        added: list[str] = []
+        added: list[tuple[str, int]] = []
         recent_context: list[str] = []
         non_pin_parent = re.compile(r"^\s*(?:-\s*)?(?:run|with|env)\s*:")
+        positive_anchor = re.compile(r"^\s*(?:steps|jobs|runs-on|needs)\s*:|^\s*-\s*(?:name|id|if|uses)\s*:")
+        hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+        new_line_no = 0
 
-        def inside_forbidden_parent(indent_len: int) -> bool:
+        def valid_hunk_parent(line: str) -> bool:
+            indent_len = len(line) - len(line.lstrip(" \t"))
+            saw_anchor = False
             for ctx in reversed(recent_context):
                 if not ctx.strip() or ctx.strip().startswith("#"):
                     continue
                 ctx_indent = len(ctx) - len(ctx.lstrip(" \t"))
                 if ctx_indent < indent_len:
-                    return bool(non_pin_parent.match(ctx))
-            return False
+                    if non_pin_parent.match(ctx):
+                        return False
+                    return bool(positive_anchor.match(ctx))
+                if ctx_indent == indent_len and positive_anchor.match(ctx):
+                    saw_anchor = True
+            return saw_anchor
 
         def flush() -> tuple[bool, str]:
             if not removed and not added:
                 return True, ""
             if len(removed) != len(added):
                 return False, "asymmetric diff lines"
-            for old_line, new_line in zip(removed, added):
+            for old_line, (new_line, line_no) in zip(removed, added):
                 m_old = USES_SHA_LINE_RE.match(old_line)
                 m_new = USES_SHA_LINE_RE.match(new_line)
                 if not m_old or not m_new:
@@ -774,9 +823,12 @@ class Coordinator:
                 for comment in (m_old.group(5).strip(), m_new.group(5).strip()):
                     if comment and not VERSION_COMMENT_RE.match(comment):
                         return False, "non-version comment modified"
-                indent_len = len(old_line) - len(old_line.lstrip(" \t"))
-                if inside_forbidden_parent(indent_len):
-                    return False, "uses line nested under run/with/env block"
+                if full_lines is not None:
+                    ok_pos, pos_reason = Coordinator._is_real_workflow_uses_line(full_lines, line_no - 1)
+                    if not ok_pos:
+                        return False, pos_reason
+                elif not valid_hunk_parent(old_line):
+                    return False, "uses line missing valid step/job parent"
                 replacements.append((m_new.group(2), m_new.group(4)))
             removed.clear()
             added.clear()
@@ -787,6 +839,10 @@ class Coordinator:
                 ok, reason = flush()
                 if not ok:
                     return False, [], reason
+                m_h = hunk_re.match(raw)
+                if not m_h:
+                    return False, [], "malformed hunk header"
+                new_line_no = int(m_h.group(1))
                 recent_context.clear()
                 continue
             if raw.startswith("\\"):
@@ -800,12 +856,14 @@ class Coordinator:
                         return False, [], reason
                 removed.append(raw[1:])
             elif raw.startswith("+"):
-                added.append(raw[1:])
+                added.append((raw[1:], new_line_no))
+                new_line_no += 1
             else:
                 ok, reason = flush()
                 if not ok:
                     return False, [], reason
                 recent_context.append(raw[1:] if raw.startswith(" ") else raw)
+                new_line_no += 1
         ok, reason = flush()
         if not ok:
             return False, [], reason
@@ -813,7 +871,7 @@ class Coordinator:
             return False, [], "no SHA replacements found"
         return True, replacements, "ok"
 
-    def verify_pure_workflow_sha_pr(self, gh, repo, n) -> tuple[bool, str]:
+    def verify_pure_workflow_sha_pr(self, gh, repo, n, head_sha: str) -> tuple[bool, str]:
         """Verify PR only replaces 40-hex `uses:` SHAs in workflow files with default-branch commits."""
         files = gh.pages(f"/repos/{repo}/pulls/{n}/files")
         if not files:
@@ -835,7 +893,14 @@ class Coordinator:
                 return False, f"truncated patch for {fname}"
             if isinstance(f.get("deletions"), int) and dels != f["deletions"]:
                 return False, f"truncated patch for {fname}"
-            ok, pairs, reason = self.parse_pure_workflow_sha_patch(patch)
+            content_obj = gh.get(f"/repos/{repo}/contents/{fname}?ref={urllib.parse.quote(head_sha, safe='')}")
+            if not isinstance(content_obj, dict) or "content" not in content_obj:
+                return False, f"unable to read full workflow file {fname} at head"
+            try:
+                full_lines = base64.b64decode(content_obj["content"]).decode("utf-8").splitlines()
+            except (ValueError, UnicodeDecodeError):
+                return False, f"unable to decode workflow file {fname}"
+            ok, pairs, reason = self.parse_pure_workflow_sha_patch(patch, full_lines=full_lines)
             if not ok:
                 return False, f"{fname}: {reason}"
             targets.extend(pairs)
@@ -871,7 +936,7 @@ class Coordinator:
                 return self.escalate(gh, repo, n, labels, cid, st, "changes owner paths: " + ", ".join(hit[:5]), context=card_ctx)
             wf_files = self.owner_paths_hit(gh, repo, n, [".github/workflows"])
             if wf_files:
-                pure_ok, wf_reason = self.verify_pure_workflow_sha_pr(gh, repo, n)
+                pure_ok, wf_reason = self.verify_pure_workflow_sha_pr(gh, repo, n, sha)
                 if not pure_ok:
                     return self.escalate(
                         gh, repo, n, labels, cid, st,

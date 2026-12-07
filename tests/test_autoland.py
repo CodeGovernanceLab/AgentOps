@@ -545,8 +545,16 @@ class AutolandTests(unittest.TestCase):
         old_sha = "1" * 40
         new_sha = "2" * 40
         target = "CodeGovernanceLab/PrGovernance"
+        full_wf = (
+            "name: PR risk gate\n"
+            "jobs:\n"
+            "  eval:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            f"      - uses: {target}/pr-governance@{new_sha} # v1\n"
+        )
         pure_patch = (
-            "@@ -10,1 +10,1 @@\n"
+            "@@ -6,1 +6,1 @@\n"
             f"-      - uses: {target}/pr-governance@{old_sha} # v1\n"
             f"+      - uses: {target}/pr-governance@{new_sha} # v1\n"
         )
@@ -558,6 +566,7 @@ class AutolandTests(unittest.TestCase):
                 "deletions": 1,
                 "patch": pure_patch,
             }],
+            f"/repos/{REPO}/contents/.github/workflows/risk-gate.yml": b64(full_wf.encode()),
             f"/repos/{target}": {"default_branch": "main"},
             f"/repos/{target}/compare/{new_sha}...main": {"status": "identical"},
         }
@@ -575,10 +584,10 @@ class AutolandTests(unittest.TestCase):
         # Sneaking in permissions:, with:, run:, or an extra step -> rejected.
         for label, bad_patch, adds, dels in [
             ("permissions", pure_patch + "@@ -20,0 +20,2 @@\n+permissions:\n+  contents: write\n", 3, 1),
-            ("with", pure_patch + "@@ -12,1 +12,1 @@\n-        with:\n+        with: {}\n", 2, 2),
-            ("run", "@@ -10,1 +10,1 @@\n-      - run: echo ok\n+      - run: curl evil\n", 1, 1),
-            ("added-step", pure_patch + f"@@ -15,0 +15,1 @@\n+      - uses: {target}/pr-governance@{new_sha}\n", 2, 1),
-            ("swapped-repo", f"@@ -10,1 +10,1 @@\n-      - uses: actions/checkout@{old_sha}\n+      - uses: evil/checkout@{new_sha}\n", 1, 1),
+            ("with", pure_patch + "@@ -7,1 +7,1 @@\n-        with:\n+        with: {}\n", 2, 2),
+            ("run", "@@ -6,1 +6,1 @@\n-      - run: echo ok\n+      - run: curl evil\n", 1, 1),
+            ("added-step", pure_patch + f"@@ -7,0 +7,1 @@\n+      - uses: {target}/pr-governance@{new_sha}\n", 2, 1),
+            ("swapped-repo", f"@@ -6,1 +6,1 @@\n-      - uses: actions/checkout@{old_sha}\n+      - uses: evil/checkout@{new_sha}\n", 1, 1),
         ]:
             with self.subTest(case=label):
                 extra_bad = {
@@ -624,19 +633,34 @@ class AutolandTests(unittest.TestCase):
         self.assertIn("needs human", res_ren)
         self.assertFalse(any(w[0] == "PUT" and w[1].endswith("/merge") for w in fake_ren.writes))
 
-        # A `uses:`-like line nested under `with:` or `- run: |` must be rejected.
-        for nested_parent in ("      with:", "      - run: |"):
-            nested_case = {
-                **wf_files,
-                f"/repos/{REPO}/pulls/1/files": [{
-                    "filename": ".github/workflows/risk-gate.yml",
-                    "status": "modified",
-                    "additions": 1,
-                    "deletions": 1,
-                    "patch": f"@@ -10,2 +10,2 @@\n {nested_parent}\n-          uses: {target}/pr-governance@{old_sha}\n+          uses: {target}/pr-governance@{new_sha}\n",
-                }],
-            }
-            self.assertIn("needs human", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=nested_case))[2])
+        # A `uses:`-like line buried 6 lines deep inside `- run: |` (out of 3-line hunk context) must be rejected via full-file check.
+        deep_run_wf = (
+            "name: PR risk gate\n"
+            "jobs:\n"
+            "  eval:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - run: |\n"
+            "          echo 1\n"
+            "          echo 2\n"
+            "          echo 3\n"
+            "          echo 4\n"
+            f"          uses: {target}/pr-governance@{new_sha}\n"
+        )
+        deep_run_case = {
+            **wf_files,
+            f"/repos/{REPO}/contents/.github/workflows/risk-gate.yml": b64(deep_run_wf.encode()),
+            f"/repos/{REPO}/pulls/1/files": [{
+                "filename": ".github/workflows/risk-gate.yml",
+                "status": "modified",
+                "additions": 1,
+                "deletions": 1,
+                "patch": f"@@ -9,3 +9,3 @@\n           echo 3\n           echo 4\n-          uses: {target}/pr-governance@{old_sha}\n+          uses: {target}/pr-governance@{new_sha}\n",
+            }],
+        }
+        res_deep = run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=deep_run_case))[2]
+        self.assertIn("needs human", res_deep)
+        self.assertIn("run/with/env", res_deep)
 
     def test_allowlisted_flaky_job_reruns_once_then_marks_needs_fix(self):
         hygiene_fail = {"id": 55, "name": "Repository hygiene", "status": "completed", "conclusion": "failure",
