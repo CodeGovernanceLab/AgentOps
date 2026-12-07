@@ -754,6 +754,76 @@ class AutolandTests(unittest.TestCase):
         self.assertIn("rerun allowlisted flaky jobs: iOS Build Smoke", res3)
         self.assertIn(("POST", f"/repos/{REPO}/actions/jobs/77777/rerun", None), ci3.writes)
 
+    def test_behind_dependabot_requests_rebase_once_instead_of_update_branch(self):
+        cfg = {"AGENTOPS_AUTHORS": "cgl-agent-builder[bot] dependabot[bot]"}
+        dep_pr = pr(
+            user={"login": "dependabot[bot]", "type": "Bot"},
+            mergeable_state="behind",
+            head={"sha": SHA, "ref": "dependabot/github_actions/actions", "repo": {"full_name": REPO}},
+        )
+        _, fake, res = run(routes(dep_pr, [ok_run], [risk_ok], comments=[]), cfg)
+        self.assertIn("dependabot rebase", res)
+        self.assertIn(("POST", f"/repos/{REPO}/issues/1/comments", {"body": "@dependabot rebase"}), fake.writes)
+        self.assertFalse(any(m == "PUT" and p.endswith("/update-branch") for m, p, _ in fake.writes))
+
+        # Second evaluation on the same head waits instead of spamming @dependabot rebase.
+        state_body = next(
+            w[2]["body"] for w in fake.writes
+            if w[0] == "POST" and w[1].endswith("/comments") and "agentops-state" in (w[2] or {}).get("body", "")
+        )
+        _, fake2, res2 = run(
+            routes(
+                dep_pr, [ok_run], [risk_ok],
+                comments=[{"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}, "body": state_body}],
+            ),
+            cfg,
+        )
+        self.assertEqual(res2, "wait")
+        self.assertFalse(any(w[2] == {"body": "@dependabot rebase"} for w in fake2.writes))
+        self.assertFalse(any(m == "PUT" and p.endswith("/update-branch") for m, p, _ in fake2.writes))
+
+        # Already escalated Dependabot PR (needs-human) returns immediately without rebase, update-branch, or merge.
+        dep_human = dict(dep_pr, labels=[{"name": "needs-human"}])
+        _, fake3, res3 = run(routes(dep_human, [ok_run], [risk_ok], comments=[], policy={"autoland": {"dependabot_major": "owner"}}), cfg)
+        self.assertIn("needs human", res3)
+        self.assertEqual(fake3.writes, [])
+
+    def test_behind_pr_skips_update_branch_when_blocked_owner_approved_or_needs_human(self):
+        # 1. Failing check on a behind PR -> needs fix, no update-branch churn.
+        _, fake_fail, res_fail = run(routes(pr(mergeable_state="behind"), [bad_run], [ai_ok]))
+        self.assertIn("needs fix", res_fail)
+        self.assertFalse(any(m == "PUT" and p.endswith("/update-branch") for m, p, _ in fake_fail.writes))
+
+        # 2. Blocking review finding on a behind PR -> needs fix, no update-branch churn.
+        bad_rcpt = receipt(unresolved=True, body_extra="**[HIGH]** blocking bug")
+        _, fake_find, res_find = run(routes(pr(mergeable_state="behind"), [ok_run], [ai_ok], comments=[bad_rcpt]))
+        self.assertIn("needs fix", res_find)
+        self.assertFalse(any(m == "PUT" and p.endswith("/update-branch") for m, p, _ in fake_find.writes))
+
+        # 3. Behind PR with no AI review receipt yet -> waits instead of cancelling in-flight review.
+        _, fake_norev, res_norev = run(routes(pr(mergeable_state="behind"), [ok_run], [], comments=[]))
+        self.assertEqual(res_norev, "wait")
+        self.assertFalse(any(m == "PUT" and p.endswith("/update-branch") for m, p, _ in fake_norev.writes))
+
+        # 4. Behind PR whose ai-review explicitly reports base-outdated -> updates branch so review can run.
+        outdated_ai = {"context": "ai-review", "state": "failure", "description": "base-outdated: rebase to re-evaluate", "creator": GHA}
+        _, fake_outdated, res_outdated = run(routes(pr(mergeable_state="behind"), [ok_run], [outdated_ai], comments=[]))
+        self.assertIn("updated", res_outdated)
+        self.assertIn(("PUT", f"/repos/{REPO}/pulls/1/update-branch", {"expected_head_sha": SHA}), fake_outdated.writes)
+
+        # 5. Behind PR with owner-approved and clean review -> escalates cleanly without silently invalidating owner-approved.
+        approved_pr = pr(mergeable_state="behind", labels=[{"name": "owner-approved"}])
+        _, fake_owner, res_owner = run(routes(approved_pr, [ok_run], [ai_ok, risk_ok]))
+        self.assertIn("needs human", res_owner)
+        self.assertIn("owner-approved", res_owner)
+        self.assertFalse(any(m == "PUT" and p.endswith("/update-branch") for m, p, _ in fake_owner.writes))
+
+        # 6. Already escalated PR (needs-human) -> returns immediately with no update-branch or merge writes.
+        human_pr = pr(mergeable_state="behind", labels=[{"name": "needs-human"}])
+        _, fake_human, res_human = run(routes(human_pr, [ok_run], [ai_ok, risk_ok], policy={"autoland": {"merge_deploys": True}}))
+        self.assertIn("needs human", res_human)
+        self.assertEqual(fake_human.writes, [])
+
 
 if __name__ == "__main__":
     unittest.main()

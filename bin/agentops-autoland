@@ -564,10 +564,6 @@ class Coordinator:
                                         f"rerunning allowlisted flaky job(s) once on `{sha[:7]}`: {names_str}")
                         return self.say(repo, n, f"rerun allowlisted flaky jobs: {names_str}")
 
-        if ms == "behind":
-            self.act(gh, "PUT", f"/repos/{repo}/pulls/{n}/update-branch", {"expected_head_sha": sha})
-            return self.say(repo, n, "updated branch with base")
-
         blockers = [f"check {r['name']}: {errors.get(r['id']) or r.get('conclusion')}" for r in failed]
         blockers += [f"status {s['context']}: {s.get('description') or s['state']}" for s in failed_ctx]
         if ms == "dirty":
@@ -576,6 +572,59 @@ class Coordinator:
         if tpl and tpl["state"] in ("failure", "error"):
             blockers.append(f"pr-template: {tpl.get('description')}")
         dependabot = (pr.get("user") or {}).get("login") == DEPENDABOT
+
+        found = None
+        found_checked = False
+        if ms == "behind":
+            if dependabot:
+                # Never call update-branch on Dependabot PRs: a coordinator merge commit breaks
+                # PrGovernance's verified-Dependabot commit check and dependabot_template_exemption.
+                if NEEDS_HUMAN in labels:
+                    return self.say(repo, n, "needs human (behind base; skipped dependabot rebase)")
+                if st.get("dependabot_rebase_head") == sha:
+                    # waiting() escalates to needs-human after stuck.max_hours if Dependabot ignores rebase.
+                    return self.waiting(gh, repo, n, labels, cid, st, pol, "Dependabot rebase for this head")
+                status, data = self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": "@dependabot rebase"})
+                if status < 300:
+                    st["dependabot_rebase_head"] = sha
+                    self.save_state(gh, repo, n, cid, st, f"requested `@dependabot rebase` for `{sha[:7]}`")
+                    return self.say(repo, n, "requested dependabot rebase")
+                err_msg = (data or {}).get("message") if isinstance(data, dict) else ""
+                detail = f"{status} ({err_msg})" if err_msg else str(status)
+                fails = st.setdefault("rebase_failures", {})
+                fails[sha] = fails.get(sha, 0) + 1
+                if fails[sha] >= 3:
+                    return self.escalate(
+                        gh, repo, n, labels, cid, st,
+                        f"failed to request Dependabot rebase {fails[sha]} times ({detail})",
+                        context={"pr": pr, "runs": runs, "statuses": statuses, "found": None},
+                    )
+                return self.waiting(gh, repo, n, labels, cid, st, pol, f"Dependabot rebase comment failed ({detail})")
+            if not blockers:
+                if OWNER_OK in labels:
+                    found = self.findings(gh, repo, n, sha, pol["blocking_severity"])
+                    found_checked = True
+                    if found == [] or (found is None and not pol.get("require_review", True)):
+                        return self.escalate(
+                            gh, repo, n, labels, cid, st,
+                            "branch is behind base while owner-approved; update branch manually to avoid silently invalidating approval",
+                            context={"pr": pr, "runs": runs, "statuses": statuses, "found": found},
+                        )
+                    if found is None:
+                        return self.waiting(gh, repo, n, labels, cid, st, pol, "AI review evidence for this head")
+                elif NEEDS_HUMAN in labels:
+                    return self.say(repo, n, "needs human (behind base; skipped automatic branch update)")
+                else:
+                    found = self.findings(gh, repo, n, sha, pol["blocking_severity"])
+                    found_checked = True
+                    ai_st = statuses.get("ai-review") or {}
+                    base_outdated = ai_st.get("state") == "failure" and "base-outdated" in (ai_st.get("description") or "")
+                    if found == [] or (found is None and (base_outdated or not pol.get("require_review", True))):
+                        self.act(gh, "PUT", f"/repos/{repo}/pulls/{n}/update-branch", {"expected_head_sha": sha})
+                        return self.say(repo, n, "updated branch with base")
+                    if found is None:
+                        return self.waiting(gh, repo, n, labels, cid, st, pol, "AI review evidence for this head")
+
         if dependabot and not blockers:
             kind = self.dependabot_update_type(gh, repo, n)
             if kind in pol.get("dependabot_auto", []):
@@ -584,7 +633,8 @@ class Coordinator:
                 return self.escalate(gh, repo, n, labels, cid, st, f"Dependabot {kind} update needs the owner",
                                      context={"pr": pr, "runs": runs, "statuses": statuses, "found": None})
             # Otherwise a major/grouped/modified update is ordinary work: AI review and green checks.
-        found = self.findings(gh, repo, n, sha, pol["blocking_severity"])
+        if not found_checked:
+            found = self.findings(gh, repo, n, sha, pol["blocking_severity"])
         if found:
             blockers += found
         review_ok = found == []  # receipts from listed reviewer bots only; statuses can be forged by workflows
