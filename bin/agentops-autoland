@@ -750,61 +750,62 @@ class Coordinator:
 
     @staticmethod
     def _is_real_workflow_uses_line(full_lines: list[str], line_idx: int) -> tuple[bool, str]:
-        """Verify using the full YAML file that line_idx is a step/job `uses:` entry, never under run/with/env."""
+        """Verify using the full YAML file that line_idx is a real GitHub Actions step/job `uses:` entry."""
         if line_idx < 0 or line_idx >= len(full_lines):
             return False, "changed line out of file bounds"
         line = full_lines[line_idx]
         cur_indent = len(line) - len(line.lstrip(" \t"))
-        non_pin_parent = re.compile(r"^\s*(?:-\s*)?(?:run|with|env)\s*:")
-        saw_steps_or_jobs = False
+        is_list_uses = bool(re.match(r"^\s*-\s+uses\s*:", line))
+        ancestors: list[tuple[bool, str]] = []
+        key_re = re.compile(r"^\s*(-\s+)?([A-Za-z0-9_.-]+)\s*:")
         for prev in reversed(full_lines[:line_idx]):
             stripped = prev.strip()
             if not stripped or stripped.startswith("#"):
                 continue
             prev_indent = len(prev) - len(prev.lstrip(" \t"))
             if prev_indent < cur_indent:
-                if non_pin_parent.match(prev):
-                    return False, "uses line nested under run/with/env block"
-                if re.match(r"^\s*(?:steps|jobs)\s*:", prev):
-                    saw_steps_or_jobs = True
+                m = key_re.match(prev)
+                if not m:
+                    return False, "unrecognized YAML parent above uses line"
+                is_dash = bool(m.group(1))
+                key = m.group(2)
+                ancestors.append((is_dash, key))
                 cur_indent = prev_indent
                 if cur_indent == 0:
                     break
-        if not saw_steps_or_jobs:
-            return False, "uses line not under steps/jobs section"
-        return True, ""
+        # Valid GitHub Actions `uses:` structures (innermost -> outermost):
+        # 1) `- uses: ...` directly under `steps:` -> [(False, "steps"), (False, <job_id>), (False, "jobs")]
+        # 2) `  uses: ...` sibling of `- name:`/`- id:`/`- if:` -> [(True, <step_key>), (False, "steps"), (False, <job_id>), (False, "jobs")]
+        # 3) reusable workflow job `  uses: ...` -> [(False, <job_id>), (False, "jobs")]
+        if is_list_uses:
+            if (len(ancestors) == 3 and ancestors[0] == (False, "steps")
+                    and not ancestors[1][0] and ancestors[2] == (False, "jobs")):
+                return True, ""
+            return False, "step list uses line has invalid YAML ancestor chain"
+        if (len(ancestors) == 4 and ancestors[0][0] and ancestors[0][1] not in ("run", "with", "env")
+                and ancestors[1] == (False, "steps") and not ancestors[2][0] and ancestors[3] == (False, "jobs")):
+            return True, ""
+        if (len(ancestors) == 2 and not ancestors[0][0]
+                and ancestors[0][1] not in ("run", "with", "env", "outputs", "defaults", "services", "strategy")
+                and ancestors[1] == (False, "jobs")):
+            return True, ""
+        return False, "uses line nested under non-action YAML block"
 
     @staticmethod
     def parse_pure_workflow_sha_patch(
         patch: str,
-        full_lines: list[str] | None = None,
+        full_lines: list[str],
     ) -> tuple[bool, list[tuple[str, str]], str]:
-        """Accept only line-for-line `uses: owner/repo[/path]@<40-hex-sha>` replacements."""
+        """Accept only line-for-line `uses: owner/repo[/path]@<40-hex-sha>` replacements verified against full_lines."""
         if not isinstance(patch, str) or not patch.strip():
             return False, [], "missing patch"
+        if not isinstance(full_lines, list) or not full_lines:
+            return False, [], "missing full workflow file lines"
         replacements: list[tuple[str, str]] = []
         removed: list[str] = []
         added: list[tuple[str, int]] = []
-        recent_context: list[str] = []
-        non_pin_parent = re.compile(r"^\s*(?:-\s*)?(?:run|with|env)\s*:")
-        positive_anchor = re.compile(r"^\s*(?:steps|jobs|runs-on|needs)\s*:|^\s*-\s*(?:name|id|if|uses)\s*:")
         hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
         new_line_no = 0
-
-        def valid_hunk_parent(line: str) -> bool:
-            indent_len = len(line) - len(line.lstrip(" \t"))
-            saw_anchor = False
-            for ctx in reversed(recent_context):
-                if not ctx.strip() or ctx.strip().startswith("#"):
-                    continue
-                ctx_indent = len(ctx) - len(ctx.lstrip(" \t"))
-                if ctx_indent < indent_len:
-                    if non_pin_parent.match(ctx):
-                        return False
-                    return bool(positive_anchor.match(ctx))
-                if ctx_indent == indent_len and positive_anchor.match(ctx):
-                    saw_anchor = True
-            return saw_anchor
 
         def flush() -> tuple[bool, str]:
             if not removed and not added:
@@ -823,12 +824,9 @@ class Coordinator:
                 for comment in (m_old.group(5).strip(), m_new.group(5).strip()):
                     if comment and not VERSION_COMMENT_RE.match(comment):
                         return False, "non-version comment modified"
-                if full_lines is not None:
-                    ok_pos, pos_reason = Coordinator._is_real_workflow_uses_line(full_lines, line_no - 1)
-                    if not ok_pos:
-                        return False, pos_reason
-                elif not valid_hunk_parent(old_line):
-                    return False, "uses line missing valid step/job parent"
+                ok_pos, pos_reason = Coordinator._is_real_workflow_uses_line(full_lines, line_no - 1)
+                if not ok_pos:
+                    return False, pos_reason
                 replacements.append((m_new.group(2), m_new.group(4)))
             removed.clear()
             added.clear()
@@ -843,7 +841,6 @@ class Coordinator:
                 if not m_h:
                     return False, [], "malformed hunk header"
                 new_line_no = int(m_h.group(1))
-                recent_context.clear()
                 continue
             if raw.startswith("\\"):
                 if removed or added:
@@ -862,7 +859,6 @@ class Coordinator:
                 ok, reason = flush()
                 if not ok:
                     return False, [], reason
-                recent_context.append(raw[1:] if raw.startswith(" ") else raw)
                 new_line_no += 1
         ok, reason = flush()
         if not ok:

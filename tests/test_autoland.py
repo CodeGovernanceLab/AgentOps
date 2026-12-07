@@ -660,7 +660,50 @@ class AutolandTests(unittest.TestCase):
         }
         res_deep = run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=deep_run_case))[2]
         self.assertIn("needs human", res_deep)
-        self.assertIn("run/with/env", res_deep)
+        self.assertIn("non-action", res_deep)
+
+        # `uses:`-shaped key under `strategy.matrix.include` or `outputs:` must also be rejected.
+        matrix_wf = (
+            "name: PR risk gate\n"
+            "jobs:\n"
+            "  eval:\n"
+            "    strategy:\n"
+            "      matrix:\n"
+            "        include:\n"
+            f"          - uses: {target}/pr-governance@{new_sha}\n"
+        )
+        matrix_case = {
+            **wf_files,
+            f"/repos/{REPO}/contents/.github/workflows/risk-gate.yml": b64(matrix_wf.encode()),
+            f"/repos/{REPO}/pulls/1/files": [{
+                "filename": ".github/workflows/risk-gate.yml",
+                "status": "modified",
+                "additions": 1,
+                "deletions": 1,
+                "patch": f"@@ -7,1 +7,1 @@\n-          - uses: {target}/pr-governance@{old_sha}\n+          - uses: {target}/pr-governance@{new_sha}\n",
+            }],
+        }
+        self.assertIn("needs human", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=matrix_case))[2])
+
+        outputs_wf = (
+            "name: PR risk gate\n"
+            "jobs:\n"
+            "  eval:\n"
+            "    outputs:\n"
+            f"      uses: {target}/pr-governance@{new_sha}\n"
+        )
+        outputs_case = {
+            **wf_files,
+            f"/repos/{REPO}/contents/.github/workflows/risk-gate.yml": b64(outputs_wf.encode()),
+            f"/repos/{REPO}/pulls/1/files": [{
+                "filename": ".github/workflows/risk-gate.yml",
+                "status": "modified",
+                "additions": 1,
+                "deletions": 1,
+                "patch": f"@@ -5,1 +5,1 @@\n-      uses: {target}/pr-governance@{old_sha}\n+      uses: {target}/pr-governance@{new_sha}\n",
+            }],
+        }
+        self.assertIn("needs human", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=outputs_case))[2])
 
     def test_allowlisted_flaky_job_reruns_once_then_marks_needs_fix(self):
         hygiene_fail = {"id": 55, "name": "Repository hygiene", "status": "completed", "conclusion": "failure",
@@ -694,8 +737,9 @@ class AutolandTests(unittest.TestCase):
         self.assertEqual(ci2.writes, [])
         self.assertIn(("POST", f"/repos/{REPO}/issues/1/labels", {"labels": ["agent:needs-fix"]}), fake2.writes)
 
-        # Per-repo policy override allows custom allowlisted job name (and omits defaults if overridden).
-        custom_fail = {"id": 77, "name": "iOS Build Smoke", "status": "completed", "conclusion": "failure",
+        # Per-repo policy override allows custom allowlisted job name and extracts Actions job id from details_url.
+        custom_fail = {"id": 999, "name": "iOS Build Smoke", "status": "completed", "conclusion": "failure",
+                       "details_url": f"https://github.com/{REPO}/actions/runs/12345/job/77777",
                        "output": {"title": "xcode timeout"}, "app": ACT}
         ci3 = Fake({})
         r3 = routes(pr(), [custom_fail], [ai_ok, risk_ok],
@@ -708,7 +752,7 @@ class AutolandTests(unittest.TestCase):
                             out=lambda *_: None)
         res3 = c3.evaluate(REPO, 1)
         self.assertIn("rerun allowlisted flaky jobs: iOS Build Smoke", res3)
-        self.assertIn(("POST", f"/repos/{REPO}/actions/jobs/77/rerun", None), ci3.writes)
+        self.assertIn(("POST", f"/repos/{REPO}/actions/jobs/77777/rerun", None), ci3.writes)
 
 
 if __name__ == "__main__":
