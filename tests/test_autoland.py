@@ -138,6 +138,8 @@ class AutolandTests(unittest.TestCase):
             return f"{subject}\n\n---\nupdated-dependencies:\n{deps}\n...\n"
         self.assertEqual(t(grouped_msg("Bump group\nUpdates a from 1.0.0 to 1.0.1\nUpdates b from 2.1.0 to 2.2.0", ("a", "semver-patch"), ("b", "semver-minor"))), "minor")
         self.assertEqual(t(grouped_msg("Bump group\nUpdates a from 1.0.0 to 1.0.1", ("a", "semver-patch"), ("b", "semver-minor"))), "unknown")
+        self.assertEqual(t(grouped_msg("Bump group\nUpdates foobar from 1.0.0 to 1.0.1", ("foobar", "semver-patch"), ("foo", "semver-minor"))), "unknown")
+        self.assertEqual(t("Bump group\n\n---\nupdated-dependencies:\n- dependency-name: a\n  update-type: version-update:semver-patch\n- dependency-name: b\n"), "unknown")
         self.assertEqual(t(msg("Bump group without versions", "semver-patch", "semver-minor")), "unknown")
         self.assertEqual(t(msg("Bump group", "semver-patch", "semver-patch")), "patch")
         self.assertEqual(t(msg("Bump group", "semver-patch", "semver-major")), "major")

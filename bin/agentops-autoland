@@ -84,7 +84,12 @@ ZERO_MINOR_RE = re.compile(r"from v?0\.(\d+)\S* to v?0\.(\d+)", re.I)
 VERSION_TRANSITION_RE = re.compile(r"from v?\d+(?:\.\d+)*\S* to v?\d+(?:\.\d+)*\S*", re.I)
 
 
-def _parse_dependabot_entries(block: str) -> list[tuple[str, str]]:
+def _line_mentions_dependency(line: str, name: str) -> bool:
+    escaped = re.escape(name)
+    return bool(re.search(rf"(?<![A-Za-z0-9_./@-]){escaped}(?![A-Za-z0-9_./@-])", line, re.I))
+
+
+def _parse_dependabot_entries(block: str) -> list[tuple[str, str | None]]:
     entries: list[list[str | None]] = []
     cur: list[str | None] | None = None
     for line in block.splitlines():
@@ -100,7 +105,7 @@ def _parse_dependabot_entries(block: str) -> list[tuple[str, str]]:
                 entries.append(cur)
             else:
                 cur[1] = m_type.group(1).lower()
-    return [(e[0] or "", e[1]) for e in entries if e[1] is not None]
+    return [(e[0] or "", e[1]) for e in entries]
 
 
 def update_type_from_commit(message: str) -> str:
@@ -108,17 +113,18 @@ def update_type_from_commit(message: str) -> str:
 
     Supports both single-package and grouped Dependabot updates: returns the highest
     semver level among all updated-dependencies entries (patch < minor < major),
-    treats any 0.x -> 0.y minor bump as major, and fails closed to unknown for grouped
-    minor updates unless every semver-minor dependency has its own version transition.
+    treats any 0.x -> 0.y minor bump as major, and fails closed to unknown if any
+    dependency lacks an update-type or any grouped semver-minor dependency lacks an
+    exact-name version transition line.
     """
     msg = message or ""
     if "updated-dependencies:" not in msg:
         return "unknown"
     block = msg.split("updated-dependencies:", 1)[1]
     entries = _parse_dependabot_entries(block)
-    if not entries:
+    if not entries or any(kind is None for _, kind in entries):
         return "unknown"
-    found = [kind for _, kind in entries]
+    found = [kind for _, kind in entries if kind is not None]
     if "major" in found:
         return "major"
     if "minor" in found:
@@ -132,8 +138,7 @@ def update_type_from_commit(message: str) -> str:
                     continue
                 if not name:
                     return "unknown"
-                needle = name.lower()
-                if not any(needle in ln.lower() and VERSION_TRANSITION_RE.search(ln) for ln in msg_lines):
+                if not any(_line_mentions_dependency(ln, name) and VERSION_TRANSITION_RE.search(ln) for ln in msg_lines):
                     return "unknown"
         return "minor"
     return "patch"
