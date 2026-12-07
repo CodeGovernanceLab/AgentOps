@@ -545,9 +545,10 @@ class Coordinator:
         if dependabot and not blockers:
             kind = self.dependabot_update_type(gh, repo, n)
             if kind in pol.get("dependabot_auto", []):
-                return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses)
+                return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses, runs=runs, found=None)
             if kind is not None and pol.get("dependabot_major") == "owner" and not self.is_owner_approved(gh, repo, n, sha, labels, statuses):
-                return self.escalate(gh, repo, n, labels, cid, st, f"Dependabot {kind} update needs the owner")
+                return self.escalate(gh, repo, n, labels, cid, st, f"Dependabot {kind} update needs the owner",
+                                     context={"pr": pr, "runs": runs, "statuses": statuses, "found": None})
             # Otherwise a major/grouped/modified update is ordinary work: AI review and green checks.
         found = self.findings(gh, repo, n, sha, pol["blocking_severity"])
         if found:
@@ -557,8 +558,9 @@ class Coordinator:
             return self.waiting(gh, repo, n, labels, cid, st, pol, "AI review evidence for this head")
 
         if blockers:
-            return self.needs_fix(gh, repo, n, pr, labels, cid, st, pol, blockers)
-        return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses)
+            return self.needs_fix(gh, repo, n, pr, labels, cid, st, pol, blockers,
+                                  context={"pr": pr, "runs": runs, "statuses": statuses, "found": found})
+        return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses, runs=runs, found=found)
 
     def agent_run(self, gh, repo, n, pr, labels, pol, label):
         """Run a verification workflow an agent asked for, only if the repository allows it."""
@@ -587,7 +589,7 @@ class Coordinator:
             return "unknown"
         return update_type_from_commit(((commits[0].get("commit") or {}).get("message")) or "")
 
-    def needs_fix(self, gh, repo, n, pr, labels, cid, st, pol, blockers):
+    def needs_fix(self, gh, repo, n, pr, labels, cid, st, pol, blockers, context=None):
         sha = pr["head"]["sha"]
         fp = hashlib.sha256("\n".join(sorted(re.sub(r"[0-9a-f]{7,40}|\d+", "#", b) for b in blockers)).encode()).hexdigest()[:16]
         hist = st.setdefault("history", [])
@@ -600,7 +602,7 @@ class Coordinator:
         st.setdefault("lease_until", iso(now() + timedelta(hours=pol["lease_hours"])))
         stuck = self.stuck(hist, st, pol["stuck"])
         if stuck:
-            return self.escalate(gh, repo, n, labels, cid, st, f"no progress ({stuck})", blockers)
+            return self.escalate(gh, repo, n, labels, cid, st, f"no progress ({stuck})", blockers, context=context)
         st.pop("escalated", None)
         self.label(gh, repo, n, labels, add=[NEEDS_FIX], remove=[NEEDS_HUMAN])
         lines = "\n".join(f"- {b}" for b in blockers)
@@ -623,14 +625,64 @@ class Coordinator:
             return f"unresolved after {cfg.get('max_hours', 72)} hours"
         return ""
 
-    def escalate(self, gh, repo, n, labels, cid, st, reason, blockers=()):
+    @staticmethod
+    def format_decision_card(owner_login: str, reason: str, blockers=(), context: dict | None = None) -> str:
+        header = f"@{owner_login} needs a human: {reason}."
+        if not context:
+            if not blockers:
+                return header
+            return header + "\n\n" + "\n".join(f"- {b}" for b in blockers)
+        pr_obj = context.get("pr") or {}
+        runs = context.get("runs") or []
+        statuses = context.get("statuses") or {}
+        found = context.get("found")
+        changed_files = pr_obj.get("changed_files")
+        additions = pr_obj.get("additions")
+        deletions = pr_obj.get("deletions")
+        scope_str = (
+            f"{changed_files} file(s) (+{additions}/-{deletions})"
+            if all(isinstance(v, int) for v in (changed_files, additions, deletions))
+            else "see PR Files tab"
+        )
+        ok_runs = sum(1 for r in runs if r.get("conclusion") == "success")
+        bad_runs = sum(1 for r in runs if r.get("conclusion") in FAILED)
+        ok_st = sum(1 for c, s in statuses.items() if s.get("state") == "success" and c not in GOVERNANCE_CONTEXTS)
+        bad_st = sum(1 for c, s in statuses.items() if s.get("state") in ("failure", "error"))
+        ci_str = f"{ok_runs + ok_st} passed, {bad_runs + bad_st} failed" if (runs or statuses) else "no CI summary attached"
+        if found == []:
+            ai_str = "clean (0 blocking findings)"
+        elif isinstance(found, list) and found:
+            ai_str = f"{len(found)} blocking finding(s)"
+        else:
+            ai_str = "exempt / pending"
+        lower_reason = reason.lower()
+        if "must merge manually" in lower_reason or ".github/workflows" in lower_reason:
+            action_str = "Owner must merge manually (Coordinator App lacks workflows permission); rollback via single `git revert` of squash commit."
+        elif "owner" in lower_reason or "risk-gate" in lower_reason:
+            action_str = "Add `owner-approved` to approve merge; rollback via single `git revert` of squash commit."
+        else:
+            action_str = "Review blockers below and push fix or comment guidance."
+        lines = [
+            header,
+            "",
+            "**Owner Decision Card**",
+            f"- **Diff scope**: {scope_str}",
+            f"- **CI checks**: {ci_str}",
+            f"- **AI review**: {ai_str}",
+            f"- **Action / rollback**: {action_str}",
+        ]
+        if blockers:
+            lines.append("")
+            lines.extend(f"- {b}" for b in blockers)
+        return "\n".join(lines)
+
+    def escalate(self, gh, repo, n, labels, cid, st, reason, blockers=(), context=None):
         first = st.get("escalated") != reason
         self.label(gh, repo, n, labels, add=[NEEDS_HUMAN], remove=[NEEDS_FIX])
         if first and self.owner_login:
             self.act(gh, "POST", f"/repos/{repo}/issues/{n}/assignees", {"assignees": [self.owner_login]})
-            details = "".join(f"\n- {b}" for b in blockers)
-            self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments",
-                     {"body": f"@{self.owner_login} needs a human: {reason}.{details}"})
+            body = self.format_decision_card(self.owner_login, reason, blockers, context=context)
+            self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": body})
         st["escalated"] = reason
         self.save_state(gh, repo, n, cid, st, f"escalated to the owner: {reason}")
         return self.say(repo, n, f"needs human: {reason}")
@@ -641,24 +693,25 @@ class Coordinator:
         files = [f["filename"] for f in gh.pages(f"/repos/{repo}/pulls/{n}/files")]
         return [f for f in files if any(f == p or f.startswith(p.rstrip("/") + "/") for p in paths)]
 
-    def green(self, gh, repo, n, pr, labels, cid, st, pol, statuses):
+    def green(self, gh, repo, n, pr, labels, cid, st, pol, statuses, runs=None, found=None):
         sha = pr["head"]["sha"]
         self.label(gh, repo, n, labels, remove=[NEEDS_FIX])
+        card_ctx = {"pr": pr, "runs": runs or [], "statuses": statuses, "found": found}
         if not self.is_owner_approved(gh, repo, n, sha, labels, statuses):
             if repo.lower() == os.environ.get("GITHUB_REPOSITORY", "").lower():
-                return self.escalate(gh, repo, n, labels, cid, st, "changes the coordinator itself; owner approval needed")
+                return self.escalate(gh, repo, n, labels, cid, st, "changes the coordinator itself; owner approval needed", context=card_ctx)
             if pol.get("merge_deploys"):
-                return self.escalate(gh, repo, n, labels, cid, st, "merging this repository deploys; owner approval needed")
+                return self.escalate(gh, repo, n, labels, cid, st, "merging this repository deploys; owner approval needed", context=card_ctx)
             hit = self.owner_paths_hit(gh, repo, n, list(pol.get("owner_paths", [])) + GOVERNANCE_PATHS)
             if hit:
-                return self.escalate(gh, repo, n, labels, cid, st, "changes owner paths: " + ", ".join(hit[:5]))
+                return self.escalate(gh, repo, n, labels, cid, st, "changes owner paths: " + ", ".join(hit[:5]), context=card_ctx)
         if pol["_private_gate"]:
             return self.gate_merge(gh, repo, n, pr, labels, cid, st, pol)
         risk = statuses.get("risk-gate")
         if risk and risk["state"] != "success":
             desc = risk.get("description") or ""
             if "needs owner-approved" in desc and "or agent-approved" not in desc:
-                return self.escalate(gh, repo, n, labels, cid, st, f"risk-gate: {desc}")
+                return self.escalate(gh, repo, n, labels, cid, st, f"risk-gate: {desc}", context=card_ctx)
             if "agent-approved" in desc and CLEAR not in labels:
                 self.label(gh, repo, n, labels, add=[CLEAR])
                 return self.say(repo, n, "labeled agent-approved")
@@ -685,7 +738,7 @@ class Coordinator:
             workflow_files = self.owner_paths_hit(gh, repo, n, [".github/workflows"])
             if workflow_files:
                 st["escalated_head"] = sha
-                return self.escalate(gh, repo, n, labels, cid, st, workflow_reason, workflow_files[:5])
+                return self.escalate(gh, repo, n, labels, cid, st, workflow_reason, workflow_files[:5], context=card_ctx)
         refusals = st.setdefault("refusals", {})
         refusals[sha] = refusals.get(sha, 0) + 1
         if refusals[sha] >= 3:

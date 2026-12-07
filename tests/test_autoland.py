@@ -497,6 +497,44 @@ class AutolandTests(unittest.TestCase):
         self.assertIn("deploys", run(routes(pr(labels=[{"name": "owner-approved"}]), [ok_run], [ai_ok, risk_ok, owner_clear],
                                             policy={"autoland": {"merge_deploys": True}}, extra=replay_tl))[2])
 
+    def test_escalation_includes_owner_decision_card(self):
+        rich_pr = pr(changed_files=4, additions=82, deletions=15)
+        _, fake, res = run(routes(rich_pr, [ok_run], [ai_ok, risk_ok], policy={"autoland": {"merge_deploys": True}}))
+        self.assertIn("deploys", res)
+        comments = [w[2]["body"] for w in fake.writes if w[0] == "POST" and w[1].endswith("/comments")]
+        card = next(b for b in comments if "Owner Decision Card" in b)
+        self.assertIn("@boss needs a human:", card)
+        self.assertIn("4 file(s) (+82/-15)", card)
+        self.assertIn("1 passed, 0 failed", card)
+        self.assertIn("clean (0 blocking findings)", card)
+        self.assertIn("`owner-approved`", card)
+
+        # Real blocking findings and failing checks render accurately without hardcoded "clean".
+        fail_run = {"name": "unit", "status": "completed", "conclusion": "failure"}
+        card_stuck = al.Coordinator.format_decision_card(
+            "boss",
+            "no progress (same failure)",
+            blockers=["finding [HIGH] `a.py`: bug"],
+            context={"pr": rich_pr, "runs": [ok_run, fail_run], "statuses": {"risk-gate": {"state": "failure"}}, "found": ["finding [HIGH] `a.py`: bug"]},
+        )
+        self.assertIn("1 passed, 2 failed", card_stuck)
+        self.assertIn("1 blocking finding(s)", card_stuck)
+        self.assertIn("Review blockers below", card_stuck)
+
+        # Workflow-403 escalation renders manual merge guidance instead of owner-approved.
+        card_wf = al.Coordinator.format_decision_card(
+            "boss",
+            "modifies .github/workflows (coordinator App lacks workflows permission; owner must merge manually)",
+            context={"pr": rich_pr, "runs": [ok_run], "statuses": {}, "found": []},
+        )
+        self.assertIn("must merge manually", card_wf)
+        self.assertNotIn("Add `owner-approved`", card_wf)
+
+        # Non-contextual escalations stay concise without stub placeholder rows.
+        plain = al.Coordinator.format_decision_card("boss", "private gate missing")
+        self.assertNotIn("Owner Decision Card", plain)
+        self.assertEqual(plain, "@boss needs a human: private gate missing.")
+
     def test_policy_inherits_top_level_blocking_severity(self):
         med = receipt(True, "- **[MEDIUM]** `a.py`: logic bug")
         # Top-level P1 makes MEDIUM advisory without needing an autoland sub-block override.
