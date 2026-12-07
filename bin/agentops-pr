@@ -46,10 +46,12 @@ pr_land() {
   local rounds=0
   while [ "$(date +%s)" -lt "$end" ]; do
     rounds=$((rounds+1)); [ -n "${AGENTOPS_MAX_ROUNDS:-}" ] && [ "$rounds" -gt "$AGENTOPS_MAX_ROUNDS" ] && break
-    j=$(gh pr view "$N" -R "$R" --json state,mergeStateStatus,headRefOid,headRefName,isCrossRepository,labels 2>/dev/null) || { sleep "$POLL"; continue; }
+    j=$(gh pr view "$N" -R "$R" --json state,mergeStateStatus,headRefOid,headRefName,isCrossRepository,labels,author 2>/dev/null) || { sleep "$POLL"; continue; }
     state=$(jq -r .state <<<"$j"); ms=$(jq -r .mergeStateStatus <<<"$j"); sha=$(jq -r .headRefOid <<<"$j")
+    author=$(jq -r '.author.login // ""' <<<"$j")
     labels=$(jq -r '[.labels[].name]|join(",")' <<<"$j")
     cleared=$(jq -r 'any(.labels[].name; . == "agent-approved" or . == "owner-approved")' <<<"$j")
+    owner_ok=$(jq -r 'any(.labels[].name; . == "owner-approved")' <<<"$j")
     branch=$(jq -r 'if .isCrossRepository then "" else (.headRefName // "") end' <<<"$j")
     [ "$state" = MERGED ] && { echo "$R#$N already merged"; exit 0; }
     [ "$state" != OPEN ] && { echo "$R#$N is $state"; exit 2; }
@@ -60,6 +62,15 @@ pr_land() {
     grep -q "ai-review=failure=Reviewer reported unresolved findings" <<<"$st" && { echo "$R#$N STOP: ai-review findings"; exit 5; }
     [ "$ms" = DIRTY ] && { echo "$R#$N STOP: merge conflict"; exit 4; }
     if [ "$ms" = BEHIND ]; then
+      if [ "$author" = "dependabot[bot]" ] || [ "$author" = "app/dependabot" ]; then
+        if [ "$asked" != "rebase:$sha" ]; then
+          gh pr comment "$N" -R "$R" --body "@dependabot rebase" >/dev/null 2>&1 && asked="rebase:$sha"
+        fi
+        sleep "$POLL"; continue
+      fi
+      if [ "$owner_ok" = true ]; then
+        echo "$R#$N STOP: behind base while owner-approved (update manually to preserve approval)"; exit 4
+      fi
       gh pr update-branch "$N" -R "$R" >/dev/null 2>&1 && sleep 10 && ask_review; asked=""; sleep "$POLL"; continue
     fi
     if grep -q "ai-review=failure=Reviewer evidence covers another commit" <<<"$st" && [ "$asked" != "$sha" ]; then ask_review; asked=$sha; fi

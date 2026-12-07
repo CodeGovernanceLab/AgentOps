@@ -78,17 +78,18 @@ class GitHubClient:
             return None
         raise ApiError(f"GET {path}: {status}")
 
-    def pages(self, path: str):
+    def pages(self, path: str, key: str | None = None):
         out, page = [], 1
         sep = "&" if "?" in path else "?"
         while page <= 10:
             data = self.get(f"{path}{sep}per_page=100&page={page}")
             if data is None:
                 return out if page > 1 else None
-            if not isinstance(data, list) or not data:
+            items = data.get(key) if (key and isinstance(data, dict)) else data
+            if not isinstance(items, list) or not items:
                 break
-            out.extend(data)
-            if len(data) < 100:
+            out.extend(items)
+            if len(items) < 100:
                 break
             page += 1
         return out
@@ -137,6 +138,14 @@ def resolve_recommended_sha(gh: GitHubClient, override: str = "") -> str:
         if not re.fullmatch(r"[0-9a-f]{40}", override):
             raise ValueError("AGENTOPS_PRGOVERNANCE_SHA must be a 40-character lowercase hex SHA")
         return override
+    # Prefer the latest published release tag so non-release commits on main never trigger a PR storm.
+    release = gh.get(f"/repos/{PRGOVERNANCE_REPO}/releases/latest")
+    tag_name = (release or {}).get("tag_name") if isinstance(release, dict) else ""
+    if isinstance(tag_name, str) and tag_name.strip():
+        commit = gh.get(f"/repos/{PRGOVERNANCE_REPO}/commits/{urllib.parse.quote(tag_name.strip(), safe='')}")
+        sha = (commit or {}).get("sha") or ""
+        if re.fullmatch(r"[0-9a-f]{40}", sha):
+            return sha
     meta = gh.get(f"/repos/{PRGOVERNANCE_REPO}")
     if not isinstance(meta, dict) or not meta.get("default_branch"):
         raise RuntimeError(f"cannot read default branch of {PRGOVERNANCE_REPO}")
@@ -149,6 +158,19 @@ def resolve_recommended_sha(gh: GitHubClient, override: str = "") -> str:
 
 
 def list_owner_repos(gh: GitHubClient, owner: str) -> list[dict]:
+    # Prefer /installation/repositories so personal-account private repos are included and
+    # App tokens do not hit 403 on /users/{owner}/repos.
+    inst_repos = gh.pages("/installation/repositories", key="repositories")
+    if inst_repos:
+        matched = [
+            r for r in inst_repos
+            if isinstance(r, dict)
+            and not r.get("archived")
+            and not r.get("disabled")
+            and ((r.get("owner") or {}).get("login") or (r.get("full_name") or "").split("/")[0]).lower() == owner.lower()
+        ]
+        if matched:
+            return matched
     for path in (f"/orgs/{owner}/repos?type=all", f"/users/{owner}/repos?type=owner"):
         repos = gh.pages(path)
         if repos is not None:
@@ -339,6 +361,7 @@ def run_audit(
     recommended_sha_override: str = "",
     target_repo_filter: str = "",
     dry_run: bool = False,
+    max_prs: int = 5,
     alert_repo: str = "",
     alert_token: str = "",
     owner_login: str = "",
@@ -390,14 +413,17 @@ def run_audit(
                 out(f"{full}: stale ({', '.join(p[:8] for p in all_pins)}), upgrade PR #{existing.get('number')} already open")
                 continue
             if builder_gh is not None:
-                ok, detail = open_upgrade_pr(builder_gh, full, default_branch, stale_files, recommended_sha, dry_run=dry_run)
-                if ok:
-                    report["opened_pr"].append({"repo": full, "detail": detail, "pins": all_pins})
-                    out(f"{full}: {detail}")
-                    continue
-                note = f"auto-PR failed: {detail}"
+                if max_prs >= 0 and len(report["opened_pr"]) >= max_prs:
+                    note = f"throttled (max_prs={max_prs} reached for this run)"
+                else:
+                    ok, detail = open_upgrade_pr(builder_gh, full, default_branch, stale_files, recommended_sha, dry_run=dry_run)
+                    if ok:
+                        report["opened_pr"].append({"repo": full, "detail": detail, "pins": all_pins})
+                        out(f"{full}: {detail}")
+                        continue
+                    note = f"auto-PR failed: {detail}"
             else:
-                note = "no builder token configured"
+                note = "read-only audit (no builder token configured)"
             alert_item = {"repo": full, "pins": all_pins, "note": note}
             report["alerts"].append(alert_item)
             out(f"{full}: stale ({', '.join(p[:8] for p in all_pins)}) -> alert ({note})")
@@ -418,11 +444,14 @@ def main() -> int:
         print("AGENTOPS_OWNERS is empty", file=sys.stderr)
         return 1
     dry_run = os.environ.get("AGENTOPS_DRY_RUN", "").lower() in ("1", "true", "yes")
+    max_prs_raw = os.environ.get("AGENTOPS_PIN_SYNC_MAX_PRS", "5").strip()
+    max_prs = int(max_prs_raw) if max_prs_raw else 5
     report = run_audit(
         owners,
         recommended_sha_override=os.environ.get("AGENTOPS_PRGOVERNANCE_SHA", ""),
         target_repo_filter=os.environ.get("AGENTOPS_TARGET_REPO", "").strip(),
         dry_run=dry_run,
+        max_prs=max_prs,
         alert_repo=os.environ.get("GITHUB_REPOSITORY", ""),
         alert_token=os.environ.get("GITHUB_TOKEN", ""),
         owner_login=os.environ.get("AGENTOPS_OWNER_LOGIN", ""),
