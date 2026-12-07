@@ -624,18 +624,19 @@ class AutolandTests(unittest.TestCase):
         self.assertIn("needs human", res_ren)
         self.assertFalse(any(w[0] == "PUT" and w[1].endswith("/merge") for w in fake_ren.writes))
 
-        # A `uses:`-like line nested under `with:` or adding YAML `---` must be rejected.
-        nested_with = {
-            **wf_files,
-            f"/repos/{REPO}/pulls/1/files": [{
-                "filename": ".github/workflows/risk-gate.yml",
-                "status": "modified",
-                "additions": 1,
-                "deletions": 1,
-                "patch": f"@@ -10,2 +10,2 @@\n       with:\n-        uses: {target}/pr-governance@{old_sha}\n+        uses: {target}/pr-governance@{new_sha}\n",
-            }],
-        }
-        self.assertIn("needs human", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=nested_with))[2])
+        # A `uses:`-like line nested under `with:` or `- run: |` must be rejected.
+        for nested_parent in ("      with:", "      - run: |"):
+            nested_case = {
+                **wf_files,
+                f"/repos/{REPO}/pulls/1/files": [{
+                    "filename": ".github/workflows/risk-gate.yml",
+                    "status": "modified",
+                    "additions": 1,
+                    "deletions": 1,
+                    "patch": f"@@ -10,2 +10,2 @@\n {nested_parent}\n-          uses: {target}/pr-governance@{old_sha}\n+          uses: {target}/pr-governance@{new_sha}\n",
+                }],
+            }
+            self.assertIn("needs human", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=nested_case))[2])
 
     def test_allowlisted_flaky_job_reruns_once_then_marks_needs_fix(self):
         hygiene_fail = {"id": 55, "name": "Repository hygiene", "status": "completed", "conclusion": "failure",

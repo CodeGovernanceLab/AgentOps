@@ -746,7 +746,7 @@ class Coordinator:
         removed: list[str] = []
         added: list[str] = []
         recent_context: list[str] = []
-        non_pin_parent = re.compile(r"^\s*(?:run|with|env)\s*:")
+        non_pin_parent = re.compile(r"^\s*(?:-\s*)?(?:run|with|env)\s*:")
 
         def inside_forbidden_parent(indent_len: int) -> bool:
             for ctx in reversed(recent_context):
