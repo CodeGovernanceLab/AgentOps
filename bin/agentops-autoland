@@ -79,29 +79,62 @@ def dump_state(st: dict) -> str:
 
 DEPENDABOT = "dependabot[bot]"
 UPDATE_TYPE_RE = re.compile(r"^\s*update-type:\s*version-update:semver-(patch|minor|major)\s*$", re.M | re.I)
+DEP_NAME_RE = re.compile(r"^\s*-\s+dependency-name:\s*[\"']?([^\s\"']+)[\"']?\s*$", re.I)
 ZERO_MINOR_RE = re.compile(r"from v?0\.(\d+)\S* to v?0\.(\d+)", re.I)
+VERSION_TRANSITION_RE = re.compile(r"from v?\d+(?:\.\d+)*\S* to v?\d+(?:\.\d+)*\S*", re.I)
+
+
+def _parse_dependabot_entries(block: str) -> list[tuple[str, str]]:
+    entries: list[list[str | None]] = []
+    cur: list[str | None] | None = None
+    for line in block.splitlines():
+        m_dep = DEP_NAME_RE.match(line)
+        if m_dep:
+            cur = [m_dep.group(1).strip(), None]
+            entries.append(cur)
+            continue
+        m_type = UPDATE_TYPE_RE.match(line)
+        if m_type:
+            if cur is None or cur[1] is not None:
+                cur = ["", m_type.group(1).lower()]
+                entries.append(cur)
+            else:
+                cur[1] = m_type.group(1).lower()
+    return [(e[0] or "", e[1]) for e in entries if e[1] is not None]
 
 
 def update_type_from_commit(message: str) -> str:
     """semver class from a Dependabot commit message's updated-dependencies metadata (ignores PR title).
 
     Supports both single-package and grouped Dependabot updates: returns the highest
-    semver level among all updated-dependencies entries (patch < minor < major), and
-    treats any 0.x -> 0.y minor bump as major.
+    semver level among all updated-dependencies entries (patch < minor < major),
+    treats any 0.x -> 0.y minor bump as major, and fails closed to unknown for grouped
+    minor updates unless every semver-minor dependency has its own version transition.
     """
     msg = message or ""
     if "updated-dependencies:" not in msg:
         return "unknown"
     block = msg.split("updated-dependencies:", 1)[1]
-    found = [m.lower() for m in UPDATE_TYPE_RE.findall(block)]
-    if not found:
+    entries = _parse_dependabot_entries(block)
+    if not entries:
         return "unknown"
+    found = [kind for _, kind in entries]
     if "major" in found:
         return "major"
     if "minor" in found:
         for m in ZERO_MINOR_RE.finditer(msg):
             if m.group(1) != m.group(2):
                 return "major"  # 0.x minor bumps may break
+        if len(entries) > 1:
+            msg_lines = msg.splitlines()
+            for name, kind in entries:
+                if kind != "minor":
+                    continue
+                if not name:
+                    return "unknown"
+                needle = name.lower()
+                if not any(needle in ln.lower() and VERSION_TRANSITION_RE.search(ln) for ln in msg_lines):
+                    return "unknown"
         return "minor"
     return "patch"
 

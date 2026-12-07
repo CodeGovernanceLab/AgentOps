@@ -133,7 +133,12 @@ class AutolandTests(unittest.TestCase):
         self.assertEqual(t(msg("Bump actions/checkout from 4.1.0 to 5.0.0", "semver-major")), "major")
         self.assertEqual(t(msg("Bump foo from 0.3.1 to 0.4.0", "semver-minor")), "major")
         self.assertEqual(t(msg("Bump foo from 0.5.1 to 1.5.0", "semver-major")), "major")
-        self.assertEqual(t(msg("Bump group", "semver-patch", "semver-minor")), "minor")
+        def grouped_msg(subject, *pairs):
+            deps = "\n".join(f"- dependency-name: {name}\n  update-type: version-update:{ut}" for name, ut in pairs)
+            return f"{subject}\n\n---\nupdated-dependencies:\n{deps}\n...\n"
+        self.assertEqual(t(grouped_msg("Bump group\nUpdates a from 1.0.0 to 1.0.1\nUpdates b from 2.1.0 to 2.2.0", ("a", "semver-patch"), ("b", "semver-minor"))), "minor")
+        self.assertEqual(t(grouped_msg("Bump group\nUpdates a from 1.0.0 to 1.0.1", ("a", "semver-patch"), ("b", "semver-minor"))), "unknown")
+        self.assertEqual(t(msg("Bump group without versions", "semver-patch", "semver-minor")), "unknown")
         self.assertEqual(t(msg("Bump group", "semver-patch", "semver-patch")), "patch")
         self.assertEqual(t(msg("Bump group", "semver-patch", "semver-major")), "major")
         self.assertEqual(t(msg("Bump group foo from 0.2.0 to 0.3.0", "semver-patch", "semver-minor")), "major")
