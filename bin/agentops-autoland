@@ -741,6 +741,17 @@ class Coordinator:
         replacements: list[tuple[str, str]] = []
         removed: list[str] = []
         added: list[str] = []
+        recent_context: list[str] = []
+        non_pin_parent = re.compile(r"^\s*(?:run|with|env)\s*:")
+
+        def inside_forbidden_parent(indent_len: int) -> bool:
+            for ctx in reversed(recent_context):
+                if not ctx.strip() or ctx.strip().startswith("#"):
+                    continue
+                ctx_indent = len(ctx) - len(ctx.lstrip(" \t"))
+                if ctx_indent < indent_len:
+                    return bool(non_pin_parent.match(ctx))
+            return False
 
         def flush() -> tuple[bool, str]:
             if not removed and not added:
@@ -759,6 +770,9 @@ class Coordinator:
                 for comment in (m_old.group(5).strip(), m_new.group(5).strip()):
                     if comment and not VERSION_COMMENT_RE.match(comment):
                         return False, "non-version comment modified"
+                indent_len = len(old_line) - len(old_line.lstrip(" \t"))
+                if inside_forbidden_parent(indent_len):
+                    return False, "uses line nested under run/with/env block"
                 replacements.append((m_new.group(2), m_new.group(4)))
             removed.clear()
             added.clear()
@@ -769,23 +783,25 @@ class Coordinator:
                 ok, reason = flush()
                 if not ok:
                     return False, [], reason
+                recent_context.clear()
                 continue
             if raw.startswith("\\"):
                 if removed or added:
                     return False, [], "newline marker inside change block"
                 continue
-            if raw.startswith("-") and not raw.startswith("---"):
+            if raw.startswith("-"):
                 if added:
                     ok, reason = flush()
                     if not ok:
                         return False, [], reason
                 removed.append(raw[1:])
-            elif raw.startswith("+") and not raw.startswith("+++"):
+            elif raw.startswith("+"):
                 added.append(raw[1:])
             else:
                 ok, reason = flush()
                 if not ok:
                     return False, [], reason
+                recent_context.append(raw[1:] if raw.startswith(" ") else raw)
         ok, reason = flush()
         if not ok:
             return False, [], reason
@@ -809,8 +825,8 @@ class Coordinator:
             if not isinstance(patch, str) or not patch:
                 return False, f"missing patch for {fname}"
             patch_lines = patch.splitlines()
-            adds = sum(1 for ln in patch_lines if ln.startswith("+") and not ln.startswith("+++"))
-            dels = sum(1 for ln in patch_lines if ln.startswith("-") and not ln.startswith("---"))
+            adds = sum(1 for ln in patch_lines if ln.startswith("+"))
+            dels = sum(1 for ln in patch_lines if ln.startswith("-"))
             if isinstance(f.get("additions"), int) and adds != f["additions"]:
                 return False, f"truncated patch for {fname}"
             if isinstance(f.get("deletions"), int) and dels != f["deletions"]:
