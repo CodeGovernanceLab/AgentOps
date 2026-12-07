@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""Audit CodeGovernanceLab/PrGovernance SHA pins across all AGENTOPS_OWNERS repos.
+
+For each non-archived repository whose `.github/workflows/*.yml` files pin an older
+`CodeGovernanceLab/PrGovernance/...@<sha>` than the recommended SHA:
+  - Keep at most one open upgrade PR per repository.
+  - When a Builder token is available, open a pure SHA-only upgrade PR titled
+    `ci(governance): pin PrGovernance to <short-sha>`.
+  - Otherwise (or if opening the workflow PR is refused), maintain a single
+    deduplicated alert issue and optionally send a Telegram notification.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+BIN_DIR = Path(__file__).resolve().parent
+API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+TELEGRAM_API = "https://api.telegram.org"
+PRGOVERNANCE_REPO = os.environ.get("AGENTOPS_PRGOVERNANCE_REPO", "CodeGovernanceLab/PrGovernance")
+ALERT_TITLE = "[Alert] Stale PrGovernance pins detected"
+PIN_RE = re.compile(
+    r"^(\s*(?:-\s*)?uses:\s*CodeGovernanceLab/PrGovernance(?:/[^\s@\"'#]+)?@)([0-9a-f]{40})\b",
+    re.M,
+)
+UPGRADE_BRANCH_PREFIXES = ("ci/pin-prgovernance-", "chore/pin-prgovernance-")
+UPGRADE_TITLE_RE = re.compile(
+    r"^(?:ci|chore)\(governance\):\s*pin\s+(?:CodeGovernanceLab/)?PrGovernance\s+to\s+[0-9a-f]{7,40}\b",
+    re.I,
+)
+
+
+def mint_token(role: str, owner: str) -> str | None:
+    p = subprocess.run([str(BIN_DIR / "agentops-token"), role, owner], capture_output=True, text=True)
+    return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else None
+
+
+class ApiError(RuntimeError):
+    pass
+
+
+class GitHubClient:
+    def __init__(self, token: str):
+        self.token = token
+
+    def call(self, method: str, path: str, body=None):
+        url = path if path.startswith("http") else API + path
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "agentops-pin-sync/1.0",
+        }
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw = resp.read()
+                return resp.status, (json.loads(raw.decode("utf-8")) if raw else None)
+        except urllib.error.HTTPError as exc:
+            return exc.code, None
+
+    def get(self, path: str):
+        status, data = self.call("GET", path)
+        if status == 200:
+            return data
+        if status == 404:
+            return None
+        raise ApiError(f"GET {path}: {status}")
+
+    def pages(self, path: str):
+        out, page = [], 1
+        sep = "&" if "?" in path else "?"
+        while page <= 10:
+            data = self.get(f"{path}{sep}per_page=100&page={page}")
+            if data is None:
+                return out if page > 1 else None
+            if not isinstance(data, list) or not data:
+                break
+            out.extend(data)
+            if len(data) < 100:
+                break
+            page += 1
+        return out
+
+
+def find_pins_in_text(text: str) -> list[str]:
+    """Return unique 40-char SHAs referenced for CodeGovernanceLab/PrGovernance."""
+    found: list[str] = []
+    for _, sha in PIN_RE.findall(text or ""):
+        if sha not in found:
+            found.append(sha)
+    return found
+
+
+def rewrite_pins_in_text(text: str, target_sha: str) -> tuple[str, int]:
+    """Replace only the 40-char SHA for CodeGovernanceLab/PrGovernance references."""
+    count = 0
+
+    def _sub(match: re.Match[str]) -> str:
+        nonlocal count
+        prefix, old_sha = match.group(1), match.group(2)
+        if old_sha == target_sha:
+            return match.group(0)
+        count += 1
+        return f"{prefix}{target_sha}"
+
+    updated = PIN_RE.sub(_sub, text)
+    return updated, count
+
+
+def has_open_upgrade_pr(open_prs: list[dict]) -> dict | None:
+    """Return an existing open PrGovernance pin-upgrade PR if one already exists."""
+    for pr in open_prs or []:
+        if str(pr.get("state", "open")).lower() != "open":
+            continue
+        title = (pr.get("title") or "").strip()
+        ref = ((pr.get("head") or {}).get("ref") or "").strip()
+        if UPGRADE_TITLE_RE.match(title) or any(ref.startswith(p) for p in UPGRADE_BRANCH_PREFIXES):
+            return pr
+    return None
+
+
+def resolve_recommended_sha(gh: GitHubClient, override: str = "") -> str:
+    override = (override or "").strip().lower()
+    if override:
+        if not re.fullmatch(r"[0-9a-f]{40}", override):
+            raise ValueError("AGENTOPS_PRGOVERNANCE_SHA must be a 40-character lowercase hex SHA")
+        return override
+    meta = gh.get(f"/repos/{PRGOVERNANCE_REPO}")
+    if not isinstance(meta, dict) or not meta.get("default_branch"):
+        raise RuntimeError(f"cannot read default branch of {PRGOVERNANCE_REPO}")
+    branch = meta["default_branch"]
+    commit = gh.get(f"/repos/{PRGOVERNANCE_REPO}/commits/{urllib.parse.quote(branch, safe='')}")
+    sha = (commit or {}).get("sha") or ""
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise RuntimeError(f"cannot resolve HEAD commit SHA for {PRGOVERNANCE_REPO}@{branch}")
+    return sha
+
+
+def list_owner_repos(gh: GitHubClient, owner: str) -> list[dict]:
+    for path in (f"/orgs/{owner}/repos?type=all", f"/users/{owner}/repos?type=owner"):
+        repos = gh.pages(path)
+        if repos is not None:
+            return [r for r in repos if not r.get("archived") and not r.get("disabled")]
+    raise ApiError(f"could not list repositories for {owner}")
+
+
+def scan_repo_stale_workflows(gh: GitHubClient, repo: str, default_branch: str, target_sha: str) -> list[dict]:
+    entries = gh.get(
+        f"/repos/{repo}/contents/.github/workflows?ref={urllib.parse.quote(default_branch, safe='')}"
+    )
+    if not isinstance(entries, list):
+        return []
+    stale = []
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("type") != "file":
+            continue
+        name = entry.get("name") or ""
+        if not (name.endswith(".yml") or name.endswith(".yaml")):
+            continue
+        path = entry.get("path") or f".github/workflows/{name}"
+        file_obj = gh.get(f"/repos/{repo}/contents/{path}?ref={urllib.parse.quote(default_branch, safe='')}")
+        if not isinstance(file_obj, dict) or "content" not in file_obj:
+            continue
+        try:
+            content = base64.b64decode(file_obj["content"]).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            continue
+        pins = find_pins_in_text(content)
+        stale_pins = [p for p in pins if p != target_sha]
+        if stale_pins:
+            stale.append({
+                "path": path,
+                "file_sha": file_obj.get("sha") or "",
+                "content": content,
+                "stale_pins": stale_pins,
+            })
+    return stale
+
+
+def open_upgrade_pr(
+    builder_gh: GitHubClient,
+    repo: str,
+    default_branch: str,
+    stale_files: list[dict],
+    target_sha: str,
+    *,
+    dry_run: bool = False,
+) -> tuple[bool, str]:
+    short = target_sha[:8]
+    title = f"ci(governance): pin PrGovernance to {short}"
+    branch = f"ci/pin-prgovernance-{short}"
+    if dry_run:
+        return True, f"dry-run: would open {title} on {branch} ({len(stale_files)} file(s))"
+    ref_obj = builder_gh.get(f"/repos/{repo}/git/ref/heads/{urllib.parse.quote(default_branch, safe='/')}")
+    base_sha = ((ref_obj or {}).get("object") or {}).get("sha")
+    if not base_sha:
+        return False, f"could not read base ref {default_branch}"
+    st, _ = builder_gh.call("POST", f"/repos/{repo}/git/refs", {"ref": f"refs/heads/{branch}", "sha": base_sha})
+    if st not in (200, 201, 422):
+        return False, f"create branch {branch} returned {st}"
+    if st == 422:
+        st_patch, _ = builder_gh.call(
+            "PATCH",
+            f"/repos/{repo}/git/refs/heads/{urllib.parse.quote(branch, safe='/')}",
+            {"sha": base_sha, "force": True},
+        )
+        if st_patch >= 300:
+            return False, f"reset branch {branch} returned {st_patch}"
+    updated_paths = []
+    for item in stale_files:
+        new_content, changed = rewrite_pins_in_text(item["content"], target_sha)
+        if changed == 0:
+            continue
+        payload = {
+            "message": f"ci(governance): pin PrGovernance to {short}",
+            "content": base64.b64encode(new_content.encode("utf-8")).decode("ascii"),
+            "sha": item["file_sha"],
+            "branch": branch,
+        }
+        st_put, _ = builder_gh.call("PUT", f"/repos/{repo}/contents/{item['path']}", payload)
+        if st_put >= 300:
+            return False, f"update {item['path']} returned {st_put}"
+        updated_paths.append(item["path"])
+    if not updated_paths:
+        return False, "no workflow files changed"
+    file_bullets = "\n".join(f"- `{p}`" for p in updated_paths)
+    tpl_obj = builder_gh.get(
+        f"/repos/{repo}/contents/.github/pull_request_template.md?ref={urllib.parse.quote(default_branch, safe='')}"
+    )
+    tpl_text = ""
+    if isinstance(tpl_obj, dict) and "content" in tpl_obj:
+        try:
+            tpl_text = base64.b64decode(tpl_obj["content"]).decode("utf-8", "replace")
+        except ValueError:
+            tpl_text = ""
+    if "## 改动内容" in tpl_text:
+        body = (
+            "## 改动内容\n"
+            f"将工作流中的 `CodeGovernanceLab/PrGovernance` 固定版本更新至 `{target_sha}`（`{short}`），仅替换 40 位 SHA：\n"
+            f"{file_bullets}\n\n"
+            "## 不改会怎样\n"
+            "工作流继续停留在旧版 `PrGovernance`，无法获得已合入的门禁修复与规则更新。\n\n"
+            "## 怎么验证的\n"
+            "由仓库 `PR risk gate` 与工作流检查自动验证。\n\n"
+            "## 涉及隐私、权限或数据流的改动\n"
+            "不涉及。\n\n"
+            "## AI 辅助\n"
+            "由 `AgentOps` 自动化脚本 `bin/agentops-pin-sync` 生成（纯 SHA 替换）。\n\n"
+            "## 风险\n"
+            f"低：仅替换 `CodeGovernanceLab/PrGovernance` 默认分支已核验提交 `{short}`，回滚仅需 `git revert`。\n"
+        )
+    else:
+        body = (
+            "## AI assistance\n"
+            "- Model / agent: Automated `AgentOps` `bin/agentops-pin-sync` (deterministic SHA pin update).\n\n"
+            "## What changed\n"
+            f"- Update pinned `CodeGovernanceLab/PrGovernance` workflow references to `{target_sha}` (`{short}`):\n"
+            f"{file_bullets}\n\n"
+            "## How verified\n"
+            "- Verified via repository PR risk-gate and workflow checks.\n\n"
+            "## Why\n"
+            "- Keep repository governance workflows aligned with the recommended `PrGovernance` commit.\n\n"
+            "## Risk\n"
+            f"- Low: pure 40-character SHA pin replacement targeting `{short}` on `CodeGovernanceLab/PrGovernance` default branch; rollback via `git revert`.\n"
+        )
+    st_pr, pr_data = builder_gh.call(
+        "POST",
+        f"/repos/{repo}/pulls",
+        {"title": title, "head": branch, "base": default_branch, "body": body},
+    )
+    if st_pr not in (200, 201) or not isinstance(pr_data, dict):
+        return False, f"open PR returned {st_pr}"
+    return True, f"opened PR #{pr_data.get('number')} ({pr_data.get('html_url') or title})"
+
+
+def send_telegram_alert(token: str, chat_id: str, text: str) -> bool:
+    if not token or not chat_id or not text:
+        return False
+    req = urllib.request.Request(
+        f"{TELEGRAM_API}/bot{token}/sendMessage",
+        data=json.dumps({"chat_id": chat_id, "text": text, "disable_web_page_preview": True}).encode("utf-8"),
+        method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": "agentops-pin-sync/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return 200 <= resp.status < 300
+    except urllib.error.URLError:
+        return False
+
+
+def sync_alert_issue(gh: GitHubClient, repo: str, stale_alerts: list[dict], target_sha: str, owner_login: str = "") -> str:
+    issues = gh.pages(f"/repos/{repo}/issues?state=open")
+    if issues is None:
+        raise ApiError(f"could not list open issues for {repo}")
+    existing = next((i for i in issues if not i.get("pull_request") and i.get("title") == ALERT_TITLE), None)
+    if not stale_alerts:
+        if existing:
+            gh.call("POST", f"/repos/{repo}/issues/{existing['number']}/comments",
+                    {"body": f"All tracked repositories are now pinned to `{target_sha[:8]}`. Closing alert."})
+            gh.call("PATCH", f"/repos/{repo}/issues/{existing['number']}", {"state": "closed"})
+            return f"closed alert issue #{existing['number']}"
+        return "no stale pins"
+    lines = [
+        f"@{owner_login} " if owner_login else "",
+        f"Recommended `CodeGovernanceLab/PrGovernance` SHA: `{target_sha}` (`{target_sha[:8]}`)\n",
+        f"Found {len(stale_alerts)} repository(ies) needing PrGovernance pin upgrades:\n",
+    ]
+    for item in stale_alerts:
+        pins = ", ".join(f"`{p[:8]}`" for p in item["pins"])
+        lines.append(f"- `{item['repo']}`: pinned at {pins} ({item['note']})")
+    body = "\n".join(ln for ln in lines if ln != "")
+    if existing:
+        gh.call("PATCH", f"/repos/{repo}/issues/{existing['number']}", {"body": body})
+        return f"updated alert issue #{existing['number']}"
+    st, data = gh.call("POST", f"/repos/{repo}/issues", {"title": ALERT_TITLE, "body": body})
+    if st in (200, 201) and isinstance(data, dict):
+        return f"opened alert issue #{data.get('number')}"
+    return f"alert issue create failed ({st})"
+
+
+def run_audit(
+    owners: list[str],
+    *,
+    token_fn=mint_token,
+    client_cls=GitHubClient,
+    recommended_sha_override: str = "",
+    target_repo_filter: str = "",
+    dry_run: bool = False,
+    alert_repo: str = "",
+    alert_token: str = "",
+    owner_login: str = "",
+    telegram_token: str = "",
+    telegram_chat_id: str = "",
+    out=print,
+) -> dict:
+    prg_owner = PRGOVERNANCE_REPO.split("/")[0]
+    prg_tok = token_fn("coordinator", prg_owner)
+    if not prg_tok:
+        raise RuntimeError(f"no coordinator token for {prg_owner}")
+    prg_gh = client_cls(prg_tok)
+    recommended_sha = resolve_recommended_sha(prg_gh, recommended_sha_override)
+    short = recommended_sha[:8]
+    out(f"Recommended {PRGOVERNANCE_REPO} SHA: {recommended_sha} ({short})")
+
+    report = {"recommended_sha": recommended_sha, "checked": 0, "up_to_date": [], "existing_pr": [], "opened_pr": [], "alerts": []}
+    for owner in owners:
+        coord_tok = token_fn("coordinator", owner)
+        if not coord_tok:
+            out(f"{owner}: no coordinator token; skipped")
+            continue
+        coord_gh = client_cls(coord_tok)
+        builder_tok = token_fn("builder", owner)
+        builder_gh = client_cls(builder_tok) if builder_tok else None
+
+        if target_repo_filter:
+            if target_repo_filter.split("/")[0].lower() != owner.lower():
+                continue
+            meta = coord_gh.get(f"/repos/{target_repo_filter}")
+            repos = [meta] if isinstance(meta, dict) and meta.get("full_name") else []
+        else:
+            repos = list_owner_repos(coord_gh, owner)
+
+        for r in repos:
+            full = r.get("full_name") or f"{owner}/{r.get('name')}"
+            default_branch = r.get("default_branch") or "main"
+            report["checked"] += 1
+            stale_files = scan_repo_stale_workflows(coord_gh, full, default_branch, recommended_sha)
+            if not stale_files:
+                report["up_to_date"].append(full)
+                continue
+            all_pins = sorted({p for sf in stale_files for p in sf["stale_pins"]})
+            open_prs = coord_gh.pages(f"/repos/{full}/pulls?state=open")
+            existing = has_open_upgrade_pr(open_prs)
+            if existing is not None:
+                entry = {"repo": full, "pr": existing.get("number"), "pins": all_pins}
+                report["existing_pr"].append(entry)
+                out(f"{full}: stale ({', '.join(p[:8] for p in all_pins)}), upgrade PR #{existing.get('number')} already open")
+                continue
+            if builder_gh is not None:
+                ok, detail = open_upgrade_pr(builder_gh, full, default_branch, stale_files, recommended_sha, dry_run=dry_run)
+                if ok:
+                    report["opened_pr"].append({"repo": full, "detail": detail, "pins": all_pins})
+                    out(f"{full}: {detail}")
+                    continue
+                note = f"auto-PR failed: {detail}"
+            else:
+                note = "no builder token configured"
+            alert_item = {"repo": full, "pins": all_pins, "note": note}
+            report["alerts"].append(alert_item)
+            out(f"{full}: stale ({', '.join(p[:8] for p in all_pins)}) -> alert ({note})")
+
+    if alert_repo and alert_token and not dry_run:
+        sync_alert_issue(client_cls(alert_token), alert_repo, report["alerts"], recommended_sha, owner_login=owner_login)
+    if report["alerts"] and telegram_token and telegram_chat_id and not dry_run:
+        lines = [f"[PrGovernance 版本落后] 推荐版本 `{short}`"]
+        for item in report["alerts"]:
+            lines.append(f"- {item['repo']}: {', '.join(p[:8] for p in item['pins'])} ({item['note']})")
+        send_telegram_alert(telegram_token, telegram_chat_id, "\n".join(lines))
+    return report
+
+
+def main() -> int:
+    owners = os.environ.get("AGENTOPS_OWNERS", "").split()
+    if not owners:
+        print("AGENTOPS_OWNERS is empty", file=sys.stderr)
+        return 1
+    dry_run = os.environ.get("AGENTOPS_DRY_RUN", "").lower() in ("1", "true", "yes")
+    report = run_audit(
+        owners,
+        recommended_sha_override=os.environ.get("AGENTOPS_PRGOVERNANCE_SHA", ""),
+        target_repo_filter=os.environ.get("AGENTOPS_TARGET_REPO", "").strip(),
+        dry_run=dry_run,
+        alert_repo=os.environ.get("GITHUB_REPOSITORY", ""),
+        alert_token=os.environ.get("GITHUB_TOKEN", ""),
+        owner_login=os.environ.get("AGENTOPS_OWNER_LOGIN", ""),
+        telegram_token=os.environ.get("TELEGRAM_BOT_TOKEN", ""),
+        telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID", ""),
+    )
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        with open(summary_path, "a", encoding="utf-8") as fh:
+            fh.write(f"### PrGovernance Pin Audit (`{report['recommended_sha'][:8]}`)\n")
+            fh.write(f"- Checked: {report['checked']}\n")
+            fh.write(f"- Opened upgrade PRs: {len(report['opened_pr'])}\n")
+            fh.write(f"- Existing open upgrade PRs: {len(report['existing_pr'])}\n")
+            fh.write(f"- Alerts: {len(report['alerts'])}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

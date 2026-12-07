@@ -1,0 +1,83 @@
+name: Governance pin audit
+
+# Daily audit of CodeGovernanceLab/PrGovernance SHA pins across AGENTOPS_OWNERS.
+# Opens at most one pure-SHA upgrade PR per stale repository when a Builder
+# identity is configured, or maintains a deduplicated alert issue / Telegram alert.
+on:
+  schedule:
+    - cron: "15 2 * * *"
+  workflow_dispatch:
+    inputs:
+      target_repo:
+        description: "Optional owner/repo to audit (empty = all repos in AGENTOPS_OWNERS)"
+        required: false
+        type: string
+      recommended_sha:
+        description: "Optional 40-char PrGovernance SHA override (empty = default branch HEAD)"
+        required: false
+        type: string
+      dry_run:
+        description: "Report stale pins without opening PRs or updating alerts"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: governance-pin-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: Governance pin audit
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: coordinator
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+      AGENTOPS_OWNERS: ${{ vars.AGENTOPS_OWNERS }}
+      AGENTOPS_OWNER_LOGIN: ${{ vars.AGENTOPS_OWNER_LOGIN }}
+      AGENTOPS_COORDINATOR_APP_ID: ${{ vars.AGENTOPS_COORDINATOR_APP_ID }}
+      AGENTOPS_BUILDER_APP_ID: ${{ vars.AGENTOPS_BUILDER_APP_ID }}
+      AGENTOPS_TARGET_REPO: ${{ inputs.target_repo || '' }}
+      AGENTOPS_PRGOVERNANCE_SHA: ${{ inputs.recommended_sha || '' }}
+      AGENTOPS_DRY_RUN: ${{ inputs.dry_run == true && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure identities
+        env:
+          COORDINATOR_PRIVATE_KEY: ${{ secrets.COORDINATOR_PRIVATE_KEY }}
+          BUILDER_PRIVATE_KEY: ${{ secrets.BUILDER_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          for v in AGENTOPS_OWNERS AGENTOPS_COORDINATOR_APP_ID COORDINATOR_PRIVATE_KEY; do
+            [ -n "${!v}" ] || { echo "$v is not configured"; exit 1; }
+          done
+          dir="$RUNNER_TEMP/agentops"; mkdir -p "$dir"; chmod 700 "$dir"
+          ( umask 077
+            printf '%s\n' "$COORDINATOR_PRIVATE_KEY" > "$dir/coordinator.pem"
+            [ -z "$BUILDER_PRIVATE_KEY" ] || printf '%s\n' "$BUILDER_PRIVATE_KEY" > "$dir/builder.pem"
+            {
+              echo "AGENTOPS_OWNERS=\"$AGENTOPS_OWNERS\""
+              echo "AGENTOPS_COORDINATOR_APP_ID=$AGENTOPS_COORDINATOR_APP_ID"
+              echo "AGENTOPS_COORDINATOR_KEY=$dir/coordinator.pem"
+              echo "AGENTOPS_OWNER_LOGIN=$AGENTOPS_OWNER_LOGIN"
+              if [ -n "$BUILDER_PRIVATE_KEY" ] && [ -n "$AGENTOPS_BUILDER_APP_ID" ]; then
+                echo "AGENTOPS_BUILDER_APP_ID=$AGENTOPS_BUILDER_APP_ID"
+                echo "AGENTOPS_BUILDER_KEY=$dir/builder.pem"
+              fi
+            } > "$dir/config" )
+          echo "AGENTOPS_CONFIG=$dir/config" >> "$GITHUB_ENV"
+      - name: Run PrGovernance pin audit
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set -euo pipefail
+          python3 bin/agentops-pin-sync
