@@ -541,6 +541,121 @@ class AutolandTests(unittest.TestCase):
         res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[med], policy={"blocking_severity": "P1"}))[2]
         self.assertTrue(res.startswith("merged"))
 
+    def test_pure_workflow_sha_bump_merges_and_non_sha_workflow_changes_escalate(self):
+        old_sha = "1" * 40
+        new_sha = "2" * 40
+        target = "CodeGovernanceLab/PrGovernance"
+        pure_patch = (
+            "@@ -10,1 +10,1 @@\n"
+            f"-      - uses: {target}/pr-governance@{old_sha} # v1\n"
+            f"+      - uses: {target}/pr-governance@{new_sha} # v1\n"
+        )
+        wf_files = {
+            f"/repos/{REPO}/pulls/1/files": [{
+                "filename": ".github/workflows/risk-gate.yml",
+                "status": "modified",
+                "additions": 1,
+                "deletions": 1,
+                "patch": pure_patch,
+            }],
+            f"/repos/{target}": {"default_branch": "main"},
+            f"/repos/{target}/compare/{new_sha}...main": {"status": "identical"},
+        }
+        _, fake, res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=wf_files))
+        self.assertTrue(res.startswith("merged"), res)
+        self.assertIn(("PUT", f"/repos/{REPO}/pulls/1/merge", {"merge_method": "squash", "sha": SHA}), fake.writes)
+
+        # New SHA not on target repo's default branch -> rejected.
+        bad_branch = dict(wf_files)
+        bad_branch[f"/repos/{target}/compare/{new_sha}...main"] = {"status": "diverged"}
+        res_div = run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=bad_branch))[2]
+        self.assertIn("needs human", res_div)
+        self.assertIn("default branch", res_div)
+
+        # Sneaking in permissions:, with:, run:, or an extra step -> rejected.
+        for label, bad_patch, adds, dels in [
+            ("permissions", pure_patch + "@@ -20,0 +20,2 @@\n+permissions:\n+  contents: write\n", 3, 1),
+            ("with", pure_patch + "@@ -12,1 +12,1 @@\n-        with:\n+        with: {}\n", 2, 2),
+            ("run", "@@ -10,1 +10,1 @@\n-      - run: echo ok\n+      - run: curl evil\n", 1, 1),
+            ("added-step", pure_patch + f"@@ -15,0 +15,1 @@\n+      - uses: {target}/pr-governance@{new_sha}\n", 2, 1),
+            ("swapped-repo", f"@@ -10,1 +10,1 @@\n-      - uses: actions/checkout@{old_sha}\n+      - uses: evil/checkout@{new_sha}\n", 1, 1),
+        ]:
+            with self.subTest(case=label):
+                extra_bad = {
+                    **wf_files,
+                    f"/repos/{REPO}/pulls/1/files": [{
+                        "filename": ".github/workflows/risk-gate.yml",
+                        "status": "modified",
+                        "additions": adds,
+                        "deletions": dels,
+                        "patch": bad_patch,
+                    }],
+                }
+                _, fake_bad, res_bad = run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=extra_bad))
+                self.assertIn("needs human", res_bad)
+                self.assertFalse(any(w[0] == "PUT" and w[1].endswith("/merge") for w in fake_bad.writes))
+
+        # Mixing a non-workflow file with a workflow SHA bump -> rejected.
+        mixed = {
+            **wf_files,
+            f"/repos/{REPO}/pulls/1/files": wf_files[f"/repos/{REPO}/pulls/1/files"] + [{
+                "filename": "src/app.py",
+                "status": "modified",
+                "additions": 1,
+                "deletions": 0,
+                "patch": "@@ -1,0 +1,1 @@\n+print('hi')\n",
+            }],
+        }
+        self.assertIn("needs human", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=mixed))[2])
+
+    def test_allowlisted_flaky_job_reruns_once_then_marks_needs_fix(self):
+        hygiene_fail = {"id": 55, "name": "Repository hygiene", "status": "completed", "conclusion": "failure",
+                        "output": {"title": "transient entropy flake"}, "app": ACT}
+        ci = Fake({})
+        r = routes(pr(), [ok_run, hygiene_fail], [ai_ok, risk_ok])
+        fake = Fake(r)
+        fake.call = (lambda orig: lambda m, p, body=None, accept=None: (200, "AssertionError: hygiene check failed")
+                     if p.endswith("/logs") else orig(m, p, body, accept))(fake.call)
+        c = al.Coordinator({"AGENTOPS_OWNERS": "acme", "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]"},
+                           token_fn=lambda role, o: role, client=lambda tok: {"coordinator": fake, "ci": ci}[tok],
+                           out=lambda *_: None)
+        res1 = c.evaluate(REPO, 1)
+        self.assertIn("rerun allowlisted flaky jobs", res1)
+        self.assertIn(("POST", f"/repos/{REPO}/actions/jobs/55/rerun", None), ci.writes)
+
+        # Second failure on the same head (state recorded allowlist rerun) -> agent:needs-fix, NO second rerun.
+        state_body = next(w[2]["body"] for w in fake.writes if w[0] == "POST" and w[1].endswith("/comments"))
+        ci2 = Fake({})
+        hygiene_fail_2 = dict(hygiene_fail, id=56)
+        r2 = routes(pr(), [ok_run, hygiene_fail, hygiene_fail_2], [ai_ok, risk_ok],
+                    comments=[receipt(), {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}, "body": state_body}])
+        fake2 = Fake(r2)
+        fake2.call = (lambda orig: lambda m, p, body=None, accept=None: (200, "AssertionError: hygiene check failed")
+                      if p.endswith("/logs") else orig(m, p, body, accept))(fake2.call)
+        c2 = al.Coordinator({"AGENTOPS_OWNERS": "acme", "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]"},
+                            token_fn=lambda role, o: role, client=lambda tok: {"coordinator": fake2, "ci": ci2}[tok],
+                            out=lambda *_: None)
+        res2 = c2.evaluate(REPO, 1)
+        self.assertIn("needs fix", res2)
+        self.assertEqual(ci2.writes, [])
+        self.assertIn(("POST", f"/repos/{REPO}/issues/1/labels", {"labels": ["agent:needs-fix"]}), fake2.writes)
+
+        # Per-repo policy override allows custom allowlisted job name (and omits defaults if overridden).
+        custom_fail = {"id": 77, "name": "iOS Build Smoke", "status": "completed", "conclusion": "failure",
+                       "output": {"title": "xcode timeout"}, "app": ACT}
+        ci3 = Fake({})
+        r3 = routes(pr(), [custom_fail], [ai_ok, risk_ok],
+                    policy={"autoland": {"flake_rerun_jobs": ["iOS Build Smoke"]}})
+        fake3 = Fake(r3)
+        fake3.call = (lambda orig: lambda m, p, body=None, accept=None: (200, "build failed")
+                      if p.endswith("/logs") else orig(m, p, body, accept))(fake3.call)
+        c3 = al.Coordinator({"AGENTOPS_OWNERS": "acme", "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]"},
+                            token_fn=lambda role, o: role, client=lambda tok: {"coordinator": fake3, "ci": ci3}[tok],
+                            out=lambda *_: None)
+        res3 = c3.evaluate(REPO, 1)
+        self.assertIn("rerun allowlisted flaky jobs: iOS Build Smoke", res3)
+        self.assertIn(("POST", f"/repos/{REPO}/actions/jobs/77/rerun", None), ci3.writes)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -43,9 +43,15 @@ FLAKE_RE = re.compile(
 RUN_LABEL = "agentops:run/"
 # Changes to the rules themselves always go to the owner.
 GOVERNANCE_PATHS = [".github/governance", "governance/policy.json", "governance/merge_gate.py", "CODEOWNERS", ".github/CODEOWNERS"]
+WORKFLOW_PATH_RE = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$")
+USES_SHA_LINE_RE = re.compile(
+    r"^(\s*(?:-\s*)?uses:\s*)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)((?:/[^\s@#]+)?)@([0-9a-f]{40})(\s*(?:#.*)?)$"
+)
+VERSION_COMMENT_RE = re.compile(r"^#(?:\s+v?[A-Za-z0-9._-]+)?$")
 DEFAULTS = {"enabled": True, "merge_deploys": False, "blocking_severity": "P2", "owner_paths": [],
             "dependabot_auto": ["patch", "minor"], "dependabot_major": "review",
             "agent_dispatch": [],
+            "flake_rerun_jobs": ["Repository hygiene", "Emulator Smoke Tests", "Gitleaks"],
             "lease_hours": 12, "max_flake_reruns": 3,
             "stuck": {"same_fingerprint": 3, "oscillation": True, "max_hours": 72}}
 
@@ -529,6 +535,40 @@ class Coordinator:
                         st.setdefault("reruns", {})[sha] = reruns + 1
                         self.save_state(gh, repo, n, cid, st, f"rerunning infrastructure failures on `{sha[:7]}`")
                         return self.say(repo, n, "rerun flaky jobs")
+            allowlist = {str(x).strip() for x in (pol.get("flake_rerun_jobs") or []) if str(x).strip()}
+            if allowlist:
+                run_counts: dict[str, int] = {}
+                for r in runs:
+                    if (r.get("app") or {}).get("slug") == "github-actions" and r.get("name"):
+                        run_counts[r["name"]] = run_counts.get(r["name"], 0) + 1
+                prev_allow = set((st.get("allowlist_reruns") or {}).get(sha, []))
+                allow_hits = []
+                all_eligible = True
+                for r in failed:
+                    is_infra = logs[r["id"]][1] or r.get("conclusion") == "cancelled"
+                    is_allow = (
+                        (r.get("app") or {}).get("slug") == "github-actions"
+                        and r.get("name") in allowlist
+                        and run_counts.get(r["name"], 0) == 1
+                        and r["name"] not in prev_allow
+                    )
+                    if is_allow:
+                        allow_hits.append(r["name"])
+                    elif not (is_infra and reruns < pol["max_flake_reruns"]):
+                        all_eligible = False
+                        break
+                if all_eligible and allow_hits:
+                    ci = self.api(repo.split("/")[0], "ci")
+                    if ci is not None:
+                        ok = [self.act(ci, "POST", f"/repos/{repo}/actions/jobs/{r['id']}/rerun")[0] < 300
+                              for r in failed if (r.get("app") or {}).get("slug") == "github-actions"]
+                        if ok and all(ok):
+                            recorded = sorted(prev_allow | set(allow_hits))
+                            st.setdefault("allowlist_reruns", {})[sha] = recorded
+                            names_str = ", ".join(sorted(set(allow_hits)))
+                            self.save_state(gh, repo, n, cid, st,
+                                            f"rerunning allowlisted flaky job(s) once on `{sha[:7]}`: {names_str}")
+                            return self.say(repo, n, f"rerun allowlisted flaky jobs: {names_str}")
 
         if ms == "behind":
             self.act(gh, "PUT", f"/repos/{repo}/pulls/{n}/update-branch", {"expected_head_sha": sha})
@@ -693,6 +733,110 @@ class Coordinator:
         files = [f["filename"] for f in gh.pages(f"/repos/{repo}/pulls/{n}/files")]
         return [f for f in files if any(f == p or f.startswith(p.rstrip("/") + "/") for p in paths)]
 
+    @staticmethod
+    def parse_pure_workflow_sha_patch(patch: str) -> tuple[bool, list[tuple[str, str]], str]:
+        """Accept only line-for-line `uses: owner/repo[/path]@<40-hex-sha>` replacements."""
+        if not isinstance(patch, str) or not patch.strip():
+            return False, [], "missing patch"
+        replacements: list[tuple[str, str]] = []
+        removed: list[str] = []
+        added: list[str] = []
+
+        def flush() -> tuple[bool, str]:
+            if not removed and not added:
+                return True, ""
+            if len(removed) != len(added):
+                return False, "asymmetric diff lines"
+            for old_line, new_line in zip(removed, added):
+                m_old = USES_SHA_LINE_RE.match(old_line)
+                m_new = USES_SHA_LINE_RE.match(new_line)
+                if not m_old or not m_new:
+                    return False, "non-uses line modified"
+                if (m_old.group(1), m_old.group(2), m_old.group(3)) != (m_new.group(1), m_new.group(2), m_new.group(3)):
+                    return False, "action reference or indentation changed"
+                if m_old.group(4) == m_new.group(4):
+                    return False, "SHA unchanged"
+                for comment in (m_old.group(5).strip(), m_new.group(5).strip()):
+                    if comment and not VERSION_COMMENT_RE.match(comment):
+                        return False, "non-version comment modified"
+                replacements.append((m_new.group(2), m_new.group(4)))
+            removed.clear()
+            added.clear()
+            return True, ""
+
+        for raw in patch.splitlines():
+            if raw.startswith("@@"):
+                ok, reason = flush()
+                if not ok:
+                    return False, [], reason
+                continue
+            if raw.startswith("\\"):
+                if removed or added:
+                    return False, [], "newline marker inside change block"
+                continue
+            if raw.startswith("-") and not raw.startswith("---"):
+                if added:
+                    ok, reason = flush()
+                    if not ok:
+                        return False, [], reason
+                removed.append(raw[1:])
+            elif raw.startswith("+") and not raw.startswith("+++"):
+                added.append(raw[1:])
+            else:
+                ok, reason = flush()
+                if not ok:
+                    return False, [], reason
+        ok, reason = flush()
+        if not ok:
+            return False, [], reason
+        if not replacements:
+            return False, [], "no SHA replacements found"
+        return True, replacements, "ok"
+
+    def verify_pure_workflow_sha_pr(self, gh, repo, n) -> tuple[bool, str]:
+        """Verify PR only replaces 40-hex `uses:` SHAs in workflow files with default-branch commits."""
+        files = gh.pages(f"/repos/{repo}/pulls/{n}/files")
+        if not files:
+            return False, "no changed files"
+        targets: list[tuple[str, str]] = []
+        for f in files:
+            fname = f.get("filename") or ""
+            if not WORKFLOW_PATH_RE.match(fname):
+                return False, f"non-workflow file touched: {fname}"
+            if f.get("status") != "modified":
+                return False, f"workflow file not modified in place: {fname} ({f.get('status')})"
+            patch = f.get("patch")
+            if not isinstance(patch, str) or not patch:
+                return False, f"missing patch for {fname}"
+            patch_lines = patch.splitlines()
+            adds = sum(1 for ln in patch_lines if ln.startswith("+") and not ln.startswith("+++"))
+            dels = sum(1 for ln in patch_lines if ln.startswith("-") and not ln.startswith("---"))
+            if isinstance(f.get("additions"), int) and adds != f["additions"]:
+                return False, f"truncated patch for {fname}"
+            if isinstance(f.get("deletions"), int) and dels != f["deletions"]:
+                return False, f"truncated patch for {fname}"
+            ok, pairs, reason = self.parse_pure_workflow_sha_patch(patch)
+            if not ok:
+                return False, f"{fname}: {reason}"
+            targets.extend(pairs)
+        seen: set[tuple[str, str]] = set()
+        for target_repo, new_sha in targets:
+            if (target_repo, new_sha) in seen:
+                continue
+            seen.add((target_repo, new_sha))
+            target_owner = target_repo.split("/")[0]
+            client = (self.api(target_owner) if self.owned(target_repo) else None) or gh
+            meta = client.get(f"/repos/{target_repo}")
+            default_branch = (meta or {}).get("default_branch")
+            if not default_branch:
+                return False, f"unable to resolve default branch for {target_repo}"
+            cmp_data = client.get(
+                f"/repos/{target_repo}/compare/{new_sha}...{urllib.parse.quote(default_branch, safe='')}"
+            )
+            if not isinstance(cmp_data, dict) or cmp_data.get("status") not in ("ahead", "identical"):
+                return False, f"{new_sha[:8]} is not on {target_repo} default branch {default_branch}"
+        return True, f"pure workflow SHA pin update ({len(seen)} verified)"
+
     def green(self, gh, repo, n, pr, labels, cid, st, pol, statuses, runs=None, found=None):
         sha = pr["head"]["sha"]
         self.label(gh, repo, n, labels, remove=[NEEDS_FIX])
@@ -705,6 +849,15 @@ class Coordinator:
             hit = self.owner_paths_hit(gh, repo, n, list(pol.get("owner_paths", [])) + GOVERNANCE_PATHS)
             if hit:
                 return self.escalate(gh, repo, n, labels, cid, st, "changes owner paths: " + ", ".join(hit[:5]), context=card_ctx)
+            wf_files = self.owner_paths_hit(gh, repo, n, [".github/workflows"])
+            if wf_files:
+                pure_ok, wf_reason = self.verify_pure_workflow_sha_pr(gh, repo, n)
+                if not pure_ok:
+                    return self.escalate(
+                        gh, repo, n, labels, cid, st,
+                        f"modifies .github/workflows beyond pure SHA pin updates ({wf_reason}); owner approval needed",
+                        wf_files[:5], context=card_ctx,
+                    )
         if pol["_private_gate"]:
             return self.gate_merge(gh, repo, n, pr, labels, cid, st, pol)
         risk = statuses.get("risk-gate")
