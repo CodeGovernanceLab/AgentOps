@@ -730,7 +730,11 @@ class Coordinator:
     def owner_paths_hit(self, gh, repo, n, paths):
         if not paths:
             return []
-        files = [f["filename"] for f in gh.pages(f"/repos/{repo}/pulls/{n}/files")]
+        files = []
+        for f in gh.pages(f"/repos/{repo}/pulls/{n}/files"):
+            for candidate in (f.get("filename"), f.get("previous_filename")):
+                if candidate and candidate not in files:
+                    files.append(candidate)
         return [f for f in files if any(f == p or f.startswith(p.rstrip("/") + "/") for p in paths)]
 
     @staticmethod

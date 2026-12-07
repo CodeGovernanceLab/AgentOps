@@ -48,7 +48,7 @@ class FakeClient:
 
     def pages(self, path: str):
         data = self._lookup(path)
-        return list(data) if isinstance(data, list) else []
+        return list(data) if isinstance(data, list) else None
 
 
 class PinSyncTests(unittest.TestCase):
@@ -110,6 +110,10 @@ class PinSyncTests(unittest.TestCase):
         self.assertEqual(len(put_calls), 1)
         decoded = base64.b64decode(put_calls[0][2]["content"]).decode("utf-8")
         self.assertEqual(decoded, wf_cur)
+        # Comments mentioning PrGovernance@<sha> must never be rewritten (only `uses:` lines).
+        comment_only = f"# pinned to CodeGovernanceLab/PrGovernance/pr-governance@{OLD_SHA}\n"
+        self.assertEqual(ps.find_pins_in_text(comment_only), [])
+        self.assertEqual(ps.rewrite_pins_in_text(comment_only, NEW_SHA), (comment_only, 0))
 
     def test_falls_back_to_deduplicated_alert_issue_when_builder_unavailable(self):
         wf_old = f"uses: CodeGovernanceLab/PrGovernance/pr-governance@{OLD_SHA}\n"

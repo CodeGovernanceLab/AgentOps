@@ -608,6 +608,35 @@ class AutolandTests(unittest.TestCase):
         }
         self.assertIn("needs human", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=mixed))[2])
 
+        # Renaming a workflow file out of .github/workflows must be caught via previous_filename.
+        renamed = {
+            **wf_files,
+            f"/repos/{REPO}/pulls/1/files": [{
+                "filename": "risk-gate.yml.bak",
+                "previous_filename": ".github/workflows/risk-gate.yml",
+                "status": "renamed",
+                "additions": 0,
+                "deletions": 0,
+                "patch": "",
+            }],
+        }
+        _, fake_ren, res_ren = run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=renamed))
+        self.assertIn("needs human", res_ren)
+        self.assertFalse(any(w[0] == "PUT" and w[1].endswith("/merge") for w in fake_ren.writes))
+
+        # A `uses:`-like line nested under `with:` or adding YAML `---` must be rejected.
+        nested_with = {
+            **wf_files,
+            f"/repos/{REPO}/pulls/1/files": [{
+                "filename": ".github/workflows/risk-gate.yml",
+                "status": "modified",
+                "additions": 1,
+                "deletions": 1,
+                "patch": f"@@ -10,2 +10,2 @@\n       with:\n-        uses: {target}/pr-governance@{old_sha}\n+        uses: {target}/pr-governance@{new_sha}\n",
+            }],
+        }
+        self.assertIn("needs human", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=nested_with))[2])
+
     def test_allowlisted_flaky_job_reruns_once_then_marks_needs_fix(self):
         hygiene_fail = {"id": 55, "name": "Repository hygiene", "status": "completed", "conclusion": "failure",
                         "output": {"title": "transient entropy flake"}, "app": ACT}

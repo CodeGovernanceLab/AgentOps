@@ -28,7 +28,8 @@ TELEGRAM_API = "https://api.telegram.org"
 PRGOVERNANCE_REPO = os.environ.get("AGENTOPS_PRGOVERNANCE_REPO", "CodeGovernanceLab/PrGovernance")
 ALERT_TITLE = "[Alert] Stale PrGovernance pins detected"
 PIN_RE = re.compile(
-    r"(CodeGovernanceLab/PrGovernance(?:/[^\s@\"'#]+)?@)([0-9a-f]{40})\b"
+    r"^(\s*(?:-\s*)?uses:\s*CodeGovernanceLab/PrGovernance(?:/[^\s@\"'#]+)?@)([0-9a-f]{40})\b",
+    re.M,
 )
 UPGRADE_BRANCH_PREFIXES = ("ci/pin-prgovernance-", "chore/pin-prgovernance-")
 UPGRADE_TITLE_RE = re.compile(
@@ -40,6 +41,10 @@ UPGRADE_TITLE_RE = re.compile(
 def mint_token(role: str, owner: str) -> str | None:
     p = subprocess.run([str(BIN_DIR / "agentops-token"), role, owner], capture_output=True, text=True)
     return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else None
+
+
+class ApiError(RuntimeError):
+    pass
 
 
 class GitHubClient:
@@ -67,13 +72,19 @@ class GitHubClient:
 
     def get(self, path: str):
         status, data = self.call("GET", path)
-        return data if status == 200 else None
+        if status == 200:
+            return data
+        if status == 404:
+            return None
+        raise ApiError(f"GET {path}: {status}")
 
     def pages(self, path: str):
         out, page = [], 1
         sep = "&" if "?" in path else "?"
         while page <= 10:
             data = self.get(f"{path}{sep}per_page=100&page={page}")
+            if data is None:
+                return out if page > 1 else None
             if not isinstance(data, list) or not data:
                 break
             out.extend(data)
@@ -140,9 +151,9 @@ def resolve_recommended_sha(gh: GitHubClient, override: str = "") -> str:
 def list_owner_repos(gh: GitHubClient, owner: str) -> list[dict]:
     for path in (f"/orgs/{owner}/repos?type=all", f"/users/{owner}/repos?type=owner"):
         repos = gh.pages(path)
-        if repos:
+        if repos is not None:
             return [r for r in repos if not r.get("archived") and not r.get("disabled")]
-    return []
+    raise ApiError(f"could not list repositories for {owner}")
 
 
 def scan_repo_stale_workflows(gh: GitHubClient, repo: str, default_branch: str, target_sha: str) -> list[dict]:
@@ -292,6 +303,8 @@ def send_telegram_alert(token: str, chat_id: str, text: str) -> bool:
 
 def sync_alert_issue(gh: GitHubClient, repo: str, stale_alerts: list[dict], target_sha: str, owner_login: str = "") -> str:
     issues = gh.pages(f"/repos/{repo}/issues?state=open")
+    if issues is None:
+        raise ApiError(f"could not list open issues for {repo}")
     existing = next((i for i in issues if not i.get("pull_request") and i.get("title") == ALERT_TITLE), None)
     if not stale_alerts:
         if existing:
