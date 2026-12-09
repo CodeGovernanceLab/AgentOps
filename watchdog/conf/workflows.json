@@ -1,0 +1,15 @@
+{
+  "alert_repository": "Example/Repo",
+  "grace_minutes": 15,
+  "lookback_hours": 24,
+  "api_attempts": 3,
+  "alert_after_failures": 3,
+  "diagnostics_enabled": true,
+  "workflows": [
+    {
+      "repository": "Example/Repo",
+      "workflow": "scheduled.yml",
+      "name": "Scheduled example"
+    }
+  ]
+}

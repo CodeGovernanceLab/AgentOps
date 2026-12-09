@@ -39,6 +39,12 @@ agentops-executor run <task-id> [brief.md]       # coordinator: run a task on th
 agentops tasks                                   # PRs waiting for a fix by an agent; `agentops tasks claim <repo> <n>`
 ```
 
+## Scheduled workflow watchdog
+
+A scheduled-workflow retry/recovery watchdog lives in `watchdog/` and is available as
+`bin/agentops-watchdog`. It is migrated from the retired ActionsReliabilityController;
+see [docs/watchdog.md](docs/watchdog.md).
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).

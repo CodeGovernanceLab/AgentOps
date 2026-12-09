@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "classification",
+    "recommended_action",
+    "confidence",
+    "summary",
+    "evidence",
+    "operator_steps"
+  ],
+  "properties": {
+    "classification": {
+      "type": "string",
+      "enum": [
+        "github_actions_platform",
+        "runner_unavailable",
+        "permission_or_credential",
+        "workflow_configuration",
+        "dependency_or_environment",
+        "business_logic",
+        "external_service",
+        "unknown"
+      ]
+    },
+    "recommended_action": {
+      "type": "string",
+      "enum": [
+        "wait_and_observe",
+        "manual_investigation",
+        "configuration_change",
+        "code_change",
+        "credential_or_permission_change",
+        "runner_repair"
+      ]
+    },
+    "confidence": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1600
+    },
+    "evidence": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 600
+      }
+    },
+    "operator_steps": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 600
+      }
+    }
+  }
+}

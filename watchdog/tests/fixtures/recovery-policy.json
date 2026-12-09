@@ -1,0 +1,144 @@
+{
+  "version": 1,
+  "policies": [
+    {
+      "id": "example-browser-tunnel",
+      "repository": "Example/Repo",
+      "source_workflow": "scheduled.yml",
+      "maintenance_repository": "Example/MaintenanceRunner",
+      "maintenance_workflow": "recover-browser-tunnel.yml",
+      "maintenance_ref": "main",
+      "run_name_prefix": "Example tunnel recovery",
+      "minimum_source_age_minutes": 15,
+      "maximum_source_age_minutes": 1440,
+      "discovery_minutes": 15,
+      "timeout_minutes": 30,
+      "jobs": [
+        {
+          "name": "prepare-styled-tasks",
+          "conclusion": "success",
+          "steps": [
+            {
+              "name": "Set up job",
+              "conclusion": "success"
+            },
+            {
+              "name": "检出代码",
+              "conclusion": "success"
+            },
+            {
+              "name": "设置 Python",
+              "conclusion": "success"
+            },
+            {
+              "name": "安装 Python 依赖",
+              "conclusion": "success"
+            },
+            {
+              "name": "恢复去重数据库缓存（用于表述改写预筛）",
+              "conclusion": "success"
+            },
+            {
+              "name": "准备 CodexGateway（表述改写）",
+              "conclusion": "success"
+            },
+            {
+              "name": "生成 Codex 改写任务",
+              "conclusion": "success"
+            },
+            {
+              "name": "缓存 Codex 改写任务",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post 设置 Python",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post 检出代码",
+              "conclusion": "success"
+            },
+            {
+              "name": "Complete job",
+              "conclusion": "success"
+            }
+          ]
+        },
+        {
+          "name": "run-bot-linux",
+          "conclusion": "failure",
+          "steps": [
+            {
+              "name": "Set up job",
+              "conclusion": "success"
+            },
+            {
+              "name": "检出代码",
+              "conclusion": "success"
+            },
+            {
+              "name": "设置 Python",
+              "conclusion": "success"
+            },
+            {
+              "name": "恢复 Codex 改写任务",
+              "conclusion": "success"
+            },
+            {
+              "name": "恢复去重数据库缓存（dedupe.sqlite3）",
+              "conclusion": "success"
+            },
+            {
+              "name": "安装依赖与浏览器",
+              "conclusion": "success"
+            },
+            {
+              "name": "确认浏览器代理链路",
+              "conclusion": "failure"
+            },
+            {
+              "name": "准备 CodexGateway（验证码解码）",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "本地生成 Codex 改写任务（缓存不可用时）",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "执行举报脚本",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "输出提交请求抓包摘要",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "上传视频和截图",
+              "conclusion": "success"
+            },
+            {
+              "name": "清理未成功提交的去重记录",
+              "conclusion": "success"
+            },
+            {
+              "name": "保存去重数据库缓存（dedupe.sqlite3）",
+              "conclusion": "success"
+            },
+            {
+              "name": "Post 设置 Python",
+              "conclusion": "skipped"
+            },
+            {
+              "name": "Post 检出代码",
+              "conclusion": "success"
+            },
+            {
+              "name": "Complete job",
+              "conclusion": "success"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
