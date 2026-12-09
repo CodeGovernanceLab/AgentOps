@@ -904,6 +904,208 @@ class AutolandTests(unittest.TestCase):
         self.assertEqual(res, [])
         self.assertTrue(any("403" in line for line in out))
 
+    def test_allowlisted_merge_gate_sync_skips_owner_escalation(self):
+        gate_code = b"import json\nprint(json.dumps({'verdict': 'pass', 'reasons': []}))\n"
+        gate_hash = hashlib.sha256(gate_code).hexdigest()
+        sync_files = [
+            {"filename": "governance/merge_gate.py", "status": "modified", "sha": "1" * 40, "additions": 10, "deletions": 2},
+            {"filename": "governance/tests/test_merge_gate.py", "status": "modified", "sha": "2" * 40, "additions": 20, "deletions": 0},
+        ]
+        gate_blob = {"type": "file", "encoding": "base64", "content": base64.b64encode(gate_code).decode()}
+        r = routes(
+            pr(changed_files=2),
+            [ok_run],
+            [ai_ok],
+            policy={"require_owner_label_for_protected": False},
+            private=True,
+            extra={
+                f"/repos/{REPO}/pulls/1/files": sync_files,
+                f"/repos/{REPO}/contents/governance/merge_gate.py": gate_blob,
+            },
+        )
+        fake = Fake(r)
+        c = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss",
+             "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]"},
+            token_fn=lambda role, owner: role if role == "coordinator" else None,
+            client=lambda tok: fake,
+            out=lambda *_: None,
+        )
+        c.gate_hashes.add(gate_hash)
+        self.assertEqual(c.evaluate(REPO, 1), "merged by gate")
+
+        # Tampered (unlisted) merge_gate.py must still escalate to owner.
+        tampered = {"type": "file", "encoding": "base64", "content": base64.b64encode(b"# tampered\n").decode()}
+        r_bad = dict(r, **{f"/repos/{REPO}/contents/governance/merge_gate.py": tampered})
+        fake_bad = Fake(r_bad)
+        c_bad = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss",
+             "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]"},
+            token_fn=lambda role, owner: role if role == "coordinator" else None,
+            client=lambda tok: fake_bad,
+            out=lambda *_: None,
+        )
+        c_bad.gate_hashes.add(gate_hash)
+        self.assertIn("changes owner paths: governance/merge_gate.py", c_bad.evaluate(REPO, 1))
+
+        # Sneaking a non-gate file (e.g. policy.json or app code) must still escalate.
+        for extra_file in (
+            {"filename": "governance/policy.json", "status": "modified", "sha": "3" * 40, "additions": 1, "deletions": 1},
+            {"filename": "src/app.py", "status": "modified", "sha": "3" * 40, "additions": 1, "deletions": 0},
+            {"filename": "governance/merge_gate.py", "previous_filename": "old.py", "status": "renamed", "sha": "1" * 40, "additions": 1, "deletions": 0},
+        ):
+            mixed_files = [sync_files[0], extra_file] if extra_file["filename"] != "governance/merge_gate.py" else [extra_file]
+            r_mix = dict(
+                r,
+                **{
+                    f"/repos/{REPO}/pulls/1": pr(changed_files=len(mixed_files)),
+                    f"/repos/{REPO}/pulls/1/files": mixed_files,
+                },
+            )
+            fake_mix = Fake(r_mix)
+            c_mix = al.Coordinator(
+                {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss",
+                 "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]"},
+                token_fn=lambda role, owner: role if role == "coordinator" else None,
+                client=lambda tok: fake_mix,
+                out=lambda *_: None,
+            )
+            c_mix.gate_hashes.add(gate_hash)
+            self.assertIn("needs human", c_mix.evaluate(REPO, 1))
+
+        # Symlink at governance/merge_gate.py must fail closed.
+        symlink_blob = {"type": "symlink", "encoding": "base64", "content": base64.b64encode(gate_code).decode()}
+        r_sym = dict(r, **{f"/repos/{REPO}/contents/governance/merge_gate.py": symlink_blob})
+        fake_sym = Fake(r_sym)
+        c_sym = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss",
+             "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]"},
+            token_fn=lambda role, owner: role if role == "coordinator" else None,
+            client=lambda tok: fake_sym,
+            out=lambda *_: None,
+        )
+        c_sym.gate_hashes.add(gate_hash)
+        self.assertIn("needs human", c_sym.evaluate(REPO, 1))
+
+        # Gate requiring owner-approved escalates cleanly to needs-human instead of agent:needs-fix.
+        owner_gate = b"import json\nprint(json.dumps({'verdict': 'block', 'reasons': ['This repository requires owner-approved for protected paths']}))\n"
+        owner_hash = hashlib.sha256(owner_gate).hexdigest()
+        r_owner_req = dict(
+            r,
+            **{f"/repos/{REPO}/contents/governance/merge_gate.py": {"type": "file", "encoding": "base64", "content": base64.b64encode(owner_gate).decode()}},
+        )
+        fake_req = Fake(r_owner_req)
+        c_req = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss",
+             "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]"},
+            token_fn=lambda role, owner: role if role == "coordinator" else None,
+            client=lambda tok: fake_req,
+            out=lambda *_: None,
+        )
+        c_req.gate_hashes.add(owner_hash)
+        self.assertIn("needs human", c_req.evaluate(REPO, 1))
+
+    def test_owner_approved_behind_branch_carries_forward_across_clean_merge(self):
+        base_sha = "d" * 40
+        merge_sha = "e" * 40
+        pr_files = [
+            {"filename": "infra/prod.tf", "status": "modified", "sha": "9" * 40, "additions": 3, "deletions": 1},
+        ]
+        owner_timeline_before = [
+            {"event": "committed", "sha": SHA},
+            {"id": 99, "event": "labeled", "label": {"name": "owner-approved"},
+             "actor": {"login": "boss", "type": "User"}},
+        ]
+        # Step 1: Verified owner-approved behind PR (no require_owner_approval_on_r2) auto-updates and saves carry state.
+        behind_pr = pr(
+            mergeable_state="behind",
+            changed_files=1,
+            base={"ref": "main", "sha": base_sha, "repo": {"default_branch": "main"}},
+            labels=[{"name": "owner-approved"}],
+        )
+        r1 = routes(
+            behind_pr,
+            [ok_run],
+            [ai_ok, risk_ok],
+            policy={"autoland": {"merge_deploys": True}, "require_owner_approval_on_r2": False},
+            extra={
+                f"/repos/{REPO}/issues/1/timeline": owner_timeline_before,
+                f"/repos/{REPO}/pulls/1/files": pr_files,
+            },
+        )
+        _, fake1, res1 = run(r1)
+        self.assertEqual(res1, "updated owner-approved branch with base")
+        self.assertIn(("PUT", f"/repos/{REPO}/pulls/1/update-branch", {"expected_head_sha": SHA}), fake1.writes)
+        state_comments = [b["body"] for m, p, b in fake1.writes if m == "POST" and p.endswith("/comments")]
+        self.assertEqual(len(state_comments), 1)
+        self.assertIn("owner_approved_carry", state_comments[0])
+
+        # Step 2: After clean merge commit from web-flow with identical PR files fingerprint, merge proceeds without re-approval.
+        merged_pr = pr(
+            mergeable_state="blocked",
+            changed_files=1,
+            base={"ref": "main", "sha": base_sha, "repo": {"default_branch": "main"}},
+            head={"sha": merge_sha, "ref": "feat/x", "repo": {"full_name": REPO}},
+            labels=[{"name": "owner-approved"}],
+        )
+        carry_comment = {"id": 500, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}, "body": state_comments[0]}
+        merge_receipt = {
+            "id": 78, "user": REVIEWER,
+            "body": f'<!-- ai-review-receipt:v1 {{"review":{{"commit_sha":"{merge_sha}","status":"completed","unresolved_findings":false}}}} -->\ncarry-forward',
+        }
+        owner_timeline_after = owner_timeline_before + [{"event": "committed", "sha": merge_sha}]
+        clean_merge_commit = {
+            "sha": merge_sha,
+            "parents": [{"sha": SHA}, {"sha": base_sha}],
+            "committer": {"login": "web-flow"},
+            "commit": {"verification": {"verified": True}},
+        }
+        r2 = {
+            f"/repos/{REPO}/pulls/1": merged_pr,
+            f"/repos/{REPO}/commits/{merge_sha}/check-runs": {"check_runs": [ok_run]},
+            f"/repos/{REPO}/commits/{merge_sha}/statuses": [ai_ok, risk_ok],
+            f"/repos/{REPO}/issues/1/comments": [carry_comment, merge_receipt],
+            f"/repos/{REPO}/contents/.github/governance/policy.json": b64({"autoland": {"merge_deploys": True}, "require_owner_approval_on_r2": False}),
+            f"/repos/{REPO}/issues/1/timeline": owner_timeline_after,
+            f"/repos/{REPO}/pulls/1/files": pr_files,
+            f"/repos/{REPO}/commits/{merge_sha}": clean_merge_commit,
+        }
+        _, fake2, res2 = run(r2)
+        self.assertTrue(res2.startswith("merged"), res2)
+
+        # Negative 1: If PR file blob SHA changed during merge, carry-forward must fail closed and escalate.
+        drifted_files = [{"filename": "infra/prod.tf", "status": "modified", "sha": "8" * 40, "additions": 3, "deletions": 1}]
+        r_drift = dict(r2, **{f"/repos/{REPO}/pulls/1/files": drifted_files})
+        self.assertIn("needs human", run(r_drift)[2])
+
+        # Negative 2: If an unverified/non-web-flow commit or extra commit was pushed, fail closed.
+        bad_commit = dict(clean_merge_commit, committer={"login": "cgl-agent-builder[bot]"})
+        r_committer = dict(r2, **{f"/repos/{REPO}/commits/{merge_sha}": bad_commit})
+        self.assertIn("needs human", run(r_committer)[2])
+
+        extra_timeline = owner_timeline_after + [{"event": "head_ref_force_pushed"}]
+        r_force = dict(r2, **{f"/repos/{REPO}/issues/1/timeline": extra_timeline})
+        self.assertIn("needs human", run(r_force)[2])
+
+        base_changed_timeline = owner_timeline_after + [{"event": "base_ref_changed"}]
+        r_base_chg = dict(r2, **{f"/repos/{REPO}/issues/1/timeline": base_changed_timeline})
+        self.assertIn("needs human", run(r_base_chg)[2])
+
+        # Negative 3: Repo with require_owner_approval_on_r2=True refuses to auto-update owner-approved behind PR.
+        r_strict = routes(
+            behind_pr,
+            [ok_run],
+            [ai_ok, risk_ok],
+            policy={"autoland": {"merge_deploys": True}, "require_owner_approval_on_r2": True},
+            extra={
+                f"/repos/{REPO}/issues/1/timeline": owner_timeline_before,
+                f"/repos/{REPO}/pulls/1/files": pr_files,
+            },
+        )
+        _, fake_strict, res_strict = run(r_strict)
+        self.assertIn("needs human", res_strict)
+        self.assertFalse(any(m == "PUT" and p.endswith("/update-branch") for m, p, _ in fake_strict.writes))
+
 
 if __name__ == "__main__":
     unittest.main()
