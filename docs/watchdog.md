@@ -49,6 +49,9 @@ one retry when an infrastructure failure prevented the scheduled run from starti
 `watchdog/conf/workflows.example.json` is a safe starting point. Keep real
 repository lists in the private deployment config, not in this public repository.
 
+`--config` and `--recovery-policies` accept explicit paths, so a deployment can
+keep its real lists outside the checkout.
+
 ## Run
 
 ```sh
