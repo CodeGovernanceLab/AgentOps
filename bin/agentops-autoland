@@ -43,6 +43,7 @@ FLAKE_RE = re.compile(
 RUN_LABEL = "agentops:run/"
 # Changes to the rules themselves always go to the owner.
 GOVERNANCE_PATHS = [".github/governance", "governance/policy.json", "governance/merge_gate.py", "CODEOWNERS", ".github/CODEOWNERS"]
+GATE_SYNC_TEST_PATH_RE = re.compile(r"^governance/tests/test_merge_gate(?:_[A-Za-z0-9_]+)?\.py$")
 WORKFLOW_PATH_RE = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$")
 USES_SHA_LINE_RE = re.compile(
     r"^(\s*(?:-\s*)?uses:\s*)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)((?:/[^\s@#]+)?)@([0-9a-f]{40})(\s*(?:#.*)?)$"
@@ -322,6 +323,10 @@ class Coordinator:
                     merged[k] = v
         merged["_private_gate"] = private_policy is not None
         merged["_merge_method"] = (private_policy or public_policy or {}).get("merge_method", "squash")
+        merged["_require_owner_approval_on_r2"] = bool(
+            (private_policy or {}).get("require_owner_label_for_protected")
+            or (public_policy or {}).get("require_owner_approval_on_r2")
+        )
         return merged
 
     def state(self, gh, repo, n, comments=None):
@@ -452,7 +457,98 @@ class Coordinator:
             all_items.extend(items)
         return all_items
 
-    def is_owner_approved(self, gh, repo, n, sha, labels, statuses) -> bool:
+    def pr_files_fingerprint(self, gh, repo, n, expected_count: int | None = None) -> str | None:
+        """Hash the PR's changed file paths, statuses, blob SHAs, and line counts; None on incomplete data."""
+        files = gh.pages(f"/repos/{repo}/pulls/{n}/files")
+        if not files:
+            return None
+        if isinstance(expected_count, int) and len(files) != expected_count:
+            return None
+        rows: list[list[object]] = []
+        for f in files:
+            fname = f.get("filename")
+            status = f.get("status")
+            blob_sha = f.get("sha")
+            adds = f.get("additions")
+            dels = f.get("deletions")
+            if not fname or not status or not blob_sha or not isinstance(adds, int) or not isinstance(dels, int):
+                return None
+            rows.append([fname, f.get("previous_filename") or "", status, blob_sha, adds, dels])
+        rows.sort()
+        return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()
+
+    def can_carry_owner_approval(self, repo: str, pol: dict, statuses: dict) -> bool:
+        """True when updating a behind branch will not break an external owner-only gate requirement."""
+        if repo.lower() == os.environ.get("GITHUB_REPOSITORY", "").lower():
+            return False
+        if pol.get("_require_owner_approval_on_r2"):
+            return False
+        risk = statuses.get("risk-gate") or {}
+        desc = risk.get("description") or ""
+        if risk.get("state") != "success" and "needs owner-approved" in desc and "or agent-approved" not in desc:
+            return False
+        return True
+
+    def _owner_approval_carried_forward(
+        self,
+        gh,
+        repo: str,
+        n: int,
+        sha: str,
+        st: dict,
+        pr: dict,
+        *,
+        last_label_ok: bool,
+        approved_commit_sha: str | None,
+        commits_after: list[str],
+        force_pushed_after: bool,
+    ) -> bool:
+        """Carry forward owner-approved across a single verified clean merge from base with zero PR diff change."""
+        carry = st.get("owner_approved_carry")
+        if not isinstance(carry, dict):
+            return False
+        approved_sha = carry.get("approved_sha") or ""
+        files_fp = carry.get("files_fp") or ""
+        if not approved_sha or not files_fp or approved_sha == sha:
+            return False
+        if force_pushed_after or not last_label_ok:
+            return False
+        if approved_commit_sha and approved_commit_sha != approved_sha:
+            return False
+        if commits_after != [sha]:
+            return False
+        commit_obj = gh.get(f"/repos/{repo}/commits/{sha}")
+        if not isinstance(commit_obj, dict):
+            return False
+        parents = commit_obj.get("parents") or []
+        if len(parents) != 2 or (parents[0] or {}).get("sha") != approved_sha:
+            return False
+        verification = ((commit_obj.get("commit") or {}).get("verification") or {})
+        if verification.get("verified") is not True:
+            return False
+        committer_login = (commit_obj.get("committer") or {}).get("login") or ""
+        if committer_login not in ("web-flow", f"{self.coordinator}[bot]"):
+            return False
+        base_parent = (parents[1] or {}).get("sha") or ""
+        if not base_parent:
+            return False
+        base_info = pr.get("base") or {}
+        base_sha = base_info.get("sha") or ""
+        base_ref = base_info.get("ref") or ""
+        if base_parent != base_sha:
+            if not base_ref:
+                return False
+            cmp_data = gh.get(
+                f"/repos/{repo}/compare/{base_parent}...{urllib.parse.quote(base_ref, safe='')}"
+            )
+            if not isinstance(cmp_data, dict) or cmp_data.get("status") not in ("ahead", "identical"):
+                return False
+        current_fp = self.pr_files_fingerprint(gh, repo, n, expected_count=pr.get("changed_files"))
+        if not current_fp or current_fp != files_fp:
+            return False
+        return True
+
+    def is_owner_approved(self, gh, repo, n, sha, labels, statuses, st=None, pr=None) -> bool:
         """True only when owner-approved is bound to this head and applied by the configured owner."""
         if OWNER_OK not in labels or not self.owner_login:
             return False
@@ -463,6 +559,8 @@ class Coordinator:
         latest_commit_sha = None
         approved_commit_sha = None
         commit_after = False
+        commits_after: list[str] = []
+        force_pushed_after = False
         for idx, ev in enumerate(timeline):
             etype = ev.get("event")
             if etype in ("labeled", "unlabeled") and (ev.get("label") or {}).get("name") == OWNER_OK:
@@ -476,12 +574,17 @@ class Coordinator:
                 )
                 approved_commit_sha = latest_commit_sha if last_label_ok else None
                 commit_after = False
+                commits_after = []
+                force_pushed_after = False
             elif etype == "committed":
                 latest_commit_sha = ev.get("sha")
                 if last_label_idx >= 0:
                     commit_after = True
-            elif etype == "head_ref_force_pushed" and last_label_idx >= 0:
+                    if latest_commit_sha:
+                        commits_after.append(latest_commit_sha)
+            elif etype in ("head_ref_force_pushed", "base_ref_changed") and last_label_idx >= 0:
                 commit_after = True
+                force_pushed_after = True
 
         clearing = statuses.get("clearing-label")
         clearing_ok = False
@@ -499,7 +602,17 @@ class Coordinator:
                     clearing_ok = True
         if clearing_ok:
             return True
-        if not last_label_ok or commit_after:
+        if not last_label_ok:
+            return False
+        if commit_after:
+            if st is not None and pr is not None:
+                return self._owner_approval_carried_forward(
+                    gh, repo, n, sha, st, pr,
+                    last_label_ok=last_label_ok,
+                    approved_commit_sha=approved_commit_sha,
+                    commits_after=commits_after,
+                    force_pushed_after=force_pushed_after,
+                )
             return False
         if approved_commit_sha and approved_commit_sha != sha:
             return False
@@ -687,6 +800,30 @@ class Coordinator:
                     found = self.findings(gh, repo, n, sha, pol["blocking_severity"], comments=comments)
                     found_checked = True
                     if found == [] or (found is None and not pol.get("require_review", True)):
+                        prev_carry = st.get("owner_approved_carry") or {}
+                        already_tried = prev_carry.get("approved_sha") == sha
+                        if (
+                            not already_tried
+                            and self.can_carry_owner_approval(repo, pol, statuses)
+                            and self.is_owner_approved(gh, repo, n, sha, labels, statuses)
+                        ):
+                            fp = self.pr_files_fingerprint(gh, repo, n, expected_count=pr.get("changed_files"))
+                            if fp:
+                                status_code, _ = self.act(
+                                    gh, "PUT", f"/repos/{repo}/pulls/{n}/update-branch", {"expected_head_sha": sha}
+                                )
+                                if status_code < 300:
+                                    st["owner_approved_carry"] = {
+                                        "approved_sha": sha,
+                                        "base_ref": pr["base"]["ref"],
+                                        "base_sha": (pr.get("base") or {}).get("sha") or "",
+                                        "files_fp": fp,
+                                    }
+                                    self.save_state(
+                                        gh, repo, n, cid, st,
+                                        f"updated owner-approved branch `{sha[:7]}` with base (clean-merge carry-forward)",
+                                    )
+                                    return self.say(repo, n, "updated owner-approved branch with base")
                         return self.escalate(
                             gh, repo, n, labels, cid, st,
                             "branch is behind base while owner-approved; update branch manually to avoid silently invalidating approval",
@@ -1078,18 +1215,77 @@ class Coordinator:
                 return False, f"{new_sha[:8]} is not on {target_repo} default branch {default_branch}"
         return True, f"pure workflow SHA pin update ({len(seen)} verified)"
 
+    def verify_allowlisted_gate_sync_pr(
+        self,
+        gh,
+        repo: str,
+        n: int,
+        head_sha: str,
+        hit_owner_paths: list[str],
+        expected_count: int | None = None,
+    ) -> tuple[bool, str]:
+        """Allow automatic merge when a PR only syncs governance/merge_gate.py to an allowlisted SHA-256."""
+        if hit_owner_paths != ["governance/merge_gate.py"]:
+            return False, "touches owner paths beyond governance/merge_gate.py"
+        if not self.gate_hashes:
+            return False, "gate allowlist is empty"
+        files = gh.pages(f"/repos/{repo}/pulls/{n}/files")
+        if not files:
+            return False, "no changed files"
+        if isinstance(expected_count, int) and len(files) != expected_count:
+            return False, "truncated PR file list"
+        saw_gate = False
+        for f in files:
+            fname = f.get("filename") or ""
+            if f.get("previous_filename"):
+                return False, f"renamed file not allowed in gate sync: {fname}"
+            if f.get("status") not in ("modified", "added"):
+                return False, f"unexpected file status for {fname}: {f.get('status')}"
+            if fname == "governance/merge_gate.py":
+                saw_gate = True
+            elif GATE_SYNC_TEST_PATH_RE.match(fname):
+                continue
+            else:
+                return False, f"non-gate-sync file touched: {fname}"
+        if not saw_gate:
+            return False, "governance/merge_gate.py not changed"
+        content_obj = gh.get(
+            f"/repos/{repo}/contents/governance/merge_gate.py?ref={urllib.parse.quote(head_sha, safe='')}"
+        )
+        if not isinstance(content_obj, dict) or "content" not in content_obj:
+            return False, "unable to read governance/merge_gate.py at head"
+        if "type" in content_obj and content_obj["type"] != "file":
+            return False, f"governance/merge_gate.py has unexpected type: {content_obj['type']}"
+        if content_obj.get("encoding") not in (None, "base64"):
+            return False, f"governance/merge_gate.py has unexpected encoding: {content_obj.get('encoding')}"
+        try:
+            code = base64.b64decode(content_obj["content"])
+        except ValueError:
+            return False, "unable to decode governance/merge_gate.py"
+        digest = hashlib.sha256(code).hexdigest()
+        if digest not in self.gate_hashes:
+            return False, f"merge_gate.py sha256 {digest[:12]} is not on allowlist"
+        return True, f"allowlisted merge_gate.py ({digest[:12]})"
+
     def green(self, gh, repo, n, pr, labels, cid, st, pol, statuses, runs=None, found=None):
         sha = pr["head"]["sha"]
         self.label(gh, repo, n, labels, remove=[NEEDS_FIX])
         card_ctx = {"pr": pr, "runs": runs or [], "statuses": statuses, "found": found}
-        if not self.is_owner_approved(gh, repo, n, sha, labels, statuses):
+        if not self.is_owner_approved(gh, repo, n, sha, labels, statuses, st=st, pr=pr):
             if repo.lower() == os.environ.get("GITHUB_REPOSITORY", "").lower():
                 return self.escalate(gh, repo, n, labels, cid, st, "changes the coordinator itself; owner approval needed", context=card_ctx)
             if pol.get("merge_deploys"):
                 return self.escalate(gh, repo, n, labels, cid, st, "merging this repository deploys; owner approval needed", context=card_ctx)
-            hit = self.owner_paths_hit(gh, repo, n, list(pol.get("owner_paths", [])) + GOVERNANCE_PATHS)
+            custom_hit = self.owner_paths_hit(gh, repo, n, list(pol.get("owner_paths", [])))
+            if custom_hit:
+                return self.escalate(gh, repo, n, labels, cid, st, "changes owner paths: " + ", ".join(custom_hit[:5]), context=card_ctx)
+            hit = self.owner_paths_hit(gh, repo, n, GOVERNANCE_PATHS)
             if hit:
-                return self.escalate(gh, repo, n, labels, cid, st, "changes owner paths: " + ", ".join(hit[:5]), context=card_ctx)
+                gate_sync_ok, _ = self.verify_allowlisted_gate_sync_pr(
+                    gh, repo, n, sha, hit, expected_count=pr.get("changed_files")
+                )
+                if not gate_sync_ok:
+                    return self.escalate(gh, repo, n, labels, cid, st, "changes owner paths: " + ", ".join(hit[:5]), context=card_ctx)
             wf_files = self.owner_paths_hit(gh, repo, n, [".github/workflows"])
             if wf_files:
                 pure_ok, wf_reason = self.verify_pure_workflow_sha_pr(gh, repo, n, sha)
@@ -1100,7 +1296,7 @@ class Coordinator:
                         wf_files[:5], context=card_ctx,
                     )
         if pol["_private_gate"]:
-            return self.gate_merge(gh, repo, n, pr, labels, cid, st, pol)
+            return self.gate_merge(gh, repo, n, pr, labels, cid, st, pol, context=card_ctx)
         risk = statuses.get("risk-gate")
         if risk and risk["state"] != "success":
             desc = risk.get("description") or ""
@@ -1169,13 +1365,13 @@ class Coordinator:
             return self.waiting(gh, repo, n, labels, cid, st, pol, f"already in merge queue ({sha[:7]})")
         return self.waiting(gh, repo, n, labels, cid, st, pol, f"merge queue enqueue pending ({detail[:120]})")
 
-    def gate_merge(self, gh, repo, n, pr, labels, cid, st, pol):
+    def gate_merge(self, gh, repo, n, pr, labels, cid, st, pol, context=None):
         data = gh.get(f"/repos/{repo}/contents/governance/merge_gate.py")
         if not data or "content" not in data:
-            return self.escalate(gh, repo, n, labels, cid, st, "private gate missing")
+            return self.escalate(gh, repo, n, labels, cid, st, "private gate missing", context=context)
         code = base64.b64decode(data["content"])
         if hashlib.sha256(code).hexdigest() not in self.gate_hashes:
-            return self.escalate(gh, repo, n, labels, cid, st, "merge gate version is not on the reviewed allowlist")
+            return self.escalate(gh, repo, n, labels, cid, st, "merge gate version is not on the reviewed allowlist", context=context)
         with tempfile.TemporaryDirectory() as tmp:
             gate = Path(tmp) / "merge_gate.py"
             gate.write_bytes(code)
@@ -1195,6 +1391,8 @@ class Coordinator:
                 if real.returncode == 0:
                     return self.say(repo, n, "merged by gate")
                 return self.waiting(gh, repo, n, labels, cid, st, pol, "merge gate refused the merge")
+        if any("requires owner-approved" in r for r in reasons):
+            return self.escalate(gh, repo, n, labels, cid, st, "gate: " + "; ".join(reasons), context=context)
         if any("label" in r for r in reasons) and CLEAR not in labels and len(reasons) == 1:
             self.label(gh, repo, n, labels, add=[CLEAR])
             return self.say(repo, n, "labeled agent-approved")
