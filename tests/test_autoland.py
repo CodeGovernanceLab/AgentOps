@@ -1106,6 +1106,99 @@ class AutolandTests(unittest.TestCase):
         self.assertIn("needs human", res_strict)
         self.assertFalse(any(m == "PUT" and p.endswith("/update-branch") for m, p, _ in fake_strict.writes))
 
+    def test_needs_fix_callback_sends_signed_payload_once_per_head_and_fp(self):
+        import hmac as _hmac
+
+        sent = []
+
+        def fake_cb(url, raw, headers, timeout):
+            sent.append((url, raw, headers, timeout))
+            return 202
+
+        cfg = {
+            "AGENTOPS_OWNERS": "acme",
+            "AGENTOPS_FIX_CALLBACK_URL": "https://callback.example/agentops",
+            "AGENTOPS_FIX_CALLBACK_SECRET": "test-callback-secret",
+            "AGENTOPS_FIX_CALLBACK_TIMEOUT": "3",
+        }
+        c = al.Coordinator(cfg, token_fn=lambda r, o: "tok", client=lambda tok: Fake({}), out=lambda *_: None, callback_fn=fake_cb)
+        gh = Fake({})
+        sample_pr = pr(body="## Summary\nAgent: codex@workstation\n", title="Fix widget")
+        st = {}
+
+        res1 = c.needs_fix(gh, REPO, 1, sample_pr, set(), None, st, al.DEFAULTS, ["check test: failed"])
+        self.assertIn("needs fix", res1)
+        self.assertEqual(len(sent), 1)
+        url, raw, headers, timeout = sent[0]
+        self.assertEqual(url, "https://callback.example/agentops")
+        self.assertEqual(timeout, 3.0)
+        self.assertEqual(headers["X-AgentOps-Event"], "agent:needs-fix")
+        expected_sig = "sha256=" + _hmac.new(b"test-callback-secret", raw, hashlib.sha256).hexdigest()
+        self.assertEqual(headers["X-AgentOps-Signature-256"], expected_sig)
+        body = json.loads(raw.decode("utf-8"))
+        self.assertEqual(body["schema_version"], 1)
+        self.assertEqual(body["event"], "agent:needs-fix")
+        self.assertEqual(body["repo"], REPO)
+        self.assertEqual(body["pr"], 1)
+        self.assertEqual(body["head_sha"], SHA)
+        self.assertEqual(body["owner_agent"], "codex@workstation")
+        self.assertEqual(body["blockers"], ["check test: failed"])
+        self.assertEqual(st["notified_fix"]["head"], SHA[:12])
+
+        # Re-evaluating the same head + same blockers must not send a duplicate callback.
+        c.needs_fix(gh, REPO, 1, sample_pr, {"agent:needs-fix"}, 10, st, al.DEFAULTS, ["check test: failed"])
+        self.assertEqual(len(sent), 1)
+
+        # A new head SHA with blockers triggers a fresh callback.
+        new_sha = "b" * 40
+        pr2 = pr(body="Agent: codex@workstation\n", head={"sha": new_sha, "ref": "feat/x", "repo": {"full_name": REPO}})
+        c.needs_fix(gh, REPO, 1, pr2, {"agent:needs-fix"}, 10, st, al.DEFAULTS, ["check lint: failed"])
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(json.loads(sent[1][1].decode("utf-8"))["head_sha"], new_sha)
+
+    def test_needs_fix_callback_is_fail_open_and_skips_dry_run_or_escalation(self):
+        calls = []
+
+        def failing_cb(url, raw, headers, timeout):
+            calls.append(url)
+            raise OSError("connection refused")
+
+        logs = []
+        cfg = {"AGENTOPS_OWNERS": "acme", "AGENTOPS_FIX_CALLBACK_URL": "https://callback.example/hook"}
+        c = al.Coordinator(cfg, token_fn=lambda r, o: "tok", client=lambda tok: Fake({}), out=logs.append, callback_fn=failing_cb)
+        gh = Fake({})
+        st = {}
+        res = c.needs_fix(gh, REPO, 1, pr(), set(), None, st, al.DEFAULTS, ["ai-review: P1 bug"])
+        self.assertIn("needs fix", res)
+        self.assertEqual(len(calls), 1)
+        # Failed delivery leaves notified_fix unset so a later reconcile can retry.
+        self.assertNotIn("notified_fix", st)
+        self.assertTrue(any(m == "POST" and p.endswith("/labels") for m, p, _ in gh.writes))
+
+        # Dry run never posts callbacks.
+        c_dry = al.Coordinator(cfg, token_fn=lambda r, o: "tok", client=lambda tok: Fake({}), dry=True, out=lambda *_: None, callback_fn=failing_cb)
+        c_dry.needs_fix(Fake({}), REPO, 1, pr(), set(), None, {}, al.DEFAULTS, ["ai-review: P1 bug"])
+        self.assertEqual(len(calls), 1)
+
+        # Escalated stuck PRs do not invoke the Builder callback.
+        st_stuck = {
+            "last_head": "c" * 40,
+            "first_fix": al.iso(al.now()),
+            "history": [{"head": "1" * 12, "fp": "deadbeef", "count": 1}, {"head": "2" * 12, "fp": "deadbeef", "count": 1}],
+        }
+        fp = hashlib.sha256(b"check test: failed").hexdigest()[:16]
+        st_stuck["history"] = [{"head": "1" * 12, "fp": fp, "count": 1}, {"head": "2" * 12, "fp": fp, "count": 1}]
+        c_esc = al.Coordinator(
+            {**cfg, "AGENTOPS_OWNER_LOGIN": "owner"},
+            token_fn=lambda r, o: "tok",
+            client=lambda tok: Fake({}),
+            out=lambda *_: None,
+            callback_fn=failing_cb,
+        )
+        res_esc = c_esc.needs_fix(Fake({}), REPO, 1, pr(), set(), None, st_stuck, al.DEFAULTS, ["check test: failed"])
+        self.assertIn("needs human", res_esc)
+        self.assertEqual(len(calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

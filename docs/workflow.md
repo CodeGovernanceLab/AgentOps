@@ -43,6 +43,12 @@ GitHub: CI checks + AI review (per-account reviewer Apps)
 - After opening the pull request, nothing else is needed: Autoland merges it
   when checks and review are green. If it labels `agent:needs-fix`, its comment
   lists the blockers; push fixes to the same branch.
+- Optional async fix callback: when `AGENTOPS_FIX_CALLBACK_URL` is set in the
+  `coordinator` environment, Autoland sends one signed HTTP `POST` (`schema_version: 1`,
+  `X-AgentOps-Event: agent:needs-fix`, optional `X-AgentOps-Signature-256` from
+  `AGENTOPS_FIX_CALLBACK_SECRET`) per `(head, blocker fingerprint)` so any external
+  bot, queue, or Builder runner can wake up asynchronously. Delivery is fail-open
+  and never blocks labeling or state updates.
 
 ## When a pull request does not merge
 
