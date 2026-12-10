@@ -141,8 +141,40 @@ class HealthCheckTests(unittest.TestCase):
             self.assertEqual(health.sync_alert_issue("tok", "acme/AgentOps", False, "still bad"), "updated")
             # Existing open alert + healthy -> closed
             self.assertEqual(health.sync_alert_issue("tok", "acme/AgentOps", True, "ok"), "closed")
+            self.assertEqual(health.sync_alert_issue("", "acme/AgentOps", False, "bad"), "noop")
         finally:
             health.gh_request = orig_req
+
+    def test_main_dispatches_telegram_only_on_opened_and_closed(self):
+        import os
+        from unittest import mock
+
+        tg_messages = []
+        env = {
+            "AGENTOPS_OWNERS": "acme",
+            "AGENTOPS_AUTHORS": "cgl-agent-builder[bot]",
+            "AGENTOPS_OWNER_LOGIN": "owner",
+            "GITHUB_REPOSITORY": "acme/AgentOps",
+            "GITHUB_TOKEN": "tok",
+            "AGENTOPS_AUTO_BACKFILL": "false",
+            "TELEGRAM_BOT_TOKEN": "tg-tok",
+            "TELEGRAM_CHAT_ID": "12345",
+        }
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.object(health, "list_candidate_prs", return_value=[]),
+            mock.patch.object(health, "last_repository_dispatch_at", return_value=(None, [{"conclusion": "startup_failure", "display_title": "autoland"}])),
+            mock.patch.object(health, "send_telegram_alert", side_effect=lambda t, c, msg: (tg_messages.append(msg), True)[1]),
+        ):
+            with mock.patch.object(health, "sync_alert_issue", return_value="opened"):
+                self.assertEqual(health.main(), 0)
+            with mock.patch.object(health, "sync_alert_issue", return_value="updated"):
+                self.assertEqual(health.main(), 0)
+            with mock.patch.object(health, "sync_alert_issue", return_value="closed"):
+                self.assertEqual(health.main(), 0)
+        self.assertEqual(len(tg_messages), 2)
+        self.assertIn("runfailed / health alert", tg_messages[0])
+        self.assertIn("recovered", tg_messages[1])
 
 
 if __name__ == "__main__":
