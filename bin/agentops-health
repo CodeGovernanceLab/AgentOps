@@ -3,6 +3,7 @@
 webhook routing, auto-backfill Autoland, and maintain a deduplicated alert issue."""
 
 import datetime as dt
+import http.client
 import json
 import os
 import subprocess
@@ -292,7 +293,7 @@ def send_telegram_alert(token: str, chat_id: str, text: str, *, send_fn=None) ->
         )
         with urllib.request.urlopen(req, timeout=5.0) as resp:
             return 200 <= int(resp.status) < 300
-    except Exception as exc:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as exc:
         print(f"warning: telegram alert failed ({type(exc).__name__})", file=sys.stderr)
         return False
 

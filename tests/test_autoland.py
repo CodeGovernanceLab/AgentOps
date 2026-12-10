@@ -1150,16 +1150,42 @@ class AutolandTests(unittest.TestCase):
         self.assertIn("needs human", res)
         self.assertTrue(any("telegram alert failed" in line for line in logs))
 
+        dry_sent = []
         c_dry = al.Coordinator(
             cfg,
             token_fn=lambda r, o: "tok",
             client=lambda tok: Fake({}),
             dry=True,
             out=lambda *_: None,
-            telegram_fn=lambda text: (sent.append(text), True)[1],
+            telegram_fn=lambda text: (dry_sent.append(text), True)[1],
         )
         c_dry.escalate(Fake({}), REPO, 1, set(), None, {}, "dry reason")
-        self.assertEqual(len(sent), 1)
+        self.assertEqual(dry_sent, [])
+
+        # Env-var fallback works when TELEGRAM_* are passed as workflow step env vars rather than cfg file.
+        env_sent = []
+        orig_tok, orig_chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
+        try:
+            os.environ["TELEGRAM_BOT_TOKEN"] = "env-tg-token"
+            os.environ["TELEGRAM_CHAT_ID"] = "7890"
+            c_env = al.Coordinator(
+                {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "owner"},
+                token_fn=lambda r, o: "tok",
+                client=lambda tok: Fake({}),
+                out=lambda *_: None,
+                telegram_fn=lambda text: (env_sent.append(text), True)[1],
+            )
+            c_env.escalate(Fake({}), REPO, 1, set(), None, {}, "env reason")
+            self.assertEqual(len(env_sent), 1)
+        finally:
+            if orig_tok is None:
+                os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+            else:
+                os.environ["TELEGRAM_BOT_TOKEN"] = orig_tok
+            if orig_chat is None:
+                os.environ.pop("TELEGRAM_CHAT_ID", None)
+            else:
+                os.environ["TELEGRAM_CHAT_ID"] = orig_chat
 
     def test_needs_fix_callback_sends_signed_payload_once_per_head_and_fp(self):
         import hmac as _hmac

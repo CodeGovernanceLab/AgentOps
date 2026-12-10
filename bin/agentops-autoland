@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
@@ -263,8 +264,8 @@ class Coordinator:
         self.cfg, self.token_fn, self.client, self.dry, self.out = cfg, token_fn, client, dry, out
         self.callback_fn = callback_fn
         self.telegram_fn = telegram_fn
-        self.telegram_token = (cfg.get("TELEGRAM_BOT_TOKEN") or "").strip()
-        self.telegram_chat_id = (cfg.get("TELEGRAM_CHAT_ID") or "").strip()
+        self.telegram_token = (cfg.get("TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+        self.telegram_chat_id = (cfg.get("TELEGRAM_CHAT_ID") or os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
         self.fix_callback_url = (cfg.get("AGENTOPS_FIX_CALLBACK_URL") or "").strip()
         self.fix_callback_secret = (cfg.get("AGENTOPS_FIX_CALLBACK_SECRET") or "").strip()
         try:
@@ -1097,7 +1098,7 @@ class Coordinator:
             )
             with urllib.request.urlopen(req, timeout=5.0) as resp:
                 return 200 <= int(resp.status) < 300
-        except Exception as err:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as err:
             self.out(f"warning: telegram alert failed ({type(err).__name__})")
             return False
 
