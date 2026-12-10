@@ -25,5 +25,10 @@ AGENTOPS_REPOS_ROOT=~/repos
 AGENTOPS_JOB_PREFIX=job
 AGENTOPS_EXECUTOR_SLOTS=4
 
+# Optional host- and agent-agnostic fix worker (bin/agentops-fix-worker).
+# Set to any local CLI that reads the fix prompt from stdin (or AGENTOPS_FIX_PROMPT_FILE).
+# AGENTOPS_FIX_RUNNER="<agent-cli> <flags>"
+# AGENTOPS_FIX_TIMEOUT=1200
+
 # The Coordinator key is not configured on development hosts: it lives only in the
 # Autoland workflow's environment secrets (docs/router.md).
