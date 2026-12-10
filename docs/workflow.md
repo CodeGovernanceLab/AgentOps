@@ -35,6 +35,10 @@ GitHub: CI checks + AI review (per-account reviewer Apps)
   the PR until it merges.
 - Run the repository's local checks before pushing; fill in the pull request
   template.
+- Split code logic changes from large data or generated file updates (`>= 500`
+  changed lines in `.json`/`.csv`/`.sql`, etc.) into separate pull requests so
+  AI review keeps `coverage: complete` and Autoland can merge cleanly. Enforced
+  by `bin/agentops-pr-scope` (waivable only via the `allow-mixed-diff` label).
 - Never push to the default branch, force-push a reviewed branch, add
   `owner-approved`, or merge. Fix review findings with new commits.
 - To run a verification workflow that needs a manual start, add the label
