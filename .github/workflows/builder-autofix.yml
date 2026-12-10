@@ -1,0 +1,130 @@
+name: Builder autofix
+
+# Host- and agent-agnostic Builder fix loop: polls open PRs labelled
+# `agent:needs-fix` across AGENTOPS_OWNERS and invokes the configured
+# AGENTOPS_FIX_RUNNER (for example OpenCode CLI) inside an isolated `builder`
+# environment that holds NO Coordinator credentials.
+on:
+  schedule:
+    - cron: "*/20 * * * *"
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "Optional owner/repo (requires pr)"
+        required: false
+        type: string
+      pr:
+        description: "Optional PR number (requires repo)"
+        required: false
+        type: string
+      max_prs:
+        description: "Maximum PRs to act on per run"
+        required: false
+        default: "1"
+        type: string
+      dry_run:
+        description: "Report eligible PRs without claiming or running"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: builder-autofix-${{ inputs.repo || 'all' }}-${{ inputs.pr || 'poll' }}
+  cancel-in-progress: false
+
+jobs:
+  autofix:
+    name: Builder autofix
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: builder
+    env:
+      AGENTOPS_OWNERS: ${{ vars.AGENTOPS_OWNERS }}
+      AGENTOPS_BUILDER_APP_ID: ${{ vars.AGENTOPS_BUILDER_APP_ID }}
+      AGENTOPS_BUILDER_LOGIN: ${{ vars.AGENTOPS_BUILDER_LOGIN }}
+      AGENTOPS_AUTHORS: ${{ vars.AGENTOPS_AUTHORS }}
+      AGENTOPS_COORDINATOR_LOGIN: ${{ vars.AGENTOPS_COORDINATOR_LOGIN }}
+      AGENTOPS_REVIEWER_LOGINS: ${{ vars.AGENTOPS_REVIEWER_LOGINS }}
+      AGENTOPS_FIX_RUNNER: ${{ vars.AGENTOPS_FIX_RUNNER }}
+      AGENTOPS_FIX_TIMEOUT: ${{ vars.AGENTOPS_FIX_TIMEOUT }}
+      OPENCODE_MODEL: ${{ vars.OPENCODE_MODEL }}
+      OPENCODE_BASE_URL: ${{ vars.OPENCODE_BASE_URL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check autofix configuration
+        id: guard
+        env:
+          BUILDER_PRIVATE_KEY: ${{ secrets.BUILDER_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          missing=""
+          for v in AGENTOPS_OWNERS AGENTOPS_BUILDER_APP_ID AGENTOPS_FIX_RUNNER BUILDER_PRIVATE_KEY; do
+            if [ -z "${!v}" ]; then
+              missing="${missing:+$missing, }$v"
+            fi
+          done
+          if [ -n "$missing" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "Builder autofix skipped: missing $missing in the 'builder' environment." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Configure builder identity
+        if: steps.guard.outputs.ready == 'true'
+        env:
+          BUILDER_PRIVATE_KEY: ${{ secrets.BUILDER_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/agentops"
+          work="$RUNNER_TEMP/agent-work"
+          mkdir -p "$dir" "$work"
+          chmod 700 "$dir"
+          ( umask 077
+            printf '%s\n' "$BUILDER_PRIVATE_KEY" > "$dir/builder.pem"
+            {
+              echo "AGENTOPS_ROLES=\"workstation\""
+              echo "AGENTOPS_AGENT=actions-autofix@github"
+              echo "AGENTOPS_OWNERS=\"$AGENTOPS_OWNERS\""
+              echo "AGENTOPS_BUILDER_APP_ID=$AGENTOPS_BUILDER_APP_ID"
+              echo "AGENTOPS_BUILDER_KEY=$dir/builder.pem"
+              echo "AGENTOPS_AGENT_DIR=$work"
+              echo "AGENTOPS_FIX_STATE_DIR=$dir/state"
+              [ -z "$AGENTOPS_BUILDER_LOGIN" ] || echo "AGENTOPS_BUILDER_LOGIN=$AGENTOPS_BUILDER_LOGIN"
+              [ -z "$AGENTOPS_AUTHORS" ] || echo "AGENTOPS_AUTHORS=\"$AGENTOPS_AUTHORS\""
+              [ -z "$AGENTOPS_COORDINATOR_LOGIN" ] || echo "AGENTOPS_COORDINATOR_LOGIN=$AGENTOPS_COORDINATOR_LOGIN"
+              [ -z "$AGENTOPS_REVIEWER_LOGINS" ] || echo "AGENTOPS_REVIEWER_LOGINS=\"$AGENTOPS_REVIEWER_LOGINS\""
+              [ -z "$AGENTOPS_FIX_TIMEOUT" ] || echo "AGENTOPS_FIX_TIMEOUT=$AGENTOPS_FIX_TIMEOUT"
+            } > "$dir/config" )
+          echo "AGENTOPS_CONFIG=$dir/config" >> "$GITHUB_ENV"
+          AGENTOPS_CONFIG="$dir/config" bin/agentops git-setup builder --dir "$work"
+      - name: Install pinned OpenCode CLI (optional)
+        if: steps.guard.outputs.ready == 'true' && vars.OPENCODE_CLI_VERSION != ''
+        env:
+          OPENCODE_CLI_VERSION: ${{ vars.OPENCODE_CLI_VERSION }}
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund -g "opencode-ai@${OPENCODE_CLI_VERSION}"
+      - name: Run fix worker
+        if: steps.guard.outputs.ready == 'true'
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          TARGET_REPO: ${{ inputs.repo }}
+          TARGET_PR: ${{ inputs.pr }}
+          MAX_PRS: ${{ inputs.max_prs || '1' }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=(--max-prs "$MAX_PRS")
+          if [ "$DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          if [ -n "$TARGET_REPO" ] && [ -n "$TARGET_PR" ]; then
+            args+=(--repo "$TARGET_REPO" --pr "$TARGET_PR")
+          fi
+          bin/agentops-fix-worker "${args[@]}"
