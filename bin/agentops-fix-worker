@@ -88,13 +88,19 @@ def head_claim_attempts(comments: list[dict], builder: str, head_sha: str) -> tu
     return count, active
 
 
-def won_claim_race(comments: list[dict], builder: str, my_comment_id: int) -> bool:
-    """Deterministic tie-breaker: lowest comment ID among active Builder claims wins."""
+def won_claim_race(comments: list[dict], builder: str, my_comment_id: int, head_sha: str) -> bool:
+    """Deterministic tie-breaker: lowest comment ID among active Builder claims for this head wins."""
     current = al.now()
+    short = head_sha[:12]
     active_ids: list[int] = []
     for c in comments:
         claim = parse_claim_comment(c, builder)
-        if claim and al.parse_iso(claim["until"]) > current and isinstance(c.get("id"), int):
+        if (
+            claim
+            and claim.get("head") == short
+            and al.parse_iso(claim["until"]) > current
+            and isinstance(c.get("id"), int)
+        ):
             active_ids.append(c["id"])
     return bool(active_ids) and min(active_ids) == my_comment_id
 
@@ -254,18 +260,22 @@ class FixWorker:
                         found.append(pair)
         return found
 
-    def claim_pr(self, gh, repo: str, n: int, head_sha: str, lease_hours: float) -> tuple[bool, str]:
+    def claim_pr(self, gh, repo: str, n: int, head_sha: str, lease_hours: float) -> tuple[str, str]:
+        """Return (status, reason) where status is 'claimed', 'lost', or 'error'."""
         hours = min(max(float(lease_hours), 0.5), 24.0)
         until = al.iso(al.now() + timedelta(hours=hours))
         payload = {"agent": self.me, "until": until, "head": head_sha[:12]}
         body = f"{tasks_mod.CLAIM_MARK}{json.dumps(payload, sort_keys=True)} -->\nClaimed by `{self.me}` for `{head_sha[:7]}` until {until}."
         status, data = gh.call("POST", f"/repos/{repo}/issues/{n}/comments", {"body": body})
         if status != 201 or not isinstance(data, dict) or not isinstance(data.get("id"), int):
-            return False, f"claim failed (HTTP {status})"
+            return "error", f"claim failed (HTTP {status})"
+        my_id = data["id"]
         fresh_comments = gh.pages(f"/repos/{repo}/issues/{n}/comments")
-        if not won_claim_race(fresh_comments, self.builder, data["id"]):
-            return False, "lost claim race"
-        return True, "ok"
+        if not won_claim_race(fresh_comments, self.builder, my_id, head_sha):
+            # Delete losing claim so it neither blocks other hosts nor consumes per-head retry budget.
+            gh.call("DELETE", f"/repos/{repo}/issues/comments/{my_id}")
+            return "lost", "lost claim race"
+        return "claimed", "ok"
 
     def _prepare_worktree(self, repo: str, head_ref: str, head_sha: str) -> tuple[Path, Path]:
         self.agent_dir.mkdir(parents=True, exist_ok=True)
@@ -332,8 +342,11 @@ class FixWorker:
             return "acted", f"{repo}#{n}: would claim and run fix ({status}, {head_sha[:7]})"
         if not self.runner:
             return "skipped", f"{repo}#{n}: skipped (AGENTOPS_FIX_RUNNER is not configured)"
-        claimed, claim_reason = self.claim_pr(gh, repo, n, head_sha, lease_hours)
-        if not claimed:
+        claim_status, claim_reason = self.claim_pr(gh, repo, n, head_sha, lease_hours)
+        if claim_status == "error":
+            self.err_out(f"{repo}#{n}: {claim_reason}")
+            return "error", f"{repo}#{n}: {claim_reason}"
+        if claim_status != "claimed":
             return "skipped", f"{repo}#{n}: {claim_reason}"
 
         autoland_c, review_c = extract_review_context(comments, self.coordinator, self.reviewers, head_sha=head_sha)
@@ -414,7 +427,7 @@ def main(argv: list[str]) -> int:
     dry = args.dry_run or bool(os.environ.get("AGENTOPS_DRY_RUN"))
     worker = FixWorker(cfg, dry=dry)
     results = worker.run_once(repo=args.repo, pr_num=args.pr, max_prs=args.max_prs, lease_hours=args.lease_hours)
-    if results and all(outcome == "error" for outcome, _ in results):
+    if any(outcome == "error" for outcome, _ in results):
         return 1
     return 0
 

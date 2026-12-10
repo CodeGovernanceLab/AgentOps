@@ -51,6 +51,10 @@ class FakeGitHub:
                 })
                 return 201, {"id": self.claim_id}
             return self.claim_status, {}
+        if method == "DELETE" and "/issues/comments/" in path:
+            cid = int(path.rsplit("/", 1)[-1])
+            self.extra_comments = [c for c in self.extra_comments if c.get("id") != cid]
+            return 204, {}
         return 200, {}
 
 
@@ -129,21 +133,21 @@ class FixWorkerTests(unittest.TestCase):
         self.assertNotIn("INJECTED", rev_c2)
         self.assertNotIn("OLD FINDING", rev_c2)
 
-    def test_competing_claim_race_loser_backs_off(self):
+    def test_competing_claim_race_loser_deletes_claim_and_head_advance_wins(self):
         future = fw.al.iso(fw.al.now() + timedelta(hours=1))
-        earlier_claim = {
+        # Same-head earlier claim beats our claim and our losing comment is deleted.
+        earlier_same_head = {
             "id": 100,
             "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
-            "body": f'<!-- agentops-claim {{"agent":"other@host","until":"{future}","head":"{SHA2[:12]}"}} -->',
+            "body": f'<!-- agentops-claim {{"agent":"other@host","until":"{future}","head":"{SHA1[:12]}"}} -->',
         }
         gh = FakeGitHub(
             {
                 f"/repos/{REPO}/pulls/7": make_pr(),
-                f"/repos/{REPO}/issues/7/comments": [earlier_claim],
+                f"/repos/{REPO}/issues/7/comments": [earlier_same_head],
             },
             claim_id=200,
         )
-        # Force classify to allow claiming (simulate race where both saw claimable before POST).
         orig_classify = fw.tasks_mod.classify
         fw.tasks_mod.classify = lambda *a, **kw: ("claimable", None)
         try:
@@ -155,10 +159,38 @@ class FixWorkerTests(unittest.TestCase):
                 out=lambda *_: None,
                 run_cmd=lambda *a, **kw: ran.append(a),
             )
-            outcome, msg = w.process_pr(REPO, 7)
-            self.assertEqual(outcome, "skipped")
-            self.assertIn("lost claim race", msg)
-            self.assertEqual(ran, [])
+            # Test claim_pr directly for same-head race loss -> deletes losing comment (id=200).
+            st_race, reason = w.claim_pr(gh, REPO, 7, SHA1, 2.0)
+            self.assertEqual(st_race, "lost")
+            self.assertIn("lost claim race", reason)
+            self.assertTrue(any(m == "DELETE" and p.endswith("/issues/comments/200") for m, p, _ in gh.writes))
+            # Deleted losing claim must not count toward head_claim_attempts.
+            count, _ = fw.head_claim_attempts(gh.pages(f"/repos/{REPO}/issues/7/comments"), "cgl-agent-builder", SHA1)
+            self.assertEqual(count, 1)
+
+            # Active claim on an OLD head (SHA1) must NOT make a NEW head (SHA2) lose the claim race.
+            gh_new = FakeGitHub(
+                {
+                    f"/repos/{REPO}/pulls/7": make_pr(head={"sha": SHA2, "ref": "fix/parser", "repo": {"full_name": REPO}}),
+                    f"/repos/{REPO}/issues/7/comments": [earlier_same_head],
+                },
+                claim_id=201,
+            )
+            st_new, _ = w.claim_pr(gh_new, REPO, 7, SHA2, 2.0)
+            self.assertEqual(st_new, "claimed")
+
+            # Claim HTTP 403 returns error outcome (not skipped).
+            gh_403 = FakeGitHub({f"/repos/{REPO}/pulls/7": make_pr(), f"/repos/{REPO}/issues/7/comments": []}, claim_status=403)
+            w_403 = fw.FixWorker(
+                {"AGENTOPS_AGENT": "codex@workstation", "AGENTOPS_OWNERS": "acme", "AGENTOPS_FIX_RUNNER": "my-runner -"},
+                token_fn=lambda r, o: "tok",
+                client=lambda tok: gh_403,
+                out=lambda *_: None,
+                err_out=lambda *_: None,
+            )
+            outcome_403, msg_403 = w_403.process_pr(REPO, 7)
+            self.assertEqual(outcome_403, "error")
+            self.assertIn("HTTP 403", msg_403)
         finally:
             fw.tasks_mod.classify = orig_classify
 
