@@ -191,6 +191,32 @@ class PolicyTests(unittest.TestCase):
 
 
 class WatchdogTests(unittest.TestCase):
+    def test_old_bookkeeping_is_pruned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.json")
+            old = (NOW - timedelta(days=30)).isoformat()
+            store.save({
+                "version": 1,
+                "handled_runs": {
+                    "1": {"rerun_requested_at": old},
+                    "2": {"rerun_requested_at": old, "alert_close_pending": 42},
+                },
+                "failures": {
+                    "3": {"updated_at": old, "count": 1},
+                    "4": {"updated_at": old, "count": 2, "issue_number": 42},
+                },
+            })
+            watchdog = Watchdog(
+                config=make_config(),
+                client=FakeClient(),  # type: ignore[arg-type]
+                state_store=store,
+                now=lambda: NOW,
+            )
+            watchdog._prune_state()
+            state = store.load()
+            self.assertEqual({"2"}, set(state["handled_runs"]))
+            self.assertEqual({"4"}, set(state["failures"]))
+
     def make_store(self, root: Path) -> StateStore:
         return StateStore(root / "state.json")
 

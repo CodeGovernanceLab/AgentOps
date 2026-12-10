@@ -394,6 +394,36 @@ class Watchdog:
         for key, handled in list(self.state["handled_runs"].items()):
             if isinstance(handled, dict):
                 self._reconcile_alert_for_run(key, handled)
+        self._prune_state()
+
+    def _prune_state(self) -> None:
+        """Drop old bookkeeping so state.json does not grow without bound."""
+        retention = timedelta(hours=max(self.config.lookback_hours * 2, 168))
+        cutoff = self.now() - retention
+        changed = False
+
+        def old(value: object) -> bool:
+            if not isinstance(value, str):
+                return False
+            try:
+                return parse_github_time(value) < cutoff
+            except WatchdogError:
+                return False
+
+        for key, handled in list(self.state["handled_runs"].items()):
+            if not isinstance(handled, dict) or "alert_close_pending" in handled:
+                continue
+            if old(handled.get("rerun_requested_at")):
+                self.state["handled_runs"].pop(key, None)
+                changed = True
+        for key, failure in list(self.state["failures"].items()):
+            if not isinstance(failure, dict) or "issue_number" in failure:
+                continue
+            if old(failure.get("updated_at")):
+                self.state["failures"].pop(key, None)
+                changed = True
+        if changed:
+            self._save()
 
     def scan_target(self, target: WorkflowTarget) -> bool:
         runs = self.client.list_workflow_runs(target)
