@@ -22,7 +22,7 @@ POLICY_FIXTURE = ROOT / "tests" / "fixtures" / "recovery-policy.json"
 TARGET = WorkflowTarget(
     "Example/Repo",
     "scheduled.yml",
-    "广州 - 12345 自动化举报任务",
+    "Scheduled example",
 )
 
 
@@ -171,7 +171,7 @@ def make_manager(
         policies=(policy,),
         store=store,
         client=client,
-        alert_repository="Example/ActionsReliabilityController",
+        alert_repository="Example/Watchdog",
         dry_run=dry_run,
         emit=emit,
         now=lambda: now,
@@ -185,7 +185,7 @@ class RecoveryProofTests(unittest.TestCase):
         cls.policy = policies[0]
 
     def test_production_config_ships_no_external_maintenance_policy(self) -> None:
-        # The home tunnel and HomeNetworkControlPlane are retired, so the shipped
+        # The example maintenance route is retired, so the shipped
         # policy list must stay empty; otherwise the watchdog would dispatch a
         # maintenance workflow that no longer exists.
         production = load_recovery_policies(ROOT / "conf" / "recovery-policies.json")
@@ -281,7 +281,7 @@ class AutoRecoveryStateMachineTests(unittest.TestCase):
             store = IncidentStore(root / "incidents")
             client = FakeClient(self.policy)
             config = Config(
-                alert_repository="Example/ActionsReliabilityController",
+                alert_repository="Example/Watchdog",
                 grace_minutes=15,
                 lookback_hours=24,
                 api_attempts=3,

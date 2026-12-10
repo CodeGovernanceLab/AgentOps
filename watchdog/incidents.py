@@ -124,7 +124,7 @@ def incident_marker(record: dict[str, Any]) -> str:
     incident_id = str(record.get("incident_id") or "")
     if not INCIDENT_ID_PATTERN.fullmatch(incident_id):
         raise IncidentStoreError("incident id is invalid")
-    return f"<!-- pigbibi-actions-incident:v1:{incident_id} -->"
+    return f"<!-- agentops-watchdog-incident:v1:{incident_id} -->"
 
 
 def coalesce_key(repository: str, workflow: str) -> str:
@@ -146,7 +146,7 @@ def coalesce_marker(repository: str, workflow: str) -> str:
         raise IncidentStoreError("coalesce key is invalid")
     # A distinct prefix keeps this marker from ever matching the per-run
     # `:v1:<id>` form, because the issue search is a substring test.
-    return f"<!-- pigbibi-actions-incident:v1-coalesce:{key} -->"
+    return f"<!-- agentops-watchdog-incident:v1-coalesce:{key} -->"
 
 
 def diagnosis_comment(record: dict[str, Any]) -> str:
@@ -162,7 +162,7 @@ def diagnosis_comment(record: dict[str, Any]) -> str:
     confidence = diagnosis.get("confidence")
     confidence_text = f"{float(confidence):.0%}" if isinstance(confidence, (int, float)) else "unknown"
     lines = [
-        "## CodexGateway 自动诊断",
+        "## automated diagnostics 自动诊断",
         "",
         f"- Run: `{markdown_text(record.get('run_url') or record.get('run_id'), maximum=500)}`",
         f"- 分类：`{markdown_text(diagnosis.get('classification'), maximum=80)}`",
@@ -193,9 +193,9 @@ def manual_comment(record: dict[str, Any]) -> str:
         else "已达到有限重试上限。"
     )
     return (
-        "## CodexGateway 自动诊断未完成\n\n"
+        "## automated diagnostics 自动诊断未完成\n\n"
         f"{reason}最后错误：`{error or 'unknown'}`\n\n"
-        "请人工检查 CodexGateway 登录、VPS 资源和该 Workflow 的失败证据。"
+        "请人工检查 automated diagnostics 登录、watchdog host 资源和该 Workflow 的失败证据。"
     )
 
 

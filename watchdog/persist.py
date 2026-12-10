@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 
-STATE_DIRECTORY = ".local/state/pigbibi-actions-watchdog"
+STATE_DIRECTORY = ".local/state/agentops-watchdog"
 
 
 def state_root() -> Path:

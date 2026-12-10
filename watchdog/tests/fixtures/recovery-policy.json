@@ -39,7 +39,7 @@
               "conclusion": "success"
             },
             {
-              "name": "准备 CodexGateway（表述改写）",
+              "name": "准备 automated diagnostics（表述改写）",
               "conclusion": "success"
             },
             {
@@ -97,7 +97,7 @@
               "conclusion": "failure"
             },
             {
-              "name": "准备 CodexGateway（验证码解码）",
+              "name": "准备 automated diagnostics（验证码解码）",
               "conclusion": "skipped"
             },
             {

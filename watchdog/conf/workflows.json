@@ -5,6 +5,7 @@
   "api_attempts": 3,
   "alert_after_failures": 3,
   "diagnostics_enabled": true,
+  "business_receipt_step": "Confirm business outcome",
   "workflows": [
     {
       "repository": "Example/Repo",

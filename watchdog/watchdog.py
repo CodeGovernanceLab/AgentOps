@@ -12,12 +12,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
-if __package__ in {None, ""}:
-    # Run as `python src/watchdog.py`: `src/` is on sys.path but the repository
-    # root is not, so name the package explicitly and import through it once.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    __package__ = "src"
-
 from .auto_recovery import (
     AutoRecoveryError,
     AutoRecoveryManager,
@@ -62,6 +56,7 @@ class Config:
     alert_after_failures: int
     workflows: tuple[WorkflowTarget, ...]
     diagnostics_enabled: bool = True
+    business_receipt_step: str = "Confirm business outcome"
 
 
 @dataclass(frozen=True)
@@ -99,6 +94,9 @@ def load_config(path: Path) -> Config:
     diagnostics_enabled = raw.get("diagnostics_enabled", True)
     if not isinstance(diagnostics_enabled, bool):
         raise WatchdogError("diagnostics_enabled must be a boolean")
+    business_receipt_step = raw.get("business_receipt_step", "Confirm business outcome")
+    if not isinstance(business_receipt_step, str) or not business_receipt_step.strip():
+        raise WatchdogError("business_receipt_step must be a non-empty string")
 
     target_rows = raw.get("workflows")
     if not isinstance(target_rows, list) or not target_rows:
@@ -135,6 +133,7 @@ def load_config(path: Path) -> Config:
         alert_after_failures=alert_after_failures,
         workflows=tuple(targets),
         diagnostics_enabled=diagnostics_enabled,
+        business_receipt_step=business_receipt_step.strip(),
     )
 
 
@@ -233,7 +232,7 @@ def evaluate_jobs(payload: dict[str, Any]) -> Decision:
     for job in jobs:
         if not isinstance(job, dict):
             return Decision(False, "invalid_job")
-        steps = job.get("steps") or []
+        steps = job.get("steps")
         if not isinstance(steps, list):
             return Decision(False, "invalid_steps_payload")
         step_count += len(steps)
@@ -268,6 +267,7 @@ class Watchdog:
                 dry_run=dry_run,
                 emit=emit,
                 now=self.now,
+                business_receipt_step=config.business_receipt_step,
             )
             if config.diagnostics_enabled and incident_store is not None
             else None
@@ -296,7 +296,7 @@ class Watchdog:
         # previous run opened, so every attempt opened another one.
         del run_id
         key = f"{target.repository}:{target.workflow}"
-        return f"<!-- pigbibi-actions-watchdog:v1:{key} -->"
+        return f"<!-- agentops-watchdog:v1:{key} -->"
 
     def _record_failure(
         self,
@@ -305,7 +305,9 @@ class Watchdog:
         jobs: dict[str, Any],
         error: Exception,
     ) -> None:
-        run_id = int(run["id"])
+        run_id = run.get("id")
+        if not isinstance(run_id, int):
+            raise WatchdogError("failed run has no numeric id")
         key = str(run_id)
         failures = self.state["failures"]
         entry = failures.setdefault(key, {})
@@ -331,7 +333,7 @@ class Watchdog:
                 f"- Workflow: `{target.workflow}` ({markdown_text(target.name, maximum=200)})\n"
                 f"- Run: {run_url}\n"
                 f"- Last error: `{markdown_text(error, maximum=800)}`\n\n"
-                "安全重跑边界保持不变；CodexGateway 将只读分析现有元数据并补充诊断。"
+                "安全重跑边界保持不变；automated diagnostics 将只读分析现有元数据并补充诊断。"
             )
             issue_number, _ = self.client.ensure_alert_issue(
                 repository=self.config.alert_repository,
@@ -589,7 +591,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=root / "conf" / "recovery-policies.json",
     )
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--gh-path", default="/usr/bin/gh")
+    parser.add_argument("--gh-path", default="gh")
     return parser.parse_args(argv)
 
 

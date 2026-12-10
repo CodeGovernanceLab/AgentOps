@@ -1,6 +1,6 @@
 # Scheduled workflow watchdog
 
-Migrated from the retired `ActionsReliabilityController` repository. It watches
+Scheduled workflow reliability watchdog. It watches
 scheduled GitHub Actions runs in explicitly listed repositories and makes at most
 one retry when an infrastructure failure prevented the scheduled run from starting.
 
@@ -40,6 +40,7 @@ one retry when an infrastructure failure prevented the scheduled run from starti
   "api_attempts": 3,
   "alert_after_failures": 3,
   "diagnostics_enabled": true,
+  "business_receipt_step": "Confirm business outcome",
   "workflows": [
     {"repository": "Example/Repo", "workflow": "scheduled.yml", "name": "Scheduled example"}
   ]
@@ -68,6 +69,6 @@ python3 -m unittest discover -s watchdog/tests -v
 
 ## Deployment
 
-Use the systemd units in `deploy/systemd/` (watchdog + timer). Keep state under a
-protected local directory and pass the deployment config explicitly; do not commit
+Deployment units live in the private deployment repository, not here. Keep state under
+a protected local directory and pass the deployment config explicitly; do not commit
 real repository names, hostnames, or tokens.

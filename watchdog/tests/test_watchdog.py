@@ -42,7 +42,7 @@ def failed_run(run_id: int = 100, **overrides: object) -> dict[str, object]:
 
 def make_config(*, alert_after_failures: int = 3) -> Config:
     return Config(
-        alert_repository="Example/ActionsReliabilityController",
+        alert_repository="Example/Watchdog",
         grace_minutes=15,
         lookback_hours=24,
         api_attempts=3,
@@ -343,7 +343,7 @@ class WatchdogTests(unittest.TestCase):
                 self.assertEqual(0, watchdog.run())
 
             self.assertEqual(1, len(client.comments))
-            self.assertIn("CodexGateway 自动诊断", client.comments[0][2])
+            self.assertIn("automated diagnostics 自动诊断", client.comments[0][2])
 
     def test_newer_success_closes_incident(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -465,7 +465,7 @@ class ConfigurationTests(unittest.TestCase):
             path.write_text(
                 json.dumps(
                     {
-                        "alert_repository": "Example/ActionsReliabilityController",
+                        "alert_repository": "Example/Watchdog",
                         "workflows": [
                             {
                                 "repository": "Example/Repo",
@@ -488,7 +488,7 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_numeric_settings_are_bounded_and_reject_bools(self) -> None:
         base = {
-            "alert_repository": "Example/ActionsReliabilityController",
+            "alert_repository": "Example/Watchdog",
             "workflows": [
                 {"repository": "Example/Repo", "workflow": "scheduled.yml", "name": "one"}
             ],

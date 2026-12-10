@@ -128,7 +128,7 @@ class GitHubClient:
             raise GitHubError(f"jobs response is invalid for {repository}/{run_id}")
         return payload
 
-    def has_business_receipt(self, repository: str, run_id: int, attempt: int) -> bool:
+    def has_business_receipt(self, repository: str, run_id: int, attempt: int, step_name: str = "Confirm business outcome") -> bool:
         payload = self.get(
             f"repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
         )
@@ -143,7 +143,7 @@ class GitHubClient:
                 continue
             if any(
                 isinstance(step, dict)
-                and step.get("name") == "Confirm business outcome"
+                and step.get("name") == step_name
                 and step.get("status") == "completed"
                 and step.get("conclusion") == "success"
                 for step in steps
@@ -187,14 +187,19 @@ class GitHubClient:
         instead of opening a second one.
         """
 
-        issues = self._request(f"repos/{repository}/issues?state=open&per_page=100")
-        if not isinstance(issues, list):
-            raise GitHubError(f"issue response is invalid for {repository}")
-        for issue in issues:
-            if isinstance(issue, dict) and marker in str(issue.get("body") or ""):
-                number = issue.get("number")
-                if isinstance(number, int):
-                    return number, False
+        page = 1
+        while True:
+            issues = self._request(f"repos/{repository}/issues?state=open&per_page=100&page={page}")
+            if not isinstance(issues, list):
+                raise GitHubError(f"issue response is invalid for {repository}")
+            for issue in issues:
+                if isinstance(issue, dict) and marker in str(issue.get("body") or ""):
+                    number = issue.get("number")
+                    if isinstance(number, int):
+                        return number, False
+            if len(issues) < 100:
+                break
+            page += 1
         created = self._request(
             f"repos/{repository}/issues",
             method="POST",

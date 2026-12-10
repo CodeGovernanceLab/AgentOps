@@ -26,7 +26,7 @@ class IncidentTarget(Protocol):
 
 
 class IncidentClient(Protocol):
-    def has_business_receipt(self, repository: str, run_id: int, attempt: int) -> bool: ...
+    def has_business_receipt(self, repository: str, run_id: int, attempt: int, step_name: str = "Confirm business outcome") -> bool: ...
 
     def ensure_alert_issue(
         self, *, repository: str, marker: str, title: str, body: str
@@ -52,6 +52,7 @@ class IncidentManager:
         dry_run: bool,
         emit: Emit,
         now: Callable[[], datetime],
+        business_receipt_step: str = "Confirm business outcome",
     ) -> None:
         self.store = store
         self.client = client
@@ -59,6 +60,7 @@ class IncidentManager:
         self.dry_run = dry_run
         self.emit = emit
         self.now = now
+        self.business_receipt_step = business_receipt_step
 
     def record(
         self,
@@ -106,7 +108,7 @@ class IncidentManager:
                     f"- Run: {run_url}\n"
                     f"- Attempt: `{record.get('run_attempt')}`\n"
                     f"- Incident kind: `{markdown_text(kind, maximum=80)}`\n\n"
-                    "已排队等待 CodexGateway 对筛选后的 job/step 元数据做只读诊断。"
+                    "已排队等待 automated diagnostics 对筛选后的 job/step 元数据做只读诊断。"
                 )
                 created_issue, issue_created = self.client.ensure_alert_issue(
                     repository=self.alert_repository,
@@ -196,7 +198,7 @@ class IncidentManager:
         if run.get("event") != "schedule" or type(run_id) is not int or type(attempt) is not int:
             return False
         try:
-            confirmed = self.client.has_business_receipt(target.repository, run_id, attempt)
+            confirmed = self.client.has_business_receipt(target.repository, run_id, attempt, self.business_receipt_step)
         except GitHubError:
             self.emit("business_recovery_receipt_unavailable", repository=target.repository, run_id=run_id)
             return False
