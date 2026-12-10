@@ -75,6 +75,8 @@ jobs:
         env:
           TARGET_REPO: ${{ github.event.client_payload.repo || inputs.repo }}
           TARGET_REF: ${{ github.event.client_payload.ref || inputs.ref }}
+          AGENTOPS_FIX_CALLBACK_URL: ${{ secrets.AGENTOPS_FIX_CALLBACK_URL }}
+          AGENTOPS_FIX_CALLBACK_SECRET: ${{ secrets.AGENTOPS_FIX_CALLBACK_SECRET }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |

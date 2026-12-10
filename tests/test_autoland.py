@@ -1161,6 +1161,166 @@ class AutolandTests(unittest.TestCase):
         c_dry.escalate(Fake({}), REPO, 1, set(), None, {}, "dry reason")
         self.assertEqual(len(sent), 1)
 
+    def test_needs_fix_callback_sends_signed_payload_once_per_head_and_fp(self):
+        import hmac as _hmac
+
+        sent = []
+
+        def fake_cb(url, raw, headers, timeout):
+            sent.append((url, raw, headers, timeout))
+            return 202
+
+        cfg = {
+            "AGENTOPS_OWNERS": "acme",
+            "AGENTOPS_FIX_CALLBACK_URL": "https://callback.example/agentops",
+            "AGENTOPS_FIX_CALLBACK_SECRET": "test-callback-secret",
+            "AGENTOPS_FIX_CALLBACK_TIMEOUT": "3",
+        }
+        c = al.Coordinator(cfg, token_fn=lambda r, o: "tok", client=lambda tok: Fake({}), out=lambda *_: None, callback_fn=fake_cb)
+        gh = Fake({})
+        sample_pr = pr(body="## Summary\nAgent: codex@workstation\n", title="Fix widget")
+        st = {}
+
+        res1 = c.needs_fix(gh, REPO, 1, sample_pr, set(), None, st, al.DEFAULTS, ["check test: failed"])
+        self.assertIn("needs fix", res1)
+        self.assertEqual(len(sent), 1)
+        url, raw, headers, timeout = sent[0]
+        self.assertEqual(url, "https://callback.example/agentops")
+        self.assertEqual(timeout, 3.0)
+        self.assertEqual(headers["X-AgentOps-Event"], "agent:needs-fix")
+        expected_sig = "sha256=" + _hmac.new(b"test-callback-secret", raw, hashlib.sha256).hexdigest()
+        self.assertEqual(headers["X-AgentOps-Signature-256"], expected_sig)
+        body = json.loads(raw.decode("utf-8"))
+        self.assertEqual(body["schema_version"], 1)
+        self.assertEqual(body["event"], "agent:needs-fix")
+        self.assertEqual(body["repo"], REPO)
+        self.assertEqual(body["pr"], 1)
+        self.assertEqual(body["head_sha"], SHA)
+        self.assertEqual(body["owner_agent"], "codex@workstation")
+        self.assertEqual(body["blockers"], ["check test: failed"])
+        self.assertEqual(st["notified_fix"]["head"], SHA[:12])
+
+        # Re-evaluating the same head + same blockers must not send a duplicate callback.
+        c.needs_fix(gh, REPO, 1, sample_pr, {"agent:needs-fix"}, 10, st, al.DEFAULTS, ["check test: failed"])
+        self.assertEqual(len(sent), 1)
+
+        # A new head SHA with blockers triggers a fresh callback.
+        new_sha = "b" * 40
+        pr2 = pr(body="Agent: codex@workstation\n", head={"sha": new_sha, "ref": "feat/x", "repo": {"full_name": REPO}})
+        c.needs_fix(gh, REPO, 1, pr2, {"agent:needs-fix"}, 10, st, al.DEFAULTS, ["check lint: failed"])
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(json.loads(sent[1][1].decode("utf-8"))["head_sha"], new_sha)
+
+    def test_needs_fix_callback_is_fail_open_and_skips_dry_run_or_escalation(self):
+        calls = []
+
+        def failing_cb(url, raw, headers, timeout):
+            calls.append(url)
+            raise OSError("connection refused")
+
+        logs = []
+        cfg = {"AGENTOPS_OWNERS": "acme", "AGENTOPS_FIX_CALLBACK_URL": "https://callback.example/hook"}
+        c = al.Coordinator(cfg, token_fn=lambda r, o: "tok", client=lambda tok: Fake({}), out=logs.append, callback_fn=failing_cb)
+        gh = Fake({})
+        st = {}
+        res = c.needs_fix(gh, REPO, 1, pr(), set(), None, st, al.DEFAULTS, ["ai-review: P1 bug"])
+        self.assertIn("needs fix", res)
+        self.assertEqual(len(calls), 1)
+        # Failed delivery leaves notified_fix unset so a later reconcile can retry.
+        self.assertNotIn("notified_fix", st)
+        self.assertTrue(any(m == "POST" and p.endswith("/labels") for m, p, _ in gh.writes))
+
+        # Dry run never posts callbacks.
+        c_dry = al.Coordinator(cfg, token_fn=lambda r, o: "tok", client=lambda tok: Fake({}), dry=True, out=lambda *_: None, callback_fn=failing_cb)
+        c_dry.needs_fix(Fake({}), REPO, 1, pr(), set(), None, {}, al.DEFAULTS, ["ai-review: P1 bug"])
+        self.assertEqual(len(calls), 1)
+
+        # Escalated stuck PRs do not invoke the Builder callback.
+        fp = hashlib.sha256(b"check test: failed").hexdigest()[:16]
+        st_stuck = {
+            "last_head": "c" * 40,
+            "first_fix": al.iso(al.now()),
+            "history": [{"head": "1" * 12, "fp": fp, "count": 1}, {"head": "2" * 12, "fp": fp, "count": 1}],
+        }
+        c_esc = al.Coordinator(
+            {**cfg, "AGENTOPS_OWNER_LOGIN": "owner"},
+            token_fn=lambda r, o: "tok",
+            client=lambda tok: Fake({}),
+            out=lambda *_: None,
+            callback_fn=failing_cb,
+        )
+        res_esc = c_esc.needs_fix(Fake({}), REPO, 1, pr(), set(), None, st_stuck, al.DEFAULTS, ["check test: failed"])
+        self.assertIn("needs human", res_esc)
+        self.assertEqual(len(calls), 1)
+
+    def test_needs_fix_callback_edge_cases_and_state_roundtrip(self):
+        import http.client
+        import urllib.error
+
+        # Malformed URL and unsupported scheme both fail open without aborting needs_fix.
+        for bad_url in ("https://[::1", "ftp://callback.example/hook"):
+            logs = []
+            c_bad = al.Coordinator(
+                {"AGENTOPS_OWNERS": "acme", "AGENTOPS_FIX_CALLBACK_URL": bad_url, "AGENTOPS_FIX_CALLBACK_TIMEOUT": "bad"},
+                token_fn=lambda r, o: "tok",
+                client=lambda tok: Fake({}),
+                out=logs.append,
+                callback_fn=lambda *_: 200,
+            )
+            self.assertEqual(c_bad.fix_callback_timeout, 5.0)
+            gh = Fake({})
+            res = c_bad.needs_fix(gh, REPO, 1, pr(), set(), None, {}, al.DEFAULTS, ["check test: failed"])
+            self.assertIn("needs fix", res)
+            self.assertTrue(any("warning:" in line for line in logs))
+            self.assertTrue(any(m == "POST" and p.endswith("/comments") for m, p, _ in gh.writes))
+
+        # HTTPException and HTTPError and non-2xx all fail open and leave notified_fix unset.
+        def raise_http_exc(*_):
+            raise http.client.BadStatusLine("truncated")
+
+        def raise_http_err(*_):
+            raise urllib.error.HTTPError("https://callback.example/hook", 503, "unavailable", {}, None)
+
+        for cb_fn, expected_msg in (
+            (raise_http_exc, "BadStatusLine"),
+            (raise_http_err, "HTTP 503"),
+            (lambda *_: 502, "HTTP 502"),
+        ):
+            logs = []
+            c_err = al.Coordinator(
+                {"AGENTOPS_OWNERS": "acme", "AGENTOPS_FIX_CALLBACK_URL": "https://callback.example/hook"},
+                token_fn=lambda r, o: "tok",
+                client=lambda tok: Fake({}),
+                out=logs.append,
+                callback_fn=cb_fn,
+            )
+            st = {}
+            c_err.needs_fix(Fake({}), REPO, 1, pr(), set(), None, st, al.DEFAULTS, ["check test: failed"])
+            self.assertNotIn("notified_fix", st)
+            self.assertTrue(any(expected_msg in line for line in logs))
+
+        # Unsigned mode omits signature header and notified_fix survives save_state -> state round-trip.
+        sent = []
+        c_unsigned = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_FIX_CALLBACK_URL": "https://callback.example/hook"},
+            token_fn=lambda r, o: "tok",
+            client=lambda tok: Fake({}),
+            out=lambda *_: None,
+            callback_fn=lambda url, raw, headers, timeout: (sent.append(headers), 200)[1],
+        )
+        gh = Fake({})
+        c_unsigned.needs_fix(gh, REPO, 1, pr(), set(), None, {}, al.DEFAULTS, ["check test: failed"])
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn("X-AgentOps-Signature-256", sent[0])
+        saved_body = next(b["body"] for m, p, b in gh.writes if m == "POST" and p.endswith("/comments"))
+        comment = {"id": 99, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}, "body": saved_body}
+        cid, loaded_st = c_unsigned.state(gh, REPO, 1, comments=[comment])
+        self.assertEqual(cid, 99)
+        self.assertEqual(loaded_st["notified_fix"]["head"], SHA[:12])
+        # Second pass using loaded state suppresses duplicate callback.
+        c_unsigned.needs_fix(gh, REPO, 1, pr(), {"agent:needs-fix"}, cid, loaded_st, al.DEFAULTS, ["check test: failed"])
+        self.assertEqual(len(sent), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
