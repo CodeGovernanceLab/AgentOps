@@ -1,0 +1,59 @@
+name: Refresh OpenCode Builder Model
+
+# Weekly check of OpenCode Go's DeepSeek catalog with the same >= $60/mo
+# bulk-discount pool gate used by AiPrReviewer. Opens a deduplicated
+# needs-human issue when a newer eligible model is available; never auto-promotes.
+on:
+  schedule:
+    - cron: "37 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: refresh-builder-model
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    name: Check OpenCode Go DeepSeek model
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: builder
+    env:
+      OPENCODE_MODEL: ${{ vars.OPENCODE_MODEL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check latest eligible DeepSeek model
+        id: check
+        run: |
+          set -euo pipefail
+          python3 bin/agentops-refresh-opencode-model --current "$OPENCODE_MODEL" > "$RUNNER_TEMP/report.json"
+          cat "$RUNNER_TEMP/report.json"
+          python3 - "$RUNNER_TEMP/report.json" >> "$GITHUB_OUTPUT" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1], encoding="utf-8"))
+          print(f"changed={'true' if r.get('changed') else 'false'}")
+          print(f"latest={r.get('latest') or ''}")
+          print(f"usage={r.get('monthly_usage_usd') or ''}")
+          PY
+      - name: Open tracking issue when a newer eligible DeepSeek model is available
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LATEST: ${{ steps.check.outputs.latest }}
+          USAGE: ${{ steps.check.outputs.usage }}
+        run: |
+          set -euo pipefail
+          TITLE="chore(builder): update OPENCODE_MODEL to ${LATEST}"
+          EXISTING=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "\"${TITLE}\" in:title" --json number --jq 'length')
+          if [ "$EXISTING" = "0" ]; then
+            BODY="Automated OpenCode Go catalog check detected a newer cost-effective DeepSeek model for Builder autofix: \`${LATEST}\` (Go monthly allowance: \$${USAGE}/mo).\n\n**Cost & quota gate (manual review required):** verify quota efficiency, then update the \`builder\` environment variable:\n\n\`\`\`bash\ngh variable set OPENCODE_MODEL --env builder -R ${GITHUB_REPOSITORY} --body \"${LATEST}\"\n\`\`\`"
+            gh issue create --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --label "needs-human" --body "$(printf '%b' "$BODY")" || \
+              gh issue create --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --body "$(printf '%b' "$BODY")"
+          fi

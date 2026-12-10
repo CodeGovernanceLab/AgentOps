@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Check OpenCode Go catalog for newer cost-effective DeepSeek builder models.
+
+Mirrors the AiPrReviewer monthly-allowance gate: excludes newly launched models
+without bulk-discount pools (default minimum ``go.monthly_usage.go >= 60`` USD)
+and recommends promotion only when a newer/stronger eligible DeepSeek model is
+available.
+
+Usage:
+  agentops-refresh-opencode-model [--current <model-id>] [--min-monthly-usage 60]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import urllib.request
+
+DEFAULT_CATALOG_URL = "https://opencode.ai/inference/go/v1/models"
+MIN_MONTHLY_USAGE = 60
+DEEPSEEK_RE = re.compile(
+    r"^(?:opencode-go/)?deepseek-v(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-(pro|flash))?$",
+    re.I,
+)
+TIER_RANK = {"flash": 0, "": 1, "pro": 2}
+
+
+def parse_deepseek_rank(model_id: str) -> tuple[int, int, int, int] | None:
+    text = str(model_id or "").strip()
+    if not text or re.search(r"preview|beta|free|lite|mini|embedding", text, re.I):
+        return None
+    m = DEEPSEEK_RE.match(text)
+    if not m:
+        return None
+    major = int(m.group(1))
+    minor = int(m.group(2) or 0)
+    patch = int(m.group(3) or 0)
+    tier = TIER_RANK[(m.group(4) or "").lower()]
+    return (major, minor, patch, tier)
+
+
+def monthly_go_usage(entry) -> float | None:
+    if not isinstance(entry, dict):
+        return None
+    val = ((entry.get("go") or {}).get("monthly_usage") or {}).get("go")
+    return float(val) if isinstance(val, (int, float)) else None
+
+
+def select_best_deepseek_model(entries: list, *, min_monthly_usage: float = MIN_MONTHLY_USAGE) -> tuple[str | None, float | None]:
+    best_id: str | None = None
+    best_rank: tuple[int, int, int, int] | None = None
+    best_usage: float | None = None
+    for entry in entries:
+        raw_id = entry if isinstance(entry, str) else str((entry or {}).get("id") or "")
+        rank = parse_deepseek_rank(raw_id)
+        if rank is None:
+            continue
+        usage = monthly_go_usage(entry)
+        if usage is not None and usage < min_monthly_usage:
+            continue
+        bare = re.sub(r"^opencode-go/", "", raw_id.strip(), flags=re.I)
+        if best_rank is None or rank > best_rank:
+            best_id, best_rank, best_usage = bare, rank, usage
+    return best_id, best_usage
+
+
+def is_upgrade(candidate: str, current: str) -> bool:
+    cand_rank = parse_deepseek_rank(candidate)
+    if cand_rank is None:
+        return False
+    cur_rank = parse_deepseek_rank(current)
+    if cur_rank is None:
+        return True
+    return cand_rank > cur_rank
+
+
+def fetch_catalog(url: str = DEFAULT_CATALOG_URL) -> list:
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "agentops-refresh-model"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if isinstance(data, dict) and isinstance(data.get("data"), list):
+        return data["data"]
+    raise RuntimeError("unexpected OpenCode Go catalog schema")
+
+
+def main(argv: list[str], *, fetch_fn=fetch_catalog) -> int:
+    parser = argparse.ArgumentParser(description="Check OpenCode Go catalog for newer eligible DeepSeek models.")
+    parser.add_argument("--current", default=os.environ.get("OPENCODE_MODEL", ""), help="Currently configured OPENCODE_MODEL")
+    parser.add_argument("--catalog-url", default=DEFAULT_CATALOG_URL, help="OpenCode Go models catalog URL")
+    parser.add_argument("--min-monthly-usage", type=float, default=MIN_MONTHLY_USAGE, help="Minimum Go monthly USD pool")
+    args = parser.parse_args(argv)
+    entries = fetch_fn(args.catalog_url)
+    latest, usage = select_best_deepseek_model(entries, min_monthly_usage=args.min_monthly_usage)
+    if not latest:
+        print("No eligible DeepSeek model found in OpenCode Go catalog", file=sys.stderr)
+        return 1
+    current = re.sub(r"^opencode-go/", "", args.current.strip(), flags=re.I)
+    changed = is_upgrade(latest, current)
+    report = {
+        "current": current,
+        "latest": latest,
+        "monthly_usage_usd": usage,
+        "min_monthly_usage_usd": args.min_monthly_usage,
+        "changed": changed,
+    }
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
