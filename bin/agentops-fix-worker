@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""Host- and agent-agnostic Builder fix-loop worker.
+
+Polls open PRs labelled ``agent:needs-fix`` across ``AGENTOPS_OWNERS``, claims
+an eligible PR (``mine`` or ``claimable``), checks out its branch in an
+isolated git worktree, and feeds the Autoland blockers and latest AI review
+findings to any configured local CLI runner (``AGENTOPS_FIX_RUNNER``).
+
+Intended to run once per invocation from cron, launchd, systemd timer, or
+manually on any development host (VPS, workstation, mini) without requiring a
+public inbound webhook endpoint or coupling to a specific AI coding agent.
+
+Usage:
+  agentops-fix-worker [--dry-run] [--max-prs N] [--lease-hours H]
+  agentops-fix-worker --repo owner/repo --pr N [--dry-run]
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+from datetime import timedelta
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def _load_module(name: str, path: Path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+al = _load_module("autoland", HERE / "agentops-autoland")
+tasks_mod = _load_module("agentops_tasks", HERE / "agentops-tasks")
+
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+SAFE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+AI_RECEIPT_MARK = "ai-review-receipt:v1"
+
+
+def safe_ref(ref: str) -> bool:
+    return bool(ref) and bool(SAFE_REF_RE.match(ref)) and ".." not in ref and not ref.endswith("/")
+
+
+def repo_slug(repo: str) -> str:
+    return repo.replace("/", "__")
+
+
+def load_local_state(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_local_state(path: Path, state: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".state-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def extract_review_context(comments: list[dict], coordinator: str, reviewers: set[str]) -> tuple[str, str]:
+    """Return (latest_autoland_comment, latest_ai_review_comment)."""
+    autoland_body = ""
+    review_body = ""
+    for c in reversed(comments):
+        body = c.get("body") or ""
+        user = c.get("user") or {}
+        if not autoland_body and al.is_bot(user, coordinator) and body.startswith(al.STATE_MARK):
+            autoland_body = body
+        if not review_body and AI_RECEIPT_MARK in body:
+            login = (user.get("login") or "").strip()
+            if not reviewers or login in reviewers:
+                review_body = body
+        if autoland_body and review_body:
+            break
+    return autoland_body, review_body
+
+
+def build_fix_prompt(repo: str, pr_obj: dict, autoland_comment: str, review_comment: str) -> str:
+    n = pr_obj["number"]
+    head = pr_obj.get("head") or {}
+    base = pr_obj.get("base") or {}
+    head_ref = head.get("ref") or ""
+    head_sha = head.get("sha") or ""
+    base_ref = base.get("ref") or "main"
+    title = pr_obj.get("title") or ""
+    url = pr_obj.get("html_url") or f"https://github.com/{repo}/pull/{n}"
+    sections = [
+        f"You are fixing pull request {repo}#{n} ({url}).",
+        f"- Title: {title}",
+        f"- Branch: {head_ref} (base: {base_ref}, head SHA: {head_sha})",
+        "",
+        "Rules:",
+        "- Read AGENTS.md in this repository before editing.",
+        "- Fix only the blockers and review findings listed below.",
+        "- Run the repository's required local checks and tests before committing.",
+        f"- Commit with Conventional Commits and push only to `{head_ref}`.",
+        "- Never push to the default branch, force-push, merge, or add `owner-approved` / `agent-approved`.",
+    ]
+    if autoland_comment:
+        sections.extend(["", "## Latest Autoland blockers", autoland_comment.strip()])
+    if review_comment:
+        sections.extend(["", "## Latest AI review findings", review_comment.strip()])
+    return "\n".join(sections) + "\n"
+
+
+def is_eligible_pr(repo: str, pr_obj: dict) -> tuple[bool, str]:
+    if pr_obj.get("state") != "open":
+        return False, "not open"
+    if pr_obj.get("draft"):
+        return False, "draft"
+    labels = {lb.get("name") for lb in (pr_obj.get("labels") or []) if isinstance(lb, dict)}
+    if al.HOLD in labels:
+        return False, "held"
+    if al.NEEDS_HUMAN in labels:
+        return False, "needs-human"
+    if al.NEEDS_FIX not in labels:
+        return False, "missing agent:needs-fix"
+    head = pr_obj.get("head") or {}
+    head_repo = (head.get("repo") or {}).get("full_name") or ""
+    if head_repo.lower() != repo.lower():
+        return False, "cross-repository fork"
+    head_ref = head.get("ref") or ""
+    if not safe_ref(head_ref):
+        return False, "unsafe head ref"
+    if not head.get("sha"):
+        return False, "missing head sha"
+    return True, "ok"
+
+
+class FixWorker:
+    def __init__(
+        self,
+        cfg: dict,
+        *,
+        token_fn=al.mint,
+        client=al.GitHub,
+        dry: bool = False,
+        out=print,
+        run_cmd=subprocess.run,
+        state_file: Path | None = None,
+    ):
+        self.cfg = cfg
+        self.token_fn = token_fn
+        self.client = client
+        self.dry = dry
+        self.out = out
+        self.run_cmd = run_cmd
+        self.me = (cfg.get("AGENTOPS_AGENT") or "").strip()
+        self.owners = (cfg.get("AGENTOPS_OWNERS") or "").split()
+        self.builder = al.norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN") or "cgl-agent-builder")
+        self.coordinator = al.norm_login(cfg.get("AGENTOPS_COORDINATOR_LOGIN") or "cgl-agent-coordinator")
+        self.authors = (cfg.get("AGENTOPS_AUTHORS") or "").split() or [f"{self.builder}[bot]"]
+        self.reviewers = set((cfg.get("AGENTOPS_REVIEWER_LOGINS") or "").split())
+        self.runner = (cfg.get("AGENTOPS_FIX_RUNNER") or "").strip()
+        self.agent_dir = Path(os.path.expanduser(cfg.get("AGENTOPS_AGENT_DIR") or "~/agent-work"))
+        try:
+            self.timeout = max(30, int(float(cfg.get("AGENTOPS_FIX_TIMEOUT") or 1200)))
+        except ValueError:
+            self.timeout = 1200
+        if state_file is not None:
+            self.state_file = state_file
+        else:
+            state_dir = Path(os.path.expanduser(cfg.get("AGENTOPS_FIX_STATE_DIR") or "~/.local/state/agentops-fix-worker"))
+            self.state_file = state_dir / "state.json"
+        self.gh: dict[str, object] = {}
+
+    def api(self, owner: str):
+        key = owner.lower()
+        if key not in self.gh:
+            tok = self.token_fn("builder", owner)
+            self.gh[key] = self.client(tok) if tok else None
+        return self.gh[key]
+
+    def discover_candidates(self) -> list[tuple[str, int]]:
+        found: list[tuple[str, int]] = []
+        seen: set[tuple[str, int]] = set()
+        for owner in self.owners:
+            gh = self.api(owner)
+            if gh is None:
+                self.out(f"{owner}: no builder token")
+                continue
+            for author in self.authors:
+                who = f"app/{author[:-5]}" if author.endswith("[bot]") else author
+                q = f'is:pr is:open user:{owner} author:{who} label:"{al.NEEDS_FIX}"'
+                items = gh.pages(f"/search/issues?q={urllib.parse.quote(q)}", "items")
+                for item in items:
+                    repo = item["repository_url"].split("/repos/")[1]
+                    pair = (repo, int(item["number"]))
+                    if pair not in seen:
+                        seen.add(pair)
+                        found.append(pair)
+        return found
+
+    def claim_pr(self, gh, repo: str, n: int, lease_hours: float) -> bool:
+        hours = min(max(float(lease_hours), 0.5), 24.0)
+        until = al.iso(al.now() + timedelta(hours=hours))
+        body = f'{tasks_mod.CLAIM_MARK}{json.dumps({"agent": self.me, "until": until})} -->\nClaimed by `{self.me}` until {until}.'
+        status, _ = gh.call("POST", f"/repos/{repo}/issues/{n}/comments", {"body": body})
+        return status == 201
+
+    def _prepare_worktree(self, repo: str, head_ref: str) -> tuple[Path, Path]:
+        self.agent_dir.mkdir(parents=True, exist_ok=True)
+        mirror = self.agent_dir / repo_slug(repo)
+        if not (mirror / ".git").exists():
+            clone_url = f"https://github.com/{repo}.git"
+            res = self.run_cmd(["git", "clone", clone_url, str(mirror)], capture_output=True, text=True)
+            if res.returncode != 0:
+                raise RuntimeError(f"git clone failed ({res.returncode})")
+        fetch = self.run_cmd(["git", "-C", str(mirror), "fetch", "origin", head_ref], capture_output=True, text=True)
+        if fetch.returncode != 0:
+            raise RuntimeError(f"git fetch failed ({fetch.returncode})")
+        wt = Path(tempfile.mkdtemp(prefix=f"agentops-fix-{repo_slug(repo)}-"))
+        add = self.run_cmd(
+            ["git", "-C", str(mirror), "worktree", "add", "-B", head_ref, str(wt), f"origin/{head_ref}"],
+            capture_output=True,
+            text=True,
+        )
+        if add.returncode != 0:
+            shutil.rmtree(wt, ignore_errors=True)
+            raise RuntimeError(f"git worktree add failed ({add.returncode})")
+        return mirror, wt
+
+    def _cleanup_worktree(self, mirror: Path, wt: Path) -> None:
+        self.run_cmd(["git", "-C", str(mirror), "worktree", "remove", "--force", str(wt)], capture_output=True, text=True)
+        shutil.rmtree(wt, ignore_errors=True)
+
+    def process_pr(self, repo: str, n: int, *, lease_hours: float = 2.0) -> str:
+        if not REPO_RE.match(repo):
+            return f"{repo}#{n}: invalid repo"
+        owner = repo.split("/")[0]
+        gh = self.api(owner)
+        if gh is None:
+            return f"{repo}#{n}: no builder token"
+        pr_obj = gh.get(f"/repos/{repo}/pulls/{n}")
+        if not pr_obj:
+            return f"{repo}#{n}: not found"
+        ok, reason = is_eligible_pr(repo, pr_obj)
+        if not ok:
+            return f"{repo}#{n}: skipped ({reason})"
+        comments = gh.pages(f"/repos/{repo}/issues/{n}/comments")
+        status, _ = tasks_mod.classify(self.me, pr_obj, comments, self.builder, self.coordinator)
+        if status not in ("mine", "claimable"):
+            return f"{repo}#{n}: skipped ({status})"
+        head = pr_obj["head"]
+        head_sha = head["sha"]
+        head_ref = head["ref"]
+        state = load_local_state(self.state_file)
+        key = f"{repo}#{n}"
+        if state.get(key) == head_sha:
+            return f"{repo}#{n}: skipped (already attempted {head_sha[:7]})"
+        if self.dry:
+            return f"{repo}#{n}: would claim and run fix ({status}, {head_sha[:7]})"
+        if not self.runner:
+            return f"{repo}#{n}: skipped (AGENTOPS_FIX_RUNNER is not configured)"
+        if not self.claim_pr(gh, repo, n, lease_hours):
+            return f"{repo}#{n}: claim failed"
+        state[key] = head_sha
+        save_local_state(self.state_file, state)
+
+        autoland_c, review_c = extract_review_context(comments, self.coordinator, self.reviewers)
+        prompt = build_fix_prompt(repo, pr_obj, autoland_c, review_c)
+        mirror: Path | None = None
+        wt: Path | None = None
+        prompt_file: Path | None = None
+        try:
+            mirror, wt = self._prepare_worktree(repo, head_ref)
+            fd, ppath = tempfile.mkstemp(prefix="agentops-fix-prompt-", suffix=".md")
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(prompt)
+            prompt_file = Path(ppath)
+            env = dict(os.environ)
+            env.update({
+                "AGENTOPS_FIX_REPO": repo,
+                "AGENTOPS_FIX_PR": str(n),
+                "AGENTOPS_FIX_BRANCH": head_ref,
+                "AGENTOPS_FIX_HEAD_SHA": head_sha,
+                "AGENTOPS_FIX_PROMPT_FILE": str(prompt_file),
+            })
+            cmd = shlex.split(self.runner)
+            res = self.run_cmd(cmd, input=prompt, cwd=str(wt), env=env, timeout=self.timeout, capture_output=True, text=True)
+            if res.returncode != 0:
+                return f"{repo}#{n}: runner exited {res.returncode}"
+            refreshed = gh.get(f"/repos/{repo}/pulls/{n}") or {}
+            new_sha = ((refreshed.get("head") or {}).get("sha")) or head_sha
+            if new_sha != head_sha:
+                return f"{repo}#{n}: pushed fix {new_sha[:7]}"
+            return f"{repo}#{n}: runner finished without pushing a new commit"
+        except Exception as err:
+            return f"{repo}#{n}: worker error ({type(err).__name__})"
+        finally:
+            if prompt_file is not None:
+                try:
+                    prompt_file.unlink()
+                except OSError:
+                    pass
+            if mirror is not None and wt is not None:
+                self._cleanup_worktree(mirror, wt)
+
+    def run_once(self, *, repo: str = "", pr_num: int | None = None, max_prs: int = 1, lease_hours: float = 2.0) -> list[str]:
+        if not self.me:
+            raise SystemExit("set AGENTOPS_AGENT (for example codex@host) in the config")
+        if repo and pr_num is not None:
+            candidates = [(repo, pr_num)]
+        else:
+            candidates = self.discover_candidates()
+        results: list[str] = []
+        processed = 0
+        for r, n in candidates:
+            if processed >= max_prs:
+                break
+            msg = self.process_pr(r, n, lease_hours=lease_hours)
+            self.out(msg)
+            results.append(msg)
+            if not msg.endswith(")") or "would claim" in msg or "pushed fix" in msg or "runner" in msg:
+                processed += 1
+        return results
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Host- and agent-agnostic Builder fix-loop worker.")
+    parser.add_argument("--dry-run", action="store_true", help="Report eligible PRs without claiming or running")
+    parser.add_argument("--repo", default="", help="Target one repository (owner/repo)")
+    parser.add_argument("--pr", type=int, default=None, help="Target one PR number (requires --repo)")
+    parser.add_argument("--max-prs", type=int, default=1, help="Maximum PRs to act on per invocation (default: 1)")
+    parser.add_argument("--lease-hours", type=float, default=2.0, help="Claim lease duration in hours (default: 2.0)")
+    args = parser.parse_args(argv)
+    if bool(args.repo) != (args.pr is not None):
+        parser.error("--repo and --pr must be provided together")
+    if args.max_prs < 1:
+        parser.error("--max-prs must be positive")
+    cfg = al.load_config()
+    dry = args.dry_run or bool(os.environ.get("AGENTOPS_DRY_RUN"))
+    worker = FixWorker(cfg, dry=dry)
+    worker.run_once(repo=args.repo, pr_num=args.pr, max_prs=args.max_prs, lease_hours=args.lease_hours)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

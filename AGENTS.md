@@ -15,6 +15,7 @@ across the owner's repositories without migrating credentials. Read
 - `bin/agentops` — `doctor`, `gh` wrapper, `git-setup`.
 - `bin/agentops-autoland` — Coordinator evaluator run by the `Autoland` workflow.
 - `bin/agentops-tasks` — developer side of the fix loop (`agentops tasks`).
+- `bin/agentops-fix-worker` — host- and agent-agnostic Builder worker that claims and fixes `agent:needs-fix` PRs via `AGENTOPS_FIX_RUNNER`.
 - `bin/agentops-pr` — manual helpers to wait for checks or land a pull request.
 - `bin/agentops-executor` — send a task to an executor host, apply the returned patch.
 - `gates/allowlist.json` — reviewed private merge-gate versions the Coordinator may run.
