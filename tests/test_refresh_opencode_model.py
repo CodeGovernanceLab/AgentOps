@@ -5,9 +5,11 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 _loader = importlib.machinery.SourceFileLoader("refresh_model", str(ROOT / "bin/agentops-refresh-opencode-model"))
@@ -35,18 +37,37 @@ class RefreshOpenCodeModelTests(unittest.TestCase):
         model, usage = rm.select_best_deepseek_model(catalog)
         self.assertEqual(model, "deepseek-v4.1-pro")
         self.assertEqual(usage, 60.0)
-        self.assertTrue(rm.is_upgrade("deepseek-v4.1-pro", "deepseek-v4.1-flash"))
-        self.assertFalse(rm.is_upgrade("deepseek-v4.1-flash", "deepseek-v4.1-flash"))
+        self.assertTrue(rm.is_upgrade("deepseek-v4.1-pro", "deepseek-v4.1-flash", "builder"))
+        self.assertFalse(rm.is_upgrade("deepseek-v4.1-flash", "deepseek-v4.1-flash", "builder"))
 
-    def test_main_outputs_json_report(self):
-        catalog = [{"id": "deepseek-v4.1-flash", "go": {"monthly_usage": {"go": 100}}}]
+    def test_unified_all_roles_report_covers_review_builder_and_service(self):
+        catalog = [
+            {"id": "glm-5.3", "go": {"monthly_usage": {"go": 200}}},
+            {"id": "glm-5.4", "go": {"monthly_usage": {"go": 15}}},
+            {"id": "kimi-k3.1-pro", "go": {"monthly_usage": {"go": 60}}},
+            {"id": "deepseek-v4.1-flash", "go": {"monthly_usage": {"go": 100}}},
+            {"id": "deepseek-v4-pro", "go": {"monthly_usage": {"go": 15}}},
+        ]
+        env = {
+            "OPENCODE_MODEL": "deepseek-v4.1-flash",
+            "OPENCODE_REVIEW_MODEL": "glm-5.2",
+            "OPENCODE_CROSS_REVIEW_MODEL": "kimi-k3.1-pro",
+            "OPENCODE_SERVICE_MODEL": "glm-5.3",
+        }
         buf = io.StringIO()
-        with redirect_stdout(buf):
-            rc = rm.main(["--current", "deepseek-v4.1-flash"], fetch_fn=lambda _url: catalog)
+        with mock.patch.dict(os.environ, env, clear=False), redirect_stdout(buf):
+            rc = rm.main(["--role", "all"], fetch_fn=lambda _url: catalog)
         self.assertEqual(rc, 0)
         report = json.loads(buf.getvalue())
-        self.assertEqual(report["latest"], "deepseek-v4.1-flash")
-        self.assertFalse(report["changed"])
+        self.assertTrue(report["changed"])
+        self.assertEqual(report["roles"]["builder"]["latest"], "deepseek-v4.1-flash")
+        self.assertFalse(report["roles"]["builder"]["changed"])
+        self.assertEqual(report["roles"]["review_primary"]["latest"], "glm-5.3")
+        self.assertTrue(report["roles"]["review_primary"]["changed"])
+        self.assertEqual(report["roles"]["review_cross"]["latest"], "kimi-k3.1-pro")
+        self.assertFalse(report["roles"]["review_cross"]["changed"])
+        self.assertEqual(report["roles"]["service"]["latest"], "glm-5.3")
+        self.assertFalse(report["roles"]["service"]["changed"])
 
 
 if __name__ == "__main__":

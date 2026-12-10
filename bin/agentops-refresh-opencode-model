@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Check OpenCode Go catalog for newer cost-effective DeepSeek builder models.
+"""Unified OpenCode Go cost-effective model advisor across roles.
 
-Mirrors the AiPrReviewer monthly-allowance gate: excludes newly launched models
-without bulk-discount pools (default minimum ``go.monthly_usage.go >= 60`` USD)
-and recommends promotion only when a newer/stronger eligible DeepSeek model is
-available.
+Queries the public OpenCode Go catalog once and recommends the best eligible
+model per role under a shared bulk-discount monthly allowance gate (default
+``go.monthly_usage.go >= 60`` USD, excluding newly launched low-pool models):
+
+- ``review_primary``: flagship GLM (e.g. ``glm-5.3``) for Code Review primary
+- ``review_cross``: flagship Kimi (e.g. ``kimi-k3.1-pro``) for Code Review cross
+- ``builder``: flagship DeepSeek (e.g. ``deepseek-v4.1-flash``) for Builder autofix
+- ``service``: highest-allowance eligible flagship across families for AiService
 
 Usage:
-  agentops-refresh-opencode-model [--current <model-id>] [--min-monthly-usage 60]
+  agentops-refresh-opencode-model [--role builder|review_primary|review_cross|service|all]
+                                  [--current <model-id>] [--min-monthly-usage 60]
 """
 from __future__ import annotations
 
@@ -20,6 +25,10 @@ import urllib.request
 
 DEFAULT_CATALOG_URL = "https://opencode.ai/inference/go/v1/models"
 MIN_MONTHLY_USAGE = 60
+
+EXCLUDE_RE = re.compile(r"preview|beta|free|lite|mini|embedding|decision|contributor", re.I)
+GLM_RE = re.compile(r"^(?:opencode-go/)?glm-(\d+)(?:\.(\d+))?(?:\.(\d+))?$", re.I)
+KIMI_RE = re.compile(r"^(?:opencode-go/)?kimi-k(\d+)(?:\.(\d+))?(?:\.(\d+))?(-pro)?$", re.I)
 DEEPSEEK_RE = re.compile(
     r"^(?:opencode-go/)?deepseek-v(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-(pro|flash))?$",
     re.I,
@@ -27,18 +36,45 @@ DEEPSEEK_RE = re.compile(
 TIER_RANK = {"flash": 0, "": 1, "pro": 2}
 
 
+def _bare_id(model_id: str) -> str:
+    return re.sub(r"^opencode-go/", "", str(model_id or "").strip(), flags=re.I)
+
+
+def parse_glm_rank(model_id: str) -> tuple[int, int, int] | None:
+    text = str(model_id or "").strip()
+    if not text or EXCLUDE_RE.search(text) or re.search(r"flash", text, re.I):
+        return None
+    m = GLM_RE.match(text)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2) or 0), int(m.group(3) or 0))
+
+
+def parse_kimi_rank(model_id: str) -> tuple[int, int, int, int] | None:
+    text = str(model_id or "").strip()
+    if not text or EXCLUDE_RE.search(text) or re.search(r"flash", text, re.I):
+        return None
+    m = KIMI_RE.match(text)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2) or 0), int(m.group(3) or 0), 1 if m.group(4) else 0)
+
+
 def parse_deepseek_rank(model_id: str) -> tuple[int, int, int, int] | None:
     text = str(model_id or "").strip()
-    if not text or re.search(r"preview|beta|free|lite|mini|embedding", text, re.I):
+    if not text or EXCLUDE_RE.search(text):
         return None
     m = DEEPSEEK_RE.match(text)
     if not m:
         return None
-    major = int(m.group(1))
-    minor = int(m.group(2) or 0)
-    patch = int(m.group(3) or 0)
-    tier = TIER_RANK[(m.group(4) or "").lower()]
-    return (major, minor, patch, tier)
+    return (int(m.group(1)), int(m.group(2) or 0), int(m.group(3) or 0), TIER_RANK[(m.group(4) or "").lower()])
+
+
+ROLE_PARSERS = {
+    "review_primary": parse_glm_rank,
+    "review_cross": parse_kimi_rank,
+    "builder": parse_deepseek_rank,
+}
 
 
 def monthly_go_usage(entry) -> float | None:
@@ -48,29 +84,61 @@ def monthly_go_usage(entry) -> float | None:
     return float(val) if isinstance(val, (int, float)) else None
 
 
-def select_best_deepseek_model(entries: list, *, min_monthly_usage: float = MIN_MONTHLY_USAGE) -> tuple[str | None, float | None]:
+def select_best_for_role(
+    entries: list,
+    role: str,
+    *,
+    min_monthly_usage: float = MIN_MONTHLY_USAGE,
+) -> tuple[str | None, float | None]:
+    if role == "service":
+        # Pick the highest-allowance eligible flagship across GLM / DeepSeek / Kimi.
+        candidates: list[tuple[float, tuple, str]] = []
+        for sub_role in ("review_primary", "builder", "review_cross"):
+            mid, usage = select_best_for_role(entries, sub_role, min_monthly_usage=min_monthly_usage)
+            if mid:
+                rank = ROLE_PARSERS[sub_role](mid) or ()
+                candidates.append((usage if usage is not None else 0.0, rank, mid))
+        if not candidates:
+            return None, None
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return candidates[0][2], candidates[0][0]
+
+    parser = ROLE_PARSERS[role]
     best_id: str | None = None
-    best_rank: tuple[int, int, int, int] | None = None
+    best_rank = None
     best_usage: float | None = None
     for entry in entries:
         raw_id = entry if isinstance(entry, str) else str((entry or {}).get("id") or "")
-        rank = parse_deepseek_rank(raw_id)
+        rank = parser(raw_id)
         if rank is None:
             continue
         usage = monthly_go_usage(entry)
         if usage is not None and usage < min_monthly_usage:
             continue
-        bare = re.sub(r"^opencode-go/", "", raw_id.strip(), flags=re.I)
+        bare = _bare_id(raw_id)
         if best_rank is None or rank > best_rank:
             best_id, best_rank, best_usage = bare, rank, usage
     return best_id, best_usage
 
 
-def is_upgrade(candidate: str, current: str) -> bool:
-    cand_rank = parse_deepseek_rank(candidate)
+def select_best_deepseek_model(entries: list, *, min_monthly_usage: float = MIN_MONTHLY_USAGE) -> tuple[str | None, float | None]:
+    return select_best_for_role(entries, "builder", min_monthly_usage=min_monthly_usage)
+
+
+def is_upgrade(candidate: str, current: str, role: str = "builder") -> bool:
+    if not candidate:
+        return False
+    cur_bare = _bare_id(current)
+    cand_bare = _bare_id(candidate)
+    if not cur_bare:
+        return False
+    if role == "service":
+        return cand_bare.lower() != cur_bare.lower()
+    parser = ROLE_PARSERS[role]
+    cand_rank = parser(cand_bare)
     if cand_rank is None:
         return False
-    cur_rank = parse_deepseek_rank(current)
+    cur_rank = parser(cur_bare)
     if cur_rank is None:
         return True
     return cand_rank > cur_rank
@@ -85,20 +153,64 @@ def fetch_catalog(url: str = DEFAULT_CATALOG_URL) -> list:
     raise RuntimeError("unexpected OpenCode Go catalog schema")
 
 
+def evaluate_all_roles(
+    entries: list,
+    currents: dict[str, str],
+    *,
+    min_monthly_usage: float = MIN_MONTHLY_USAGE,
+) -> dict:
+    roles_out = {}
+    any_changed = False
+    for role in ("builder", "review_primary", "review_cross", "service"):
+        latest, usage = select_best_for_role(entries, role, min_monthly_usage=min_monthly_usage)
+        current = _bare_id(currents.get(role, ""))
+        changed = bool(latest and current and is_upgrade(latest, current, role))
+        if changed:
+            any_changed = True
+        roles_out[role] = {
+            "current": current,
+            "latest": latest,
+            "monthly_usage_usd": usage,
+            "changed": changed,
+        }
+    return {
+        "min_monthly_usage_usd": min_monthly_usage,
+        "changed": any_changed,
+        "roles": roles_out,
+    }
+
+
 def main(argv: list[str], *, fetch_fn=fetch_catalog) -> int:
-    parser = argparse.ArgumentParser(description="Check OpenCode Go catalog for newer eligible DeepSeek models.")
-    parser.add_argument("--current", default=os.environ.get("OPENCODE_MODEL", ""), help="Currently configured OPENCODE_MODEL")
+    parser = argparse.ArgumentParser(description="Unified OpenCode Go cost-effective model advisor.")
+    parser.add_argument(
+        "--role",
+        choices=("builder", "review_primary", "review_cross", "service", "all"),
+        default="builder",
+        help="Role to evaluate (default: builder; 'all' evaluates all roles)",
+    )
+    parser.add_argument("--current", default=os.environ.get("OPENCODE_MODEL", ""), help="Current model for single-role mode")
     parser.add_argument("--catalog-url", default=DEFAULT_CATALOG_URL, help="OpenCode Go models catalog URL")
     parser.add_argument("--min-monthly-usage", type=float, default=MIN_MONTHLY_USAGE, help="Minimum Go monthly USD pool")
     args = parser.parse_args(argv)
     entries = fetch_fn(args.catalog_url)
-    latest, usage = select_best_deepseek_model(entries, min_monthly_usage=args.min_monthly_usage)
+    if args.role == "all":
+        currents = {
+            "builder": os.environ.get("OPENCODE_MODEL", ""),
+            "review_primary": os.environ.get("OPENCODE_REVIEW_MODEL", ""),
+            "review_cross": os.environ.get("OPENCODE_CROSS_REVIEW_MODEL", ""),
+            "service": os.environ.get("OPENCODE_SERVICE_MODEL", ""),
+        }
+        report = evaluate_all_roles(entries, currents, min_monthly_usage=args.min_monthly_usage)
+        print(json.dumps(report, indent=2))
+        return 0
+    latest, usage = select_best_for_role(entries, args.role, min_monthly_usage=args.min_monthly_usage)
     if not latest:
-        print("No eligible DeepSeek model found in OpenCode Go catalog", file=sys.stderr)
+        print(f"No eligible model found for role {args.role} in OpenCode Go catalog", file=sys.stderr)
         return 1
-    current = re.sub(r"^opencode-go/", "", args.current.strip(), flags=re.I)
-    changed = is_upgrade(latest, current)
+    current = _bare_id(args.current)
+    changed = bool(current and is_upgrade(latest, current, args.role))
     report = {
+        "role": args.role,
         "current": current,
         "latest": latest,
         "monthly_usage_usd": usage,

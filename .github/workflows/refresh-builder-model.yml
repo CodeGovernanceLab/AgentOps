@@ -1,8 +1,9 @@
-name: Refresh OpenCode Builder Model
+name: Refresh OpenCode Go Models
 
-# Weekly check of OpenCode Go's DeepSeek catalog with the same >= $60/mo
-# bulk-discount pool gate used by AiPrReviewer. Opens a deduplicated
-# needs-human issue when a newer eligible model is available; never auto-promotes.
+# Weekly unified check of OpenCode Go's catalog across all roles (builder,
+# review_primary, review_cross, service) using the >= $60/mo bulk-discount pool
+# gate. Opens one deduplicated needs-human issue when any configured role has a
+# newer cost-effective model; never auto-promotes.
 on:
   schedule:
     - cron: "37 4 * * 1"
@@ -18,42 +19,54 @@ concurrency:
 
 jobs:
   refresh:
-    name: Check OpenCode Go DeepSeek model
+    name: Check OpenCode Go models across roles
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: builder
     env:
       OPENCODE_MODEL: ${{ vars.OPENCODE_MODEL }}
+      OPENCODE_REVIEW_MODEL: ${{ vars.OPENCODE_REVIEW_MODEL }}
+      OPENCODE_CROSS_REVIEW_MODEL: ${{ vars.OPENCODE_CROSS_REVIEW_MODEL }}
+      OPENCODE_SERVICE_MODEL: ${{ vars.OPENCODE_SERVICE_MODEL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check latest eligible DeepSeek model
+      - name: Check latest eligible OpenCode Go models
         id: check
         run: |
           set -euo pipefail
-          python3 bin/agentops-refresh-opencode-model --current "$OPENCODE_MODEL" > "$RUNNER_TEMP/report.json"
+          python3 bin/agentops-refresh-opencode-model --role all > "$RUNNER_TEMP/report.json"
           cat "$RUNNER_TEMP/report.json"
-          python3 - "$RUNNER_TEMP/report.json" >> "$GITHUB_OUTPUT" <<'PY'
+          python3 - "$RUNNER_TEMP/report.json" "$RUNNER_TEMP/summary.md" >> "$GITHUB_OUTPUT" <<'PY'
           import json, sys
           r = json.load(open(sys.argv[1], encoding="utf-8"))
-          print(f"changed={'true' if r.get('changed') else 'false'}")
-          print(f"latest={r.get('latest') or ''}")
-          print(f"usage={r.get('monthly_usage_usd') or ''}")
+          changed_roles = [
+              (role, info)
+              for role, info in (r.get("roles") or {}).items()
+              if info.get("changed")
+          ]
+          print(f"changed={'true' if changed_roles else 'false'}")
+          lines = ["Unified OpenCode Go catalog check detected newer cost-effective model(s) (>= $60/mo pool):", ""]
+          for role, info in changed_roles:
+              lines.append(
+                  f"- `{role}`: `{info['current']}` -> `{info['latest']}` "
+                  f"(Go pool: ${info.get('monthly_usage_usd')}/mo)"
+              )
+          lines.append("")
+          lines.append("Cost & quota gate (manual review required): verify quota efficiency before updating the target environment/repo variable.")
+          open(sys.argv[2], "w", encoding="utf-8").write("\n".join(lines) + "\n")
           PY
-      - name: Open tracking issue when a newer eligible DeepSeek model is available
+      - name: Open tracking issue when any role has an eligible upgrade
         if: steps.check.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          LATEST: ${{ steps.check.outputs.latest }}
-          USAGE: ${{ steps.check.outputs.usage }}
         run: |
           set -euo pipefail
-          TITLE="chore(builder): update OPENCODE_MODEL to ${LATEST}"
+          TITLE="chore(opencode): review newer OpenCode Go role models"
           EXISTING=$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "\"${TITLE}\" in:title" --json number --jq 'length')
           if [ "$EXISTING" = "0" ]; then
-            BODY="Automated OpenCode Go catalog check detected a newer cost-effective DeepSeek model for Builder autofix: \`${LATEST}\` (Go monthly allowance: \$${USAGE}/mo).\n\n**Cost & quota gate (manual review required):** verify quota efficiency, then update the \`builder\` environment variable:\n\n\`\`\`bash\ngh variable set OPENCODE_MODEL --env builder -R ${GITHUB_REPOSITORY} --body \"${LATEST}\"\n\`\`\`"
-            gh issue create --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --label "needs-human" --body "$(printf '%b' "$BODY")" || \
-              gh issue create --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --body "$(printf '%b' "$BODY")"
+            gh issue create --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --label "needs-human" --body-file "$RUNNER_TEMP/summary.md" || \
+              gh issue create --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --body-file "$RUNNER_TEMP/summary.md"
           fi
