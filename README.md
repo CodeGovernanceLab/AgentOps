@@ -42,7 +42,7 @@ agentops tasks                                   # PRs waiting for a fix by an a
 ## Scheduled workflow watchdog
 
 A scheduled-workflow retry/recovery watchdog lives in `watchdog/` and is available as
-`bin/agentops-watchdog`. It is migrated from the retired ActionsReliabilityController;
+`bin/agentops-watchdog`. It is migrated from a retired private controller;
 see [docs/watchdog.md](docs/watchdog.md).
 
 ## Contributing

@@ -72,7 +72,11 @@ class IncidentManager:
         error: object = "",
         issue_number: int | None = None,
     ) -> None:
-        run_id = int(run["id"])
+        raw_run_id = run.get("id")
+        if not isinstance(raw_run_id, int) or isinstance(raw_run_id, bool):
+            self.emit("incident_record_failed", kind=kind, error="run id is missing or invalid")
+            return
+        run_id = raw_run_id
         if self.dry_run:
             self.emit(
                 "incident_would_open",

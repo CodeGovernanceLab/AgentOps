@@ -450,7 +450,7 @@ class WatchdogTests(unittest.TestCase):
 class ConfigurationTests(unittest.TestCase):
     def test_example_config_has_unique_explicit_targets(self) -> None:
         root = Path(__file__).resolve().parents[1]
-        config = load_config(root / "conf/workflows.json")
+        config = load_config(root / "conf/workflows.example.json")
         keys = {(target.repository, target.workflow) for target in config.workflows}
 
         self.assertEqual(1, len(config.workflows))

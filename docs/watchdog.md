@@ -24,7 +24,7 @@ one retry when an infrastructure failure prevented the scheduled run from starti
 - The tool never reads raw job logs, runner labels, environment variables, or
   repository secrets; incident metadata is redacted.
 - It only acts on repositories/workflows explicitly listed in
-  `watchdog/conf/workflows.json`; unknown workflows are skipped.
+  `watchdog/conf/workflows.example.json`; unknown workflows are skipped.
 - A started business step prevents retry. A second failure or uncertain API
   response escalates to an issue instead of retrying again.
 - `recovery-policies.json` ships empty; recovery stays disabled until an operator

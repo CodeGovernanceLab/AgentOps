@@ -528,7 +528,7 @@ class AutoRecoveryManager:
             self._escalate(record, "source_run_attempt_invalid")
             return
         if isinstance(source_attempt, int) and source_attempt > record_attempt:
-            self._update(record, phase="rerun_requested", rerun_inferred_at=self.now().isoformat())
+            self._update(record, phase="rerun_requested", rerun_inferred_at=self.now().astimezone(UTC).isoformat())
             return
         try:
             source_age = self.now().astimezone(UTC) - _parse_time(

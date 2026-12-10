@@ -188,7 +188,7 @@ class RecoveryProofTests(unittest.TestCase):
         # The example maintenance route is retired, so the shipped
         # policy list must stay empty; otherwise the watchdog would dispatch a
         # maintenance workflow that no longer exists.
-        production = load_recovery_policies(ROOT / "conf" / "recovery-policies.json")
+        production = load_recovery_policies(ROOT / "conf" / "recovery-policies.example.json")
 
         self.assertEqual((), production)
 

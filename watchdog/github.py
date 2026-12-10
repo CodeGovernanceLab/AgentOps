@@ -193,7 +193,7 @@ class GitHubClient:
             if not isinstance(issues, list):
                 raise GitHubError(f"issue response is invalid for {repository}")
             for issue in issues:
-                if isinstance(issue, dict) and marker in str(issue.get("body") or ""):
+                if isinstance(issue, dict) and "pull_request" not in issue and marker in str(issue.get("body") or ""):
                     number = issue.get("number")
                     if isinstance(number, int):
                         return number, False

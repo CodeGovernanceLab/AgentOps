@@ -224,7 +224,7 @@ def evaluate_diagnostic_run(
 def evaluate_jobs(payload: dict[str, Any]) -> Decision:
     jobs = payload.get("jobs")
     total_count = payload.get("total_count")
-    if not isinstance(jobs, list) or not isinstance(total_count, int):
+    if not isinstance(jobs, list) or not isinstance(total_count, int) or isinstance(total_count, bool):
         return Decision(False, "invalid_jobs_payload")
     if total_count != len(jobs):
         return Decision(False, "incomplete_jobs_payload")
@@ -386,7 +386,7 @@ class Watchdog:
                 "外部巡检随后成功请求了安全重跑，自动关闭此运维告警。",
             )
         except GitHubError as exc:
-            emit("alert_close_failed", run_id=int(key), error=str(exc))
+            emit("alert_close_failed", run_id=int(key), error=redact_text(exc, maximum=1200))
             return
         handled.pop("alert_close_pending", None)
         self._save()
@@ -537,7 +537,7 @@ class Watchdog:
                 repository=target.repository,
                 workflow=target.workflow,
                 run_id=run_id_value,
-                error=str(exc),
+                error=redact_text(exc, maximum=1200),
             )
             self._record_failure(target, run, jobs, exc)
             return False
@@ -563,7 +563,7 @@ class Watchdog:
                     "target_error",
                     repository=target.repository,
                     workflow=target.workflow,
-                    error=str(exc),
+                    error=redact_text(exc, maximum=1200),
                 )
             else:
                 failures += 0 if ok else 1
@@ -588,7 +588,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--recovery-policies",
         type=Path,
-        default=root / "conf" / "recovery-policies.json",
+        default=None,
+        help="Optional recovery policy JSON; recovery stays disabled when omitted",
     )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--gh-path", default="gh")
@@ -599,7 +600,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     try:
         config = load_config(args.config)
-        recovery_policies = load_recovery_policies(args.recovery_policies)
+        recovery_policies = load_recovery_policies(args.recovery_policies) if args.recovery_policies else ()
         if not args.dry_run:
             args.lock.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with (nullcontext() if args.dry_run else args.lock.open("a+", encoding="utf-8")) as lock_handle:
@@ -620,7 +621,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return watchdog.run()
     except (WatchdogError, GitHubError, AutoRecoveryError, IncidentStoreError) as exc:
-        emit("fatal_error", error=str(exc))
+        emit("fatal_error", error=redact_text(exc, maximum=1200))
         return 2
 
 
