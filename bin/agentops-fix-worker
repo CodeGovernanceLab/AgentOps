@@ -2,13 +2,10 @@
 """Host- and agent-agnostic Builder fix-loop worker.
 
 Polls open PRs labelled ``agent:needs-fix`` across ``AGENTOPS_OWNERS``, claims
-an eligible PR (``mine`` or ``claimable``), checks out its branch in an
-isolated git worktree, and feeds the Autoland blockers and latest AI review
-findings to any configured local CLI runner (``AGENTOPS_FIX_RUNNER``).
-
-Intended to run once per invocation from cron, launchd, systemd timer, or
-manually on any development host (VPS, workstation, mini) without requiring a
-public inbound webhook endpoint or coupling to a specific AI coding agent.
+an eligible PR (``mine`` or ``claimable``) with a deterministic claim-winner
+check, verifies the exact PR ``head_sha`` in an isolated git worktree, and
+feeds Autoland blockers plus trusted AI review findings to any configured
+local CLI runner (``AGENTOPS_FIX_RUNNER``).
 
 Usage:
   agentops-fix-worker [--dry-run] [--max-prs N] [--lease-hours H]
@@ -48,6 +45,7 @@ tasks_mod = _load_module("agentops_tasks", HERE / "agentops-tasks")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SAFE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 AI_RECEIPT_MARK = "ai-review-receipt:v1"
+AI_RECEIPT_RE = re.compile(r"<!--\s*ai-review-receipt:v1\s*(\{.*?\})\s*-->", re.S)
 
 
 def safe_ref(ref: str) -> bool:
@@ -58,44 +56,82 @@ def repo_slug(repo: str) -> str:
     return repo.replace("/", "__")
 
 
-def load_local_state(path: Path) -> dict:
-    if not path.is_file():
-        return {}
+def parse_claim_comment(comment: dict, builder: str) -> dict | None:
+    body = comment.get("body") or ""
+    if not al.is_bot(comment.get("user") or {}, builder) or not body.startswith(tasks_mod.CLAIM_MARK):
+        return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+        claim = json.loads(body[len(tasks_mod.CLAIM_MARK):body.index(" -->")])
+        if not isinstance(claim, dict):
+            return None
+        str(claim["agent"])
+        al.parse_iso(claim["until"])
+        return claim
+    except (ValueError, KeyError, TypeError):
+        return None
 
 
-def save_local_state(path: Path, state: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".state-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(state, fh, indent=2, sort_keys=True)
-            fh.write("\n")
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+def head_claim_attempts(comments: list[dict], builder: str, head_sha: str) -> tuple[int, bool]:
+    """Return (attempt_count_for_head, has_active_claim_for_head)."""
+    short = head_sha[:12]
+    count = 0
+    active = False
+    current = al.now()
+    for c in comments:
+        claim = parse_claim_comment(c, builder)
+        if not claim:
+            continue
+        if claim.get("head") == short:
+            count += 1
+            if al.parse_iso(claim["until"]) > current:
+                active = True
+    return count, active
 
 
-def extract_review_context(comments: list[dict], coordinator: str, reviewers: set[str]) -> tuple[str, str]:
-    """Return (latest_autoland_comment, latest_ai_review_comment)."""
+def won_claim_race(comments: list[dict], builder: str, my_comment_id: int) -> bool:
+    """Deterministic tie-breaker: lowest comment ID among active Builder claims wins."""
+    current = al.now()
+    active_ids: list[int] = []
+    for c in comments:
+        claim = parse_claim_comment(c, builder)
+        if claim and al.parse_iso(claim["until"]) > current and isinstance(c.get("id"), int):
+            active_ids.append(c["id"])
+    return bool(active_ids) and min(active_ids) == my_comment_id
+
+
+def extract_review_context(
+    comments: list[dict],
+    coordinator: str,
+    reviewers: set[str],
+    head_sha: str = "",
+) -> tuple[str, str]:
+    """Return (latest_autoland_comment, latest_trusted_ai_review_comment).
+
+    Fails closed for AI review comments: requires a configured reviewer bot
+    slug (normalized via ``al.norm_login``) and matching ``commit_sha`` when
+    ``head_sha`` is provided.
+    """
     autoland_body = ""
     review_body = ""
+    normalized_reviewers = {al.norm_login(r) for r in reviewers if r.strip()}
     for c in reversed(comments):
         body = c.get("body") or ""
         user = c.get("user") or {}
         if not autoland_body and al.is_bot(user, coordinator) and body.startswith(al.STATE_MARK):
             autoland_body = body
-        if not review_body and AI_RECEIPT_MARK in body:
-            login = (user.get("login") or "").strip()
-            if not reviewers or login in reviewers:
+        if not review_body and normalized_reviewers and AI_RECEIPT_MARK in body:
+            if any(al.is_bot(user, slug) for slug in normalized_reviewers):
+                if head_sha:
+                    m = AI_RECEIPT_RE.search(body)
+                    if not m:
+                        continue
+                    try:
+                        receipt = json.loads(m.group(1))
+                        csha = ((receipt.get("review") or {}).get("commit_sha")) or ""
+                    except (ValueError, AttributeError):
+                        continue
+                    if not csha or not head_sha.startswith(csha[:12]):
+                        continue
                 review_body = body
         if autoland_body and review_body:
             break
@@ -163,32 +199,32 @@ class FixWorker:
         client=al.GitHub,
         dry: bool = False,
         out=print,
+        err_out=None,
         run_cmd=subprocess.run,
-        state_file: Path | None = None,
     ):
         self.cfg = cfg
         self.token_fn = token_fn
         self.client = client
         self.dry = dry
         self.out = out
+        self.err_out = err_out or (lambda msg: print(msg, file=sys.stderr))
         self.run_cmd = run_cmd
         self.me = (cfg.get("AGENTOPS_AGENT") or "").strip()
         self.owners = (cfg.get("AGENTOPS_OWNERS") or "").split()
         self.builder = al.norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN") or "cgl-agent-builder")
         self.coordinator = al.norm_login(cfg.get("AGENTOPS_COORDINATOR_LOGIN") or "cgl-agent-coordinator")
         self.authors = (cfg.get("AGENTOPS_AUTHORS") or "").split() or [f"{self.builder}[bot]"]
-        self.reviewers = set((cfg.get("AGENTOPS_REVIEWER_LOGINS") or "").split())
+        self.reviewers = {al.norm_login(r) for r in (cfg.get("AGENTOPS_REVIEWER_LOGINS") or "").split() if r.strip()}
         self.runner = (cfg.get("AGENTOPS_FIX_RUNNER") or "").strip()
         self.agent_dir = Path(os.path.expanduser(cfg.get("AGENTOPS_AGENT_DIR") or "~/agent-work"))
         try:
             self.timeout = max(30, int(float(cfg.get("AGENTOPS_FIX_TIMEOUT") or 1200)))
         except ValueError:
             self.timeout = 1200
-        if state_file is not None:
-            self.state_file = state_file
-        else:
-            state_dir = Path(os.path.expanduser(cfg.get("AGENTOPS_FIX_STATE_DIR") or "~/.local/state/agentops-fix-worker"))
-            self.state_file = state_dir / "state.json"
+        try:
+            self.max_attempts_per_head = max(1, int(cfg.get("AGENTOPS_FIX_MAX_ATTEMPTS") or 2))
+        except ValueError:
+            self.max_attempts_per_head = 2
         self.gh: dict[str, object] = {}
 
     def api(self, owner: str):
@@ -218,14 +254,20 @@ class FixWorker:
                         found.append(pair)
         return found
 
-    def claim_pr(self, gh, repo: str, n: int, lease_hours: float) -> bool:
+    def claim_pr(self, gh, repo: str, n: int, head_sha: str, lease_hours: float) -> tuple[bool, str]:
         hours = min(max(float(lease_hours), 0.5), 24.0)
         until = al.iso(al.now() + timedelta(hours=hours))
-        body = f'{tasks_mod.CLAIM_MARK}{json.dumps({"agent": self.me, "until": until})} -->\nClaimed by `{self.me}` until {until}.'
-        status, _ = gh.call("POST", f"/repos/{repo}/issues/{n}/comments", {"body": body})
-        return status == 201
+        payload = {"agent": self.me, "until": until, "head": head_sha[:12]}
+        body = f"{tasks_mod.CLAIM_MARK}{json.dumps(payload, sort_keys=True)} -->\nClaimed by `{self.me}` for `{head_sha[:7]}` until {until}."
+        status, data = gh.call("POST", f"/repos/{repo}/issues/{n}/comments", {"body": body})
+        if status != 201 or not isinstance(data, dict) or not isinstance(data.get("id"), int):
+            return False, f"claim failed (HTTP {status})"
+        fresh_comments = gh.pages(f"/repos/{repo}/issues/{n}/comments")
+        if not won_claim_race(fresh_comments, self.builder, data["id"]):
+            return False, "lost claim race"
+        return True, "ok"
 
-    def _prepare_worktree(self, repo: str, head_ref: str) -> tuple[Path, Path]:
+    def _prepare_worktree(self, repo: str, head_ref: str, head_sha: str) -> tuple[Path, Path]:
         self.agent_dir.mkdir(parents=True, exist_ok=True)
         mirror = self.agent_dir / repo_slug(repo)
         if not (mirror / ".git").exists():
@@ -233,12 +275,21 @@ class FixWorker:
             res = self.run_cmd(["git", "clone", clone_url, str(mirror)], capture_output=True, text=True)
             if res.returncode != 0:
                 raise RuntimeError(f"git clone failed ({res.returncode})")
-        fetch = self.run_cmd(["git", "-C", str(mirror), "fetch", "origin", head_ref], capture_output=True, text=True)
+        refspec = f"+refs/heads/{head_ref}:refs/remotes/origin/{head_ref}"
+        fetch = self.run_cmd(["git", "-C", str(mirror), "fetch", "origin", refspec], capture_output=True, text=True)
         if fetch.returncode != 0:
             raise RuntimeError(f"git fetch failed ({fetch.returncode})")
+        rev = self.run_cmd(
+            ["git", "-C", str(mirror), "rev-parse", f"refs/remotes/origin/{head_ref}"],
+            capture_output=True,
+            text=True,
+        )
+        fetched_sha = (rev.stdout or "").strip()
+        if rev.returncode != 0 or fetched_sha != head_sha:
+            raise RuntimeError(f"head sha mismatch (expected {head_sha[:12]}, got {fetched_sha[:12] or 'none'})")
         wt = Path(tempfile.mkdtemp(prefix=f"agentops-fix-{repo_slug(repo)}-"))
         add = self.run_cmd(
-            ["git", "-C", str(mirror), "worktree", "add", "-B", head_ref, str(wt), f"origin/{head_ref}"],
+            ["git", "-C", str(mirror), "worktree", "add", "-B", head_ref, str(wt), head_sha],
             capture_output=True,
             text=True,
         )
@@ -251,46 +302,47 @@ class FixWorker:
         self.run_cmd(["git", "-C", str(mirror), "worktree", "remove", "--force", str(wt)], capture_output=True, text=True)
         shutil.rmtree(wt, ignore_errors=True)
 
-    def process_pr(self, repo: str, n: int, *, lease_hours: float = 2.0) -> str:
+    def process_pr(self, repo: str, n: int, *, lease_hours: float = 2.0) -> tuple[str, str]:
+        """Return (outcome, message) where outcome is one of 'skipped', 'acted', 'error'."""
         if not REPO_RE.match(repo):
-            return f"{repo}#{n}: invalid repo"
+            return "error", f"{repo}#{n}: invalid repo"
         owner = repo.split("/")[0]
         gh = self.api(owner)
         if gh is None:
-            return f"{repo}#{n}: no builder token"
+            return "error", f"{repo}#{n}: no builder token"
         pr_obj = gh.get(f"/repos/{repo}/pulls/{n}")
         if not pr_obj:
-            return f"{repo}#{n}: not found"
+            return "skipped", f"{repo}#{n}: not found"
         ok, reason = is_eligible_pr(repo, pr_obj)
         if not ok:
-            return f"{repo}#{n}: skipped ({reason})"
+            return "skipped", f"{repo}#{n}: skipped ({reason})"
         comments = gh.pages(f"/repos/{repo}/issues/{n}/comments")
         status, _ = tasks_mod.classify(self.me, pr_obj, comments, self.builder, self.coordinator)
         if status not in ("mine", "claimable"):
-            return f"{repo}#{n}: skipped ({status})"
+            return "skipped", f"{repo}#{n}: skipped ({status})"
         head = pr_obj["head"]
         head_sha = head["sha"]
         head_ref = head["ref"]
-        state = load_local_state(self.state_file)
-        key = f"{repo}#{n}"
-        if state.get(key) == head_sha:
-            return f"{repo}#{n}: skipped (already attempted {head_sha[:7]})"
+        attempts, active_for_head = head_claim_attempts(comments, self.builder, head_sha)
+        if active_for_head:
+            return "skipped", f"{repo}#{n}: skipped (active claim on {head_sha[:7]})"
+        if attempts >= self.max_attempts_per_head:
+            return "skipped", f"{repo}#{n}: skipped (max {self.max_attempts_per_head} attempts reached for {head_sha[:7]})"
         if self.dry:
-            return f"{repo}#{n}: would claim and run fix ({status}, {head_sha[:7]})"
+            return "acted", f"{repo}#{n}: would claim and run fix ({status}, {head_sha[:7]})"
         if not self.runner:
-            return f"{repo}#{n}: skipped (AGENTOPS_FIX_RUNNER is not configured)"
-        if not self.claim_pr(gh, repo, n, lease_hours):
-            return f"{repo}#{n}: claim failed"
-        state[key] = head_sha
-        save_local_state(self.state_file, state)
+            return "skipped", f"{repo}#{n}: skipped (AGENTOPS_FIX_RUNNER is not configured)"
+        claimed, claim_reason = self.claim_pr(gh, repo, n, head_sha, lease_hours)
+        if not claimed:
+            return "skipped", f"{repo}#{n}: {claim_reason}"
 
-        autoland_c, review_c = extract_review_context(comments, self.coordinator, self.reviewers)
+        autoland_c, review_c = extract_review_context(comments, self.coordinator, self.reviewers, head_sha=head_sha)
         prompt = build_fix_prompt(repo, pr_obj, autoland_c, review_c)
         mirror: Path | None = None
         wt: Path | None = None
         prompt_file: Path | None = None
         try:
-            mirror, wt = self._prepare_worktree(repo, head_ref)
+            mirror, wt = self._prepare_worktree(repo, head_ref, head_sha)
             fd, ppath = tempfile.mkstemp(prefix="agentops-fix-prompt-", suffix=".md")
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(prompt)
@@ -306,14 +358,17 @@ class FixWorker:
             cmd = shlex.split(self.runner)
             res = self.run_cmd(cmd, input=prompt, cwd=str(wt), env=env, timeout=self.timeout, capture_output=True, text=True)
             if res.returncode != 0:
-                return f"{repo}#{n}: runner exited {res.returncode}"
+                tail = ((res.stderr or res.stdout or "").strip().splitlines() or [""])[-1][:200]
+                self.err_out(f"{repo}#{n}: runner exited {res.returncode}: {tail}")
+                return "error", f"{repo}#{n}: runner exited {res.returncode}"
             refreshed = gh.get(f"/repos/{repo}/pulls/{n}") or {}
             new_sha = ((refreshed.get("head") or {}).get("sha")) or head_sha
             if new_sha != head_sha:
-                return f"{repo}#{n}: pushed fix {new_sha[:7]}"
-            return f"{repo}#{n}: runner finished without pushing a new commit"
+                return "acted", f"{repo}#{n}: pushed fix {new_sha[:7]}"
+            return "acted", f"{repo}#{n}: runner finished without pushing a new commit"
         except Exception as err:
-            return f"{repo}#{n}: worker error ({type(err).__name__})"
+            self.err_out(f"{repo}#{n}: worker error ({type(err).__name__}): {err}")
+            return "error", f"{repo}#{n}: worker error ({type(err).__name__})"
         finally:
             if prompt_file is not None:
                 try:
@@ -323,23 +378,23 @@ class FixWorker:
             if mirror is not None and wt is not None:
                 self._cleanup_worktree(mirror, wt)
 
-    def run_once(self, *, repo: str = "", pr_num: int | None = None, max_prs: int = 1, lease_hours: float = 2.0) -> list[str]:
+    def run_once(self, *, repo: str = "", pr_num: int | None = None, max_prs: int = 1, lease_hours: float = 2.0) -> list[tuple[str, str]]:
         if not self.me:
             raise SystemExit("set AGENTOPS_AGENT (for example codex@host) in the config")
         if repo and pr_num is not None:
             candidates = [(repo, pr_num)]
         else:
             candidates = self.discover_candidates()
-        results: list[str] = []
-        processed = 0
+        results: list[tuple[str, str]] = []
+        acted = 0
         for r, n in candidates:
-            if processed >= max_prs:
+            if acted >= max_prs:
                 break
-            msg = self.process_pr(r, n, lease_hours=lease_hours)
+            outcome, msg = self.process_pr(r, n, lease_hours=lease_hours)
             self.out(msg)
-            results.append(msg)
-            if not msg.endswith(")") or "would claim" in msg or "pushed fix" in msg or "runner" in msg:
-                processed += 1
+            results.append((outcome, msg))
+            if outcome in ("acted", "error"):
+                acted += 1
         return results
 
 
@@ -358,7 +413,9 @@ def main(argv: list[str]) -> int:
     cfg = al.load_config()
     dry = args.dry_run or bool(os.environ.get("AGENTOPS_DRY_RUN"))
     worker = FixWorker(cfg, dry=dry)
-    worker.run_once(repo=args.repo, pr_num=args.pr, max_prs=args.max_prs, lease_hours=args.lease_hours)
+    results = worker.run_once(repo=args.repo, pr_num=args.pr, max_prs=args.max_prs, lease_hours=args.lease_hours)
+    if results and all(outcome == "error" for outcome, _ in results):
+        return 1
     return 0
 
 
