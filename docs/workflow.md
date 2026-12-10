@@ -50,6 +50,13 @@ GitHub: CI checks + AI review (per-account reviewer Apps)
   so any external bot, queue, or Builder runner can wake up asynchronously. Consumers
   should deduplicate on `(head_sha, fingerprint)`. Delivery is fail-open and never
   blocks labeling or state updates.
+- Unattended Builder fix loop (host- and agent-agnostic): any development host
+  (VPS, workstation, mini) can run `bin/agentops-fix-worker` on a timer with
+  `AGENTOPS_FIX_RUNNER` set to any local coding CLI. It polls `agent:needs-fix`,
+  claims one eligible PR via `agentops-claim`, checks out the branch in an isolated
+  worktree, feeds the blockers/review findings to the configured runner, and hands
+  the new commit back to Autoland. The owner is only notified when Autoland
+  escalates to `needs-human`.
 
 ## When a pull request does not merge
 
