@@ -45,9 +45,13 @@ def incident_record() -> dict[str, object]:
 class RedactionTests(unittest.TestCase):
     def test_secret_patterns_and_markdown_controls_are_removed(self) -> None:
         text = "token=github_pat_abcdefghijklmnopqrstuvwxyz123456 @ops <!-- hidden -->"
+        quoted = '{"api_key": "sk-quoted-secret", "status": "bad"}'
+        spaced = "api_key sk-spaced-secret"
 
         self.assertNotIn("github_pat_", redact_text(text))
         rendered = markdown_text(text)
+        self.assertNotIn("sk-quoted-secret", redact_text(quoted))
+        self.assertNotIn("sk-spaced-secret", redact_text(spaced))
         self.assertNotIn("<!--", rendered)
         self.assertNotIn("@ops", rendered)
 

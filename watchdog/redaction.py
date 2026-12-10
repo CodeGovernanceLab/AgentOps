@@ -15,7 +15,8 @@ import re
 _SECRET_PATTERNS = (
     re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}"),
-    re.compile(r"(?i)\b(?:token|secret|password|api[_-]?key)\s*[:=]\s*[^\s,;]+"),
+    re.compile(r"""(?ix)\b(?:token|secret|password|api[_-]?key)\b["']?\s*[:=]\s*["']?[^\s,;}"']+"""),
+    re.compile(r"(?i)\b(?:token|secret|password|api[_-]?key)\s+[^\s,;]+"),
     re.compile(
         r"-----BEGIN [^-]*(?:PRIVATE KEY|CERTIFICATE)-----.*?"
         r"-----END [^-]*(?:PRIVATE KEY|CERTIFICATE)-----",
