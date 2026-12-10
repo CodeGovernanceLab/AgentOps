@@ -1181,13 +1181,12 @@ class AutolandTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
         # Escalated stuck PRs do not invoke the Builder callback.
+        fp = hashlib.sha256(b"check test: failed").hexdigest()[:16]
         st_stuck = {
             "last_head": "c" * 40,
             "first_fix": al.iso(al.now()),
-            "history": [{"head": "1" * 12, "fp": "deadbeef", "count": 1}, {"head": "2" * 12, "fp": "deadbeef", "count": 1}],
+            "history": [{"head": "1" * 12, "fp": fp, "count": 1}, {"head": "2" * 12, "fp": fp, "count": 1}],
         }
-        fp = hashlib.sha256(b"check test: failed").hexdigest()[:16]
-        st_stuck["history"] = [{"head": "1" * 12, "fp": fp, "count": 1}, {"head": "2" * 12, "fp": fp, "count": 1}]
         c_esc = al.Coordinator(
             {**cfg, "AGENTOPS_OWNER_LOGIN": "owner"},
             token_fn=lambda r, o: "tok",
@@ -1198,6 +1197,74 @@ class AutolandTests(unittest.TestCase):
         res_esc = c_esc.needs_fix(Fake({}), REPO, 1, pr(), set(), None, st_stuck, al.DEFAULTS, ["check test: failed"])
         self.assertIn("needs human", res_esc)
         self.assertEqual(len(calls), 1)
+
+    def test_needs_fix_callback_edge_cases_and_state_roundtrip(self):
+        import http.client
+        import urllib.error
+
+        # Malformed URL and unsupported scheme both fail open without aborting needs_fix.
+        for bad_url in ("https://[::1", "ftp://callback.example/hook"):
+            logs = []
+            c_bad = al.Coordinator(
+                {"AGENTOPS_OWNERS": "acme", "AGENTOPS_FIX_CALLBACK_URL": bad_url, "AGENTOPS_FIX_CALLBACK_TIMEOUT": "bad"},
+                token_fn=lambda r, o: "tok",
+                client=lambda tok: Fake({}),
+                out=logs.append,
+                callback_fn=lambda *_: 200,
+            )
+            self.assertEqual(c_bad.fix_callback_timeout, 5.0)
+            gh = Fake({})
+            res = c_bad.needs_fix(gh, REPO, 1, pr(), set(), None, {}, al.DEFAULTS, ["check test: failed"])
+            self.assertIn("needs fix", res)
+            self.assertTrue(any("warning:" in line for line in logs))
+            self.assertTrue(any(m == "POST" and p.endswith("/comments") for m, p, _ in gh.writes))
+
+        # HTTPException and HTTPError and non-2xx all fail open and leave notified_fix unset.
+        def raise_http_exc(*_):
+            raise http.client.BadStatusLine("truncated")
+
+        def raise_http_err(*_):
+            raise urllib.error.HTTPError("https://callback.example/hook", 503, "unavailable", {}, None)
+
+        for cb_fn, expected_msg in (
+            (raise_http_exc, "BadStatusLine"),
+            (raise_http_err, "HTTP 503"),
+            (lambda *_: 502, "HTTP 502"),
+        ):
+            logs = []
+            c_err = al.Coordinator(
+                {"AGENTOPS_OWNERS": "acme", "AGENTOPS_FIX_CALLBACK_URL": "https://callback.example/hook"},
+                token_fn=lambda r, o: "tok",
+                client=lambda tok: Fake({}),
+                out=logs.append,
+                callback_fn=cb_fn,
+            )
+            st = {}
+            c_err.needs_fix(Fake({}), REPO, 1, pr(), set(), None, st, al.DEFAULTS, ["check test: failed"])
+            self.assertNotIn("notified_fix", st)
+            self.assertTrue(any(expected_msg in line for line in logs))
+
+        # Unsigned mode omits signature header and notified_fix survives save_state -> state round-trip.
+        sent = []
+        c_unsigned = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_FIX_CALLBACK_URL": "https://callback.example/hook"},
+            token_fn=lambda r, o: "tok",
+            client=lambda tok: Fake({}),
+            out=lambda *_: None,
+            callback_fn=lambda url, raw, headers, timeout: (sent.append(headers), 200)[1],
+        )
+        gh = Fake({})
+        c_unsigned.needs_fix(gh, REPO, 1, pr(), set(), None, {}, al.DEFAULTS, ["check test: failed"])
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn("X-AgentOps-Signature-256", sent[0])
+        saved_body = next(b["body"] for m, p, b in gh.writes if m == "POST" and p.endswith("/comments"))
+        comment = {"id": 99, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}, "body": saved_body}
+        cid, loaded_st = c_unsigned.state(gh, REPO, 1, comments=[comment])
+        self.assertEqual(cid, 99)
+        self.assertEqual(loaded_st["notified_fix"]["head"], SHA[:12])
+        # Second pass using loaded state suppresses duplicate callback.
+        c_unsigned.needs_fix(gh, REPO, 1, pr(), {"agent:needs-fix"}, cid, loaded_st, al.DEFAULTS, ["check test: failed"])
+        self.assertEqual(len(sent), 1)
 
 
 if __name__ == "__main__":
