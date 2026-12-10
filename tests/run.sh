@@ -6,7 +6,7 @@ pass=0; failn=0
 t() { if "$@" >/dev/null 2>&1; then pass=$((pass+1)); else echo "FAIL: $*"; failn=$((failn+1)); fi; }
 nt() { if "$@" >/dev/null 2>&1; then echo "FAIL (expected error): $*"; failn=$((failn+1)); else pass=$((pass+1)); fi; }
 
-scripts="bin/agentops bin/agentops-token bin/agentops-pr bin/agentops-executor bootstrap.sh tests/run.sh"
+scripts="bin/agentops bin/agentops-token bin/agentops-pr bin/agentops-executor bin/agentops-watchdog bootstrap.sh tests/run.sh"
 for s in $scripts; do t bash -n "$s"; done
 if command -v shellcheck >/dev/null; then
   # shellcheck disable=SC2086
@@ -135,6 +135,7 @@ nt git grep -n 'PRIVATE KEY-----' -- ':!tests/run.sh'
 # coordinator evaluator and task tools (Python, stdlib only)
 if command -v python3 >/dev/null; then
   if out=$(python3 -m unittest discover -s tests -p 'test_*.py' 2>&1); then pass=$((pass+1)); else echo "$out" | tail -30; echo "FAIL: python tests"; failn=$((failn+1)); fi
+  if out=$(python3 -m unittest discover -s watchdog/tests -p 'test_*.py' 2>&1); then pass=$((pass+1)); else echo "$out" | tail -30; echo "FAIL: watchdog tests"; failn=$((failn+1)); fi
 else echo "skip: python3 not installed"; fi
 
 # webhook router (Cloudflare Worker) unit tests

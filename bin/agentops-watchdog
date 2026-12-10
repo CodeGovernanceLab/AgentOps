@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Scheduled-workflow reliability watchdog (migrated from a retired private controller).
+set -euo pipefail
+here="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+exec env PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" python3 -m watchdog.watchdog "$@"
