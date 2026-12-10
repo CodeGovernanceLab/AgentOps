@@ -1162,30 +1162,33 @@ class AutolandTests(unittest.TestCase):
         c_dry.escalate(Fake({}), REPO, 1, set(), None, {}, "dry reason")
         self.assertEqual(dry_sent, [])
 
-        # Env-var fallback works when TELEGRAM_* are passed as workflow step env vars rather than cfg file.
+        # Env-var fallback works when TELEGRAM_* and AGENTOPS_FIX_CALLBACK_* are passed as step env vars.
         env_sent = []
-        orig_tok, orig_chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
+        cb_sent = []
+        orig_env = {k: os.environ.get(k) for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "AGENTOPS_FIX_CALLBACK_URL", "AGENTOPS_FIX_CALLBACK_SECRET")}
         try:
             os.environ["TELEGRAM_BOT_TOKEN"] = "env-tg-token"
             os.environ["TELEGRAM_CHAT_ID"] = "7890"
+            os.environ["AGENTOPS_FIX_CALLBACK_URL"] = "https://callback.example/env"
+            os.environ["AGENTOPS_FIX_CALLBACK_SECRET"] = "env-cb-secret"
             c_env = al.Coordinator(
                 {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "owner"},
                 token_fn=lambda r, o: "tok",
                 client=lambda tok: Fake({}),
                 out=lambda *_: None,
+                callback_fn=lambda url, raw, headers, timeout: (cb_sent.append(url), 200)[1],
                 telegram_fn=lambda text: (env_sent.append(text), True)[1],
             )
+            c_env.needs_fix(Fake({}), REPO, 1, pr(), set(), None, {}, al.DEFAULTS, ["check test: failed"])
+            self.assertEqual(cb_sent, ["https://callback.example/env"])
             c_env.escalate(Fake({}), REPO, 1, set(), None, {}, "env reason")
             self.assertEqual(len(env_sent), 1)
         finally:
-            if orig_tok is None:
-                os.environ.pop("TELEGRAM_BOT_TOKEN", None)
-            else:
-                os.environ["TELEGRAM_BOT_TOKEN"] = orig_tok
-            if orig_chat is None:
-                os.environ.pop("TELEGRAM_CHAT_ID", None)
-            else:
-                os.environ["TELEGRAM_CHAT_ID"] = orig_chat
+            for k, v in orig_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
     def test_needs_fix_callback_sends_signed_payload_once_per_head_and_fp(self):
         import hmac as _hmac

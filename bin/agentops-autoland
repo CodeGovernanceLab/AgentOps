@@ -266,10 +266,10 @@ class Coordinator:
         self.telegram_fn = telegram_fn
         self.telegram_token = (cfg.get("TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
         self.telegram_chat_id = (cfg.get("TELEGRAM_CHAT_ID") or os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
-        self.fix_callback_url = (cfg.get("AGENTOPS_FIX_CALLBACK_URL") or "").strip()
-        self.fix_callback_secret = (cfg.get("AGENTOPS_FIX_CALLBACK_SECRET") or "").strip()
+        self.fix_callback_url = (cfg.get("AGENTOPS_FIX_CALLBACK_URL") or os.environ.get("AGENTOPS_FIX_CALLBACK_URL") or "").strip()
+        self.fix_callback_secret = (cfg.get("AGENTOPS_FIX_CALLBACK_SECRET") or os.environ.get("AGENTOPS_FIX_CALLBACK_SECRET") or "").strip()
         try:
-            self.fix_callback_timeout = max(0.5, float(cfg.get("AGENTOPS_FIX_CALLBACK_TIMEOUT") or 5.0))
+            self.fix_callback_timeout = max(0.5, float(cfg.get("AGENTOPS_FIX_CALLBACK_TIMEOUT") or os.environ.get("AGENTOPS_FIX_CALLBACK_TIMEOUT") or 5.0))
         except ValueError:
             self.fix_callback_timeout = 5.0
         self.owners = cfg.get("AGENTOPS_OWNERS", "").split()
