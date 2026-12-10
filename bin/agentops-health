@@ -274,14 +274,37 @@ def last_repository_dispatch_at(token: str, agentops_repo: str):
         return None, []
 
 
-def sync_alert_issue(token: str, agentops_repo: str, healthy: bool, body: str):
+def send_telegram_alert(token: str, chat_id: str, text: str, *, send_fn=None) -> bool:
+    """Best-effort Telegram alert for newly opened or recovered health/runfailed incidents."""
+    if not (token and chat_id):
+        return False
+    try:
+        if send_fn is not None:
+            return bool(send_fn(text))
+        raw = json.dumps(
+            {"chat_id": chat_id, "text": text[:3900], "disable_web_page_preview": True}
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data=raw,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            return 200 <= int(resp.status) < 300
+    except Exception as exc:
+        print(f"warning: telegram alert failed ({type(exc).__name__})", file=sys.stderr)
+        return False
+
+
+def sync_alert_issue(token: str, agentops_repo: str, healthy: bool, body: str) -> str:
     if not token or not agentops_repo:
-        return
+        return "noop"
     try:
         issues = gh_request(token, "GET", f"/repos/{agentops_repo}/issues?state=open&per_page=100")
     except urllib.error.HTTPError as exc:
         print(f"warning: failed to list alert issues: {exc}", file=sys.stderr)
-        return
+        return "noop"
     existing = next((it for it in issues if it.get("title") == ALERT_TITLE and "pull_request" not in it), None)
     try:
         if healthy:
@@ -298,7 +321,8 @@ def sync_alert_issue(token: str, agentops_repo: str, healthy: bool, body: str):
                     f"/repos/{agentops_repo}/issues/{existing['number']}",
                     {"state": "closed"},
                 )
-            return
+                return "closed"
+            return "noop"
         if existing:
             gh_request(
                 token,
@@ -306,15 +330,17 @@ def sync_alert_issue(token: str, agentops_repo: str, healthy: bool, body: str):
                 f"/repos/{agentops_repo}/issues/{existing['number']}",
                 {"body": body},
             )
-        else:
-            gh_request(
-                token,
-                "POST",
-                f"/repos/{agentops_repo}/issues",
-                {"title": ALERT_TITLE, "body": body},
-            )
+            return "updated"
+        gh_request(
+            token,
+            "POST",
+            f"/repos/{agentops_repo}/issues",
+            {"title": ALERT_TITLE, "body": body},
+        )
+        return "opened"
     except urllib.error.HTTPError as exc:
         print(f"warning: failed to update alert issue: {exc}", file=sys.stderr)
+        return "noop"
 
 
 def main() -> int:
@@ -381,7 +407,13 @@ def main() -> int:
         stale_minutes=stale_minutes,
         include_pr_details=False,
     )
-    sync_alert_issue(gh_token, agentops_repo, result["healthy"], public_alert)
+    issue_action = sync_alert_issue(gh_token, agentops_repo, result["healthy"], public_alert)
+    tg_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    tg_chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if issue_action == "opened":
+        send_telegram_alert(tg_token, tg_chat, f"[AgentOps] runfailed / health alert\n\n{report}")
+    elif issue_action == "closed":
+        send_telegram_alert(tg_token, tg_chat, "[AgentOps] Autoland health recovered.")
     return 0
 
 

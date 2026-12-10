@@ -1106,6 +1106,61 @@ class AutolandTests(unittest.TestCase):
         self.assertIn("needs human", res_strict)
         self.assertFalse(any(m == "PUT" and p.endswith("/update-branch") for m, p, _ in fake_strict.writes))
 
+    def test_telegram_alert_fires_only_on_first_needs_human_escalation(self):
+        sent = []
+        cfg = {
+            "AGENTOPS_OWNERS": "acme",
+            "AGENTOPS_OWNER_LOGIN": "owner",
+            "TELEGRAM_BOT_TOKEN": "fake-tg-token",
+            "TELEGRAM_CHAT_ID": "123456",
+        }
+        c = al.Coordinator(
+            cfg,
+            token_fn=lambda r, o: "tok",
+            client=lambda tok: Fake({}),
+            out=lambda *_: None,
+            telegram_fn=lambda text: (sent.append(text), True)[1],
+        )
+        gh = Fake({})
+        st = {}
+        # Normal needs_fix must NOT send Telegram alerts.
+        c.needs_fix(gh, REPO, 1, pr(), set(), None, st, al.DEFAULTS, ["check test: failed"])
+        self.assertEqual(sent, [])
+
+        # First escalate sends exactly one Telegram alert.
+        c.escalate(gh, REPO, 1, set(), None, st, "protected path")
+        self.assertEqual(len(sent), 1)
+        self.assertIn("needs-human", sent[0])
+        self.assertIn("protected path", sent[0])
+
+        # Repeated escalate with the same reason suppresses duplicate Telegram alerts.
+        c.escalate(gh, REPO, 1, {"needs-human"}, 10, st, "protected path")
+        self.assertEqual(len(sent), 1)
+
+        # Fail-open on Telegram errors and suppressed in dry-run.
+        logs = []
+        c_fail = al.Coordinator(
+            cfg,
+            token_fn=lambda r, o: "tok",
+            client=lambda tok: Fake({}),
+            out=logs.append,
+            telegram_fn=lambda _text: (_ for _ in ()).throw(OSError("tg down")),
+        )
+        res = c_fail.escalate(Fake({}), REPO, 1, set(), None, {}, "new reason")
+        self.assertIn("needs human", res)
+        self.assertTrue(any("telegram alert failed" in line for line in logs))
+
+        c_dry = al.Coordinator(
+            cfg,
+            token_fn=lambda r, o: "tok",
+            client=lambda tok: Fake({}),
+            dry=True,
+            out=lambda *_: None,
+            telegram_fn=lambda text: (sent.append(text), True)[1],
+        )
+        c_dry.escalate(Fake({}), REPO, 1, set(), None, {}, "dry reason")
+        self.assertEqual(len(sent), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

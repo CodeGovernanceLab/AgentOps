@@ -253,8 +253,11 @@ def mint(role: str, owner: str) -> str | None:
 
 
 class Coordinator:
-    def __init__(self, cfg: dict, token_fn=mint, client=GitHub, dry=False, out=print):
+    def __init__(self, cfg: dict, token_fn=mint, client=GitHub, dry=False, out=print, telegram_fn=None):
         self.cfg, self.token_fn, self.client, self.dry, self.out = cfg, token_fn, client, dry, out
+        self.telegram_fn = telegram_fn
+        self.telegram_token = (cfg.get("TELEGRAM_BOT_TOKEN") or "").strip()
+        self.telegram_chat_id = (cfg.get("TELEGRAM_CHAT_ID") or "").strip()
         self.owners = cfg.get("AGENTOPS_OWNERS", "").split()
         self.builder = norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN") or "cgl-agent-builder")
         self.coordinator = norm_login(cfg.get("AGENTOPS_COORDINATOR_LOGIN") or "cgl-agent-coordinator")
@@ -1007,6 +1010,28 @@ class Coordinator:
             lines.extend(f"- {b}" for b in blockers)
         return "\n".join(lines)
 
+    def _notify_telegram(self, text: str) -> bool:
+        """Best-effort Telegram alert for needs-human escalations; never logs token."""
+        if self.dry or not (self.telegram_token and self.telegram_chat_id):
+            return False
+        try:
+            if self.telegram_fn is not None:
+                return bool(self.telegram_fn(text))
+            raw = json.dumps(
+                {"chat_id": self.telegram_chat_id, "text": text[:3900], "disable_web_page_preview": True}
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                f"https://api.telegram.org/bot{self.telegram_token}/sendMessage",
+                data=raw,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                return 200 <= int(resp.status) < 300
+        except Exception as err:
+            self.out(f"warning: telegram alert failed ({type(err).__name__})")
+            return False
+
     def escalate(self, gh, repo, n, labels, cid, st, reason, blockers=(), context=None):
         first = st.get("escalated") != reason
         self.label(gh, repo, n, labels, add=[NEEDS_HUMAN], remove=[NEEDS_FIX])
@@ -1014,6 +1039,10 @@ class Coordinator:
             self.act(gh, "POST", f"/repos/{repo}/issues/{n}/assignees", {"assignees": [self.owner_login]})
             body = self.format_decision_card(self.owner_login, reason, blockers, context=context)
             self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": body})
+        if first:
+            self._notify_telegram(
+                f"[AgentOps] needs-human: {repo}#{n}\nReason: {reason}\nhttps://github.com/{repo}/pull/{n}"
+            )
         st["escalated"] = reason
         self.save_state(gh, repo, n, cid, st, f"escalated to the owner: {reason}")
         return self.say(repo, n, f"needs human: {reason}")

@@ -122,6 +122,28 @@ class HealthCheckTests(unittest.TestCase):
         self.assertFalse(res["healthy"])
         self.assertIn("startup_failure", res["reasons"][0])
 
+    def test_send_telegram_alert_and_sync_alert_issue_transitions(self):
+        # Unconfigured skips cleanly.
+        self.assertFalse(health.send_telegram_alert("", "", "hello"))
+        sent = []
+        self.assertTrue(health.send_telegram_alert("tok", "123", "alert", send_fn=lambda t: (sent.append(t), True)[1]))
+        self.assertEqual(sent, ["alert"])
+        # Fail-open on transport exception.
+        self.assertFalse(health.send_telegram_alert("tok", "123", "alert", send_fn=lambda _t: (_ for _ in ()).throw(OSError("boom"))))
+
+        orig_req = health.gh_request
+        try:
+            # No existing open alert + unhealthy -> opened
+            health.gh_request = lambda tok, method, path, body=None: [] if method == "GET" else {"number": 1}
+            self.assertEqual(health.sync_alert_issue("tok", "acme/AgentOps", False, "bad"), "opened")
+            # Existing open alert + unhealthy -> updated (no repeat Telegram spam)
+            health.gh_request = lambda tok, method, path, body=None: [{"number": 1, "title": health.ALERT_TITLE}] if method == "GET" else {}
+            self.assertEqual(health.sync_alert_issue("tok", "acme/AgentOps", False, "still bad"), "updated")
+            # Existing open alert + healthy -> closed
+            self.assertEqual(health.sync_alert_issue("tok", "acme/AgentOps", True, "ok"), "closed")
+        finally:
+            health.gh_request = orig_req
+
 
 if __name__ == "__main__":
     unittest.main()
