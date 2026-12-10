@@ -273,7 +273,9 @@ class FixWorker:
         fresh_comments = gh.pages(f"/repos/{repo}/issues/{n}/comments")
         if not won_claim_race(fresh_comments, self.builder, my_id, head_sha):
             # Delete losing claim so it neither blocks other hosts nor consumes per-head retry budget.
-            gh.call("DELETE", f"/repos/{repo}/issues/comments/{my_id}")
+            del_status, _ = gh.call("DELETE", f"/repos/{repo}/issues/comments/{my_id}")
+            if del_status not in (200, 204, 404):
+                return "error", f"lost claim race; delete failed (HTTP {del_status})"
             return "lost", "lost claim race"
         return "claimed", "ok"
 

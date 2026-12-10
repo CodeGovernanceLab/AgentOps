@@ -22,10 +22,11 @@ SHA2 = "b" * 40
 
 
 class FakeGitHub:
-    def __init__(self, routes: dict, *, claim_status: int = 201, claim_id: int = 999):
+    def __init__(self, routes: dict, *, claim_status: int = 201, claim_id: int = 999, delete_status: int = 204):
         self.routes = routes
         self.claim_status = claim_status
         self.claim_id = claim_id
+        self.delete_status = delete_status
         self.writes: list[tuple[str, str, object]] = []
         self.extra_comments: list[dict] = []
 
@@ -52,9 +53,10 @@ class FakeGitHub:
                 return 201, {"id": self.claim_id}
             return self.claim_status, {}
         if method == "DELETE" and "/issues/comments/" in path:
-            cid = int(path.rsplit("/", 1)[-1])
-            self.extra_comments = [c for c in self.extra_comments if c.get("id") != cid]
-            return 204, {}
+            if self.delete_status in (200, 204):
+                cid = int(path.rsplit("/", 1)[-1])
+                self.extra_comments = [c for c in self.extra_comments if c.get("id") != cid]
+            return self.delete_status, {}
         return 200, {}
 
 
@@ -191,8 +193,29 @@ class FixWorkerTests(unittest.TestCase):
             outcome_403, msg_403 = w_403.process_pr(REPO, 7)
             self.assertEqual(outcome_403, "error")
             self.assertIn("HTTP 403", msg_403)
+
+            # DELETE failure on race-losing claim surfaces as error instead of silently succeeding.
+            gh_del_fail = FakeGitHub(
+                {f"/repos/{REPO}/pulls/7": make_pr(), f"/repos/{REPO}/issues/7/comments": [earlier_same_head]},
+                claim_id=202,
+                delete_status=500,
+            )
+            st_del, msg_del = w.claim_pr(gh_del_fail, REPO, 7, SHA1, 2.0)
+            self.assertEqual(st_del, "error")
+            self.assertIn("delete failed (HTTP 500)", msg_del)
         finally:
             fw.tasks_mod.classify = orig_classify
+
+    def test_main_exit_code_fails_on_any_error_and_succeeds_when_clean(self):
+        from unittest import mock
+
+        with mock.patch.object(fw.al, "load_config", return_value={"AGENTOPS_AGENT": "codex@host"}):
+            with mock.patch.object(fw.FixWorker, "run_once", return_value=[("skipped", "a"), ("error", "b")]):
+                self.assertEqual(fw.main([]), 1)
+            with mock.patch.object(fw.FixWorker, "run_once", return_value=[("skipped", "a"), ("acted", "b")]):
+                self.assertEqual(fw.main([]), 0)
+            with mock.patch.object(fw.FixWorker, "run_once", return_value=[]):
+                self.assertEqual(fw.main([]), 0)
 
     def test_server_side_head_attempt_limit_prevents_ephemeral_runner_loops(self):
         expired = fw.al.iso(fw.al.now() - timedelta(hours=1))
