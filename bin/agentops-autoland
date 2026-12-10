@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -76,6 +77,11 @@ def is_bot(user: dict, slug: str) -> bool:
 
 def dump_state(st: dict) -> str:
     return json.dumps(st, sort_keys=True).replace("-->", "--\\u003e")
+
+
+def pr_owner_agent(body: str) -> str:
+    m = re.search(r"^Agent:\s*(\S+)", body or "", re.M)
+    return m.group(1) if m else ""
 
 
 DEPENDABOT = "dependabot[bot]"
@@ -253,8 +259,15 @@ def mint(role: str, owner: str) -> str | None:
 
 
 class Coordinator:
-    def __init__(self, cfg: dict, token_fn=mint, client=GitHub, dry=False, out=print):
+    def __init__(self, cfg: dict, token_fn=mint, client=GitHub, dry=False, out=print, callback_fn=None):
         self.cfg, self.token_fn, self.client, self.dry, self.out = cfg, token_fn, client, dry, out
+        self.callback_fn = callback_fn
+        self.fix_callback_url = (cfg.get("AGENTOPS_FIX_CALLBACK_URL") or "").strip()
+        self.fix_callback_secret = (cfg.get("AGENTOPS_FIX_CALLBACK_SECRET") or "").strip()
+        try:
+            self.fix_callback_timeout = max(0.5, float(cfg.get("AGENTOPS_FIX_CALLBACK_TIMEOUT") or 5.0))
+        except ValueError:
+            self.fix_callback_timeout = 5.0
         self.owners = cfg.get("AGENTOPS_OWNERS", "").split()
         self.builder = norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN") or "cgl-agent-builder")
         self.coordinator = norm_login(cfg.get("AGENTOPS_COORDINATOR_LOGIN") or "cgl-agent-coordinator")
@@ -936,10 +949,66 @@ class Coordinator:
                             f"`{sha[:7]}` (Dependabot) is blocked:\n\n{lines}")
             return self.say(repo, n, f"needs fix ({len(blockers)} blockers)")
         self.label(gh, repo, n, labels, add=[NEEDS_FIX], remove=[NEEDS_HUMAN])
+        self._maybe_notify_fix(repo, n, pr, sha, fp, st, blockers)
         lines = "\n".join(f"- {b}" for b in blockers)
         self.save_state(gh, repo, n, cid, st,
                         f"`{sha[:7]}` needs a fix by the author agent (`{NEEDS_FIX}`):\n\n{lines}")
         return self.say(repo, n, f"needs fix ({len(blockers)} blockers)")
+
+    def _maybe_notify_fix(self, repo, n, pr, sha, fp, st, blockers) -> bool:
+        """Optionally POST a signed generic webhook (at-least-once per head + fingerprint)."""
+        if self.dry or not self.fix_callback_url:
+            return False
+        marker = {"head": sha[:12], "fp": fp}
+        if st.get("notified_fix") == marker:
+            return False
+        try:
+            parsed = urllib.parse.urlparse(self.fix_callback_url)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                self.out(f"warning: {repo}#{n}: invalid AGENTOPS_FIX_CALLBACK_URL scheme/host; skipping callback")
+                return False
+            payload = {
+                "schema_version": 1,
+                "event": NEEDS_FIX,
+                "repo": repo,
+                "pr": n,
+                "pr_url": pr.get("html_url") or f"https://github.com/{repo}/pull/{n}",
+                "title": pr.get("title") or "",
+                "head_sha": sha,
+                "head_ref": (pr.get("head") or {}).get("ref") or "",
+                "base_ref": (pr.get("base") or {}).get("ref") or "",
+                "owner_agent": pr_owner_agent(pr.get("body") or ""),
+                "lease_until": st.get("lease_until") or "",
+                "fingerprint": fp,
+                "blockers": list(blockers),
+                "sent_at": iso(now()),
+            }
+            raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json",
+                "User-Agent": "agentops-autoland",
+                "X-AgentOps-Event": NEEDS_FIX,
+            }
+            if self.fix_callback_secret:
+                sig = hmac.new(self.fix_callback_secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+                headers["X-AgentOps-Signature-256"] = f"sha256={sig}"
+            if self.callback_fn is not None:
+                status = int(self.callback_fn(self.fix_callback_url, raw, headers, self.fix_callback_timeout))
+            else:
+                req = urllib.request.Request(self.fix_callback_url, data=raw, headers=headers, method="POST")
+                with urllib.request.urlopen(req, timeout=self.fix_callback_timeout) as resp:
+                    status = int(resp.status)
+        except urllib.error.HTTPError as err:
+            self.out(f"warning: {repo}#{n}: fix callback returned HTTP {err.code}")
+            return False
+        except Exception as err:
+            self.out(f"warning: {repo}#{n}: fix callback failed ({type(err).__name__})")
+            return False
+        if 200 <= status < 300:
+            st["notified_fix"] = marker
+            return True
+        self.out(f"warning: {repo}#{n}: fix callback returned HTTP {status}")
+        return False
 
     @staticmethod
     def stuck(hist, st, cfg):
