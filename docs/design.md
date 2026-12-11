@@ -144,6 +144,10 @@ repository with one or more labels:
 | `agentops:disable/<file>.yml` | disable the workflow | `autoland.ops_toggle` |
 | `agentops:enable/<file>.yml` | enable the workflow | `autoland.ops_toggle` |
 
+GitHub limits label names to 50 characters. For a longer file name, use the bare label
+`agentops:run`, `agentops:disable` or `agentops:enable` and list the files in the issue
+body, one `agentops-workflow: <file>.yml` line each. The same allowlists apply.
+
 The reconcile pass picks these issues up (Builder-authored, open), removes each
 label, acts once, comments the result, and closes the issue when every action
 succeeded. A failed action is not retried; the agent asks again. The lists are read

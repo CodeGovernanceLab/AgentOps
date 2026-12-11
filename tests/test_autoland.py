@@ -360,8 +360,8 @@ class AutolandTests(unittest.TestCase):
         c2.evaluate(REPO, 1)
         self.assertEqual(ci2.writes, [])
 
-    def _ops(self, labels, policy, user=None, ci=True, fresh=None, statuses=None):
-        issue = {"number": 5, "state": "open", "labels": [{"name": x} for x in labels],
+    def _ops(self, labels, policy, user=None, ci=True, fresh=None, statuses=None, body=""):
+        issue = {"number": 5, "state": "open", "labels": [{"name": x} for x in labels], "body": body,
                  "user": user or {"login": "cgl-agent-builder[bot]", "type": "Bot"},
                  "repository_url": f"https://api.github.com/repos/{REPO}"}
         fake = Fake({f"/repos/{REPO}": {"default_branch": "main"},
@@ -386,6 +386,23 @@ class AutolandTests(unittest.TestCase):
         res, fake, ci = self._ops(["agentops:run/research.yml", "agentops:enable/guard.yml"], pol)
         self.assertEqual(ci.writes, [])
         self.assertTrue(any("refused" in (w[2] or {}).get("body", "") for w in fake.writes if w[0] == "POST"))
+
+    def test_ops_request_reads_long_workflow_names_from_the_body(self):
+        # Label names are capped at 50 characters, so a bare label takes its files from the body.
+        long_wf = "tqqq-v9-free-ohlcv-assurance-calibration.yml"
+        pol = {"autoland": {"ops_toggle": [long_wf, "research.yml"]}}
+        body = f"Pause.\nagentops-workflow: {long_wf}\n  agentops-workflow: `research.yml`\nagentops-workflow: deploy.yml\n"
+        _res, fake, ci = self._ops(["agentops:disable"], pol, body=body)
+        self.assertIn(("PUT", f"/repos/{REPO}/actions/workflows/{long_wf}/disable", None), ci.writes)
+        self.assertIn(("PUT", f"/repos/{REPO}/actions/workflows/research.yml/disable", None), ci.writes)
+        self.assertNotIn(("PUT", f"/repos/{REPO}/actions/workflows/deploy.yml/disable", None), ci.writes)
+        comment = next(w[2]["body"] for w in fake.writes if w[0] == "POST" and w[1].endswith("/comments"))
+        self.assertIn("`disable deploy.yml`: refused", comment)
+        self.assertTrue(any(w[0] == "DELETE" and w[1].endswith("/labels/agentops%3Adisable") for w in fake.writes))
+        # A bare label with no workflow lines runs nothing and leaves the issue open.
+        _res, fake, ci = self._ops(["agentops:disable"], pol, body="no list")
+        self.assertEqual(ci.writes, [])
+        self.assertFalse([w for w in fake.writes if w[0] == "PATCH"])
 
     def test_ops_request_rechecks_the_live_issue(self):
         pol = {"autoland": {"ops_dispatch": ["guard.yml"]}}
