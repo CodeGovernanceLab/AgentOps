@@ -1,0 +1,33 @@
+{
+  "CodeGovernanceLab/AiPrReviewer": {
+    "merge_deploys": true
+  },
+  "Pigbibi/GuangdongInvoiceLotteryAssistant": {
+    "merge_deploys": true
+  },
+  "Pigbibi/MedicalClaimAssistant": {
+    "merge_deploys": true
+  },
+  "Pigbibi/PersonalAIService": {
+    "merge_deploys": true
+  },
+  "QuantStrategyLab/quantstrategylab.github.io": {
+    "merge_deploys": true
+  },
+  "QuantStrategyLab/QuantInternalOps": {
+    "ops_dispatch": [
+      "ops-free-tier-guard.yml"
+    ]
+  },
+  "QuantStrategyLab/UsEquitySnapshotPipelines": {
+    "ops_toggle": [
+      "daily-research-schedule-watchdog.yml",
+      "tqqq-p1-p3-daily-research.yml",
+      "soxl-p1-p3-daily-research.yml",
+      "soxl-v7-nonlive-forward-observation.yml",
+      "tqqq-v9-free-ohlcv-assurance-calibration.yml",
+      "tqqq-p3-replay-recovery.yml",
+      "portfolio-candidate-readiness.yml"
+    ]
+  }
+}

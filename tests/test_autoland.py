@@ -83,14 +83,14 @@ def routes(pull, runs=(), statuses=(), comments=CLEAN, policy=None, private=Fals
     return r
 
 
-def run(r, cfg=None, ci=None):
+def run(r, cfg=None, ci=None, overrides=None):
     fake = Fake(r)
     fakes = {"coordinator": fake, "ci": ci}
     out = []
     c = al.Coordinator({"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss",
                         "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]", **(cfg or {})},
                        token_fn=lambda role, owner: role if fakes.get(role) else None,
-                       client=lambda tok: fakes[tok], out=out.append)
+                       client=lambda tok: fakes[tok], out=out.append, overrides=overrides or {})
     return c, fake, c.evaluate(REPO, 1)
 
 
@@ -418,9 +418,14 @@ class AutolandTests(unittest.TestCase):
         self.assertNotIn(("PATCH", f"/repos/{REPO}/issues/5", {"state": "closed", "state_reason": "completed"}), fake.writes)
 
     def test_owner_overrides_take_precedence(self):
-        cfg = {"AGENTOPS_POLICY_OVERRIDES": json.dumps({"ACME/App": {"merge_deploys": True}})}
-        res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], policy={"autoland": {"merge_deploys": False}}), cfg)[2]
+        res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], policy={"autoland": {"merge_deploys": False}}),
+                  overrides={"ACME/App": {"merge_deploys": True}})[2]
         self.assertIn("deploys", res)
+
+    def test_committed_overrides_file_is_a_json_object(self):
+        data = json.loads((al.ROOT / "governance/overrides.json").read_text())
+        self.assertIsInstance(data, dict)
+        self.assertTrue(all("/" in k and isinstance(v, dict) for k, v in data.items()))
 
     def test_untrusted_private_gate_is_not_executed(self):
         marker = Path(tempfile.gettempdir()) / f"agentops-gate-ran-{os.getpid()}"

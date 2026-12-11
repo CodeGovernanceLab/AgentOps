@@ -110,9 +110,11 @@ merge into `needs-human` until the owner adds `owner-approved`. `owner_paths`
 lists paths whose changes always need the owner.
 
 Precedence: built-in defaults < organization `.github/governance/autoland.json`
-< repository policy < the owner-managed `AGENTOPS_POLICY_OVERRIDES` repository
-variable of this repository (JSON keyed by `owner/repo`), which takes effect
-immediately without a pull request in the target repository.
+< repository policy < [`governance/overrides.json`](../governance/overrides.json)
+in this repository (JSON keyed by `owner/repo`). That file is an owner path: an
+agent may propose a change, and it takes effect once the owner adds
+`owner-approved` and Autoland merges it, without a pull request in the target
+repository.
 
 ## Verification workflows agents can run
 
@@ -147,8 +149,8 @@ repository with one or more labels:
 The reconcile pass picks these issues up (Builder-authored, open), removes each
 label, acts once, comments the result, and closes the issue when every action
 succeeded. A failed action is not retried; the agent asks again. The lists are read
-from the default branch's policy (an owner path) or the owner's
-`AGENTOPS_POLICY_OVERRIDES`. Unlike `agent_dispatch`, listed workflows run reviewed
+from the default branch's policy (an owner path) or `governance/overrides.json`
+(also an owner path). Unlike `agent_dispatch`, listed workflows run reviewed
 default-branch code and may use secrets, so list only workflows that are read-only
 or safe to repeat. Never list a workflow that deploys or writes secrets, IAM or
 trading state. Give the environment such a workflow uses a main-only branch policy,

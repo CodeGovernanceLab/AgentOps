@@ -291,7 +291,8 @@ def mint(role: str, owner: str) -> str | None:
 
 
 class Coordinator:
-    def __init__(self, cfg: dict, token_fn=mint, client=GitHub, dry=False, out=print, callback_fn=None):
+    def __init__(self, cfg: dict, token_fn=mint, client=GitHub, dry=False, out=print, callback_fn=None,
+                 overrides: dict | None = None):
         self.cfg, self.token_fn, self.client, self.dry, self.out = cfg, token_fn, client, dry, out
         self.callback_fn = callback_fn
         self.fix_callback_url = (cfg.get("AGENTOPS_FIX_CALLBACK_URL") or "").strip()
@@ -309,12 +310,16 @@ class Coordinator:
         allow = json.loads((ROOT / "gates/allowlist.json").read_text())
         self.gate_hashes = set(allow.get("merge_gate_sha256", []))
         self.gh: dict[str, GitHub] = {}
-        # Owner-managed overrides (repository variable), highest precedence: {"owner/repo": {...}}
-        raw = cfg.get("AGENTOPS_POLICY_OVERRIDES", "") or "{}"
-        try:
-            self.overrides = {k.lower(): v for k, v in json.loads(raw).items()}
-        except (ValueError, AttributeError) as err:
-            raise SystemExit(f"AGENTOPS_POLICY_OVERRIDES is not a JSON object: {err}")
+        # Owner overrides, highest precedence: {"owner/repo": {...}}. The file is an owner
+        # path, so every change is a reviewed pull request with `owner-approved`.
+        if overrides is None:
+            try:
+                overrides = json.loads((ROOT / "governance/overrides.json").read_text())
+            except ValueError as err:
+                raise SystemExit(f"governance/overrides.json is not valid JSON: {err}")
+        if not isinstance(overrides, dict):
+            raise SystemExit("governance/overrides.json must be a JSON object")
+        self.overrides = {k.lower(): v for k, v in overrides.items()}
         # Review receipts count only from these bot accounts (space separated). Empty: none count.
         self.reviewers = set((cfg.get("AGENTOPS_REVIEWER_LOGINS") or "").split())
         self.status_creator = cfg.get("AGENTOPS_GOVERNANCE_STATUS_CREATOR") or "github-actions[bot]"
