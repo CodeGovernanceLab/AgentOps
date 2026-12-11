@@ -53,11 +53,13 @@ USES_SHA_LINE_RE = re.compile(
 )
 VERSION_COMMENT_RE = re.compile(r"^#(?:\s+v?[A-Za-z0-9._-]+)?$")
 _PRIVILEGED_WORKFLOW_RES = [
-    (re.compile(r"\bsecrets\.(?!GITHUB_TOKEN\b)[A-Za-z_]|\bsecrets:\s*inherit\b"), "uses secrets"),
+    # Any mention of the secrets context except `secrets.GITHUB_TOKEN`: index, whole-context and inherit forms too.
+    (re.compile(r"\bsecrets\b(?!\.GITHUB_TOKEN\b)"), "uses secrets"),
     (re.compile(r"^\s*environment\s*:", re.M), "uses an environment"),
     (re.compile(r"\bid-token\b"), "requests an OIDC token"),
     (re.compile(r"\b(pull_request_target|workflow_run)\b"), "privileged trigger"),
-    (re.compile(r"\bwrite-all\b|^\s*[a-z-]+\s*:\s*write\b", re.M), "write permissions"),
+    # Any `write` scope, in block or flow style (`permissions: {contents: write}`).
+    (re.compile(r"\bwrite-all\b|[\s{,][a-z-]+\s*:\s*['\"]?write\b"), "write permissions"),
 ]
 _USES_RE = re.compile(r"^\s*(?:-\s*)?uses\s*:\s*['\"]?([^'\"\s#]+)", re.M)
 
@@ -1508,7 +1510,7 @@ class Coordinator:
             "modifies .github/workflows (GitHub refused the merge with 403; owner must merge manually)"
         )
         if (
-            st.get("escalated") == workflow_reason
+            "owner must merge manually" in str(st.get("escalated") or "")
             and st.get("escalated_head") == sha
             and NEEDS_HUMAN in labels
         ):
@@ -1651,7 +1653,7 @@ class Coordinator:
                 q = f"is:issue is:open user:{owner} author:app/{author[:-5]}"
                 try:
                     asks += gh.pages(f"/search/issues?q={urllib.parse.quote(q)}", "items")
-                except (ApiError, urllib.error.URLError) as err:
+                except (ApiError, urllib.error.URLError, TimeoutError) as err:
                     self.out(f"{owner}: issue search failed ({err})")
             for it in asks:
                 if any(OPS_LABEL_RE.fullmatch(lb.get("name", "")) for lb in it.get("labels", [])):
@@ -1659,7 +1661,7 @@ class Coordinator:
                     try:
                         results.append(self.ops_request(repo, it))
                     except (ApiError, urllib.error.URLError, TimeoutError) as err:
-                        results.append(self.say(repo, it["number"], f"GitHub API error ({err}); retrying later"))
+                        results.append(self.say(repo, it["number"], f"GitHub API error ({err}); request not completed, ask again if it is still needed"))
         return results
 
 

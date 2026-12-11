@@ -38,6 +38,9 @@ class Fake:
             data = self._get(path)
             return (200, data) if data is not None else (404, None)
         self.writes.append((method, path.split("?")[0], body))
+        forced = self.routes.get(("status", method, path.split("?")[0]))
+        if forced is not None:
+            return forced, None
         if path.endswith("/merge"):
             return self.routes.get("merge_status", 200), {"sha": "b" * 40}
         return 200, None
@@ -357,7 +360,7 @@ class AutolandTests(unittest.TestCase):
         c2.evaluate(REPO, 1)
         self.assertEqual(ci2.writes, [])
 
-    def _ops(self, labels, policy, user=None, ci=True, fresh=None):
+    def _ops(self, labels, policy, user=None, ci=True, fresh=None, statuses=None):
         issue = {"number": 5, "state": "open", "labels": [{"name": x} for x in labels],
                  "user": user or {"login": "cgl-agent-builder[bot]", "type": "Bot"},
                  "repository_url": f"https://api.github.com/repos/{REPO}"}
@@ -365,7 +368,9 @@ class AutolandTests(unittest.TestCase):
                      f"/repos/{REPO}/contents/.github/governance/policy.json": b64(policy),
                      "/search/issues": {"items": [issue]},
                      f"/repos/{REPO}/issues/5": fresh if fresh is not None else issue})
-        cif = Fake({}) if ci else None
+        cif = Fake(dict(statuses or {})) if ci else None
+        for key, code in (statuses or {}).items():
+            fake.routes[key] = code
         c = al.Coordinator({"AGENTOPS_OWNERS": "acme"}, token_fn=lambda role, o: role if role == "coordinator" or cif else None,
                            client=lambda tok: {"coordinator": fake, "ci": cif}[tok], out=lambda *_: None)
         return c.reconcile(), fake, cif
@@ -389,6 +394,21 @@ class AutolandTests(unittest.TestCase):
         self.assertEqual((ci.writes, [w for w in fake.writes if w[0] != "GET"]), ([], []))
         _res, fake, ci = self._ops(["agentops:run/guard.yml"], pol, fresh={**live, "state": "closed"})
         self.assertEqual(ci.writes, [])
+
+    def test_ops_request_runs_once_and_never_retries(self):
+        pol = {"autoland": {"ops_dispatch": ["guard.yml"]}}
+        label_path = f"/repos/{REPO}/issues/5/labels/agentops%3Arun%2Fguard.yml"
+        # Another pass already claimed the label: nothing runs and nothing is posted.
+        _res, fake, ci = self._ops(["agentops:run/guard.yml"], pol, statuses={("status", "DELETE", label_path): 404})
+        self.assertEqual(ci.writes, [])
+        self.assertFalse([w for w in fake.writes if w[0] in ("POST", "PATCH")])
+        # A failed dispatch is reported once and the issue stays open for the agent to ask again.
+        dispatch = f"/repos/{REPO}/actions/workflows/guard.yml/dispatches"
+        _res, fake, ci = self._ops(["agentops:run/guard.yml"], pol, statuses={("status", "POST", dispatch): 500})
+        self.assertEqual(len([w for w in ci.writes if w[1] == dispatch]), 1)
+        body = next(w[2]["body"] for w in fake.writes if w[0] == "POST" and w[1].endswith("/comments"))
+        self.assertIn("failed (500)", body)
+        self.assertFalse([w for w in fake.writes if w[0] == "PATCH"])
 
     def test_ops_request_ignores_other_authors_and_missing_ci(self):
         pol = {"autoland": {"ops_dispatch": ["guard.yml"]}}
@@ -612,6 +632,10 @@ class AutolandTests(unittest.TestCase):
             ("target", base.replace("[pull_request]", "[pull_request_target]")),
             ("no-perms", base.replace("permissions:\n  contents: read\n", "")),
             ("unpinned", base.replace(f"@{pin}", "@v4")),
+            ("secret-index", base + "        env:\n          K: ${{ secrets['API_KEY'] }}\n"),
+            ("secret-dump", base + "      - run: echo '${{ toJSON(secrets) }}'\n"),
+            ("flow-write", base.replace("permissions:\n  contents: read\n", "permissions: {contents: write}\n")),
+            ("job-flow-write", base.replace("    runs-on", "    permissions: { pull-requests: write }\n    runs-on")),
             ("docker", base + "      - uses: docker://alpine:3\n"),
         ]:
             with self.subTest(case=label):
