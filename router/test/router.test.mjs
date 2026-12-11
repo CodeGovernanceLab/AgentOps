@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, createPublicKey, verify, createHmac } from "node:crypto";
@@ -149,15 +150,16 @@ test("dispatchAll and fetch: one repository_dispatch per target, scoped token", 
   assert.equal((await worker.fetch(bad, env)).status, 401);
 });
 
-test("telegramAlert: alerts on non-PR workflow_run failures and needs-human PR labels only", () => {
+test("telegramAlert: workflow_run failures and Autoland decision cards only", () => {
   const wf = (overrides) => ({
     action: "completed",
     repository: repo,
     workflow_run: { name: "nightly-sync", event: "schedule", conclusion: "failure", head_branch: "main", html_url: "https://github.com/o/r/actions/runs/1", ...overrides },
   });
   const msg = telegramAlert("workflow_run", wf({}), OWNERS);
-  assert.match(msg, /\[GitHub Actions 失败\] o\/r/);
-  assert.match(msg, /nightly-sync \(schedule\)/);
+  assert.match(msg, /Actions 失败 · o\/r/);
+  assert.match(msg, /nightly-sync（触发: schedule/);
+  assert.match(msg, /你要做:/);
   const sfMsg = telegramAlert("workflow_run", wf({ name: "Autoland", event: "repository_dispatch", conclusion: "startup_failure" }), OWNERS);
   assert.match(sfMsg, /结论: startup_failure/);
   assert.equal(telegramAlert("workflow_run", wf({ conclusion: "success" }), OWNERS), null);
@@ -165,15 +167,62 @@ test("telegramAlert: alerts on non-PR workflow_run failures and needs-human PR l
   assert.equal(telegramAlert("workflow_run", wf({ event: "pull_request_target" }), OWNERS), null);
   assert.equal(telegramAlert("workflow_run", wf({}), "other"), null);
 
-  const prPayload = {
-    action: "labeled",
-    label: { name: "needs-human" },
-    repository: repo,
-    pull_request: { number: 12, title: "Update workflow", user: { login: BUILDER }, html_url: "https://github.com/o/r/pull/12" },
-  };
-  const prMsg = telegramAlert("pull_request", prPayload, OWNERS);
-  assert.match(prMsg, /\[PR 需人工处理\] o\/r#12/);
-  assert.equal(telegramAlert("pull_request", { ...prPayload, label: { name: "autoland" } }, OWNERS), null);
+  // The needs-human label alone no longer alerts: the decision card carries the details.
+  const labeled = { action: "labeled", label: { name: "needs-human" }, repository: repo,
+    pull_request: { number: 12, title: "Update workflow", user: { login: BUILDER }, html_url: "https://github.com/o/r/pull/12" } };
+  assert.equal(telegramAlert("pull_request", labeled, OWNERS), null);
+
+  const card = [
+    "@boss needs a human: changes owner paths: .github/CODEOWNERS.",
+    "",
+    "**Owner Decision Card**",
+    "- **Diff scope**: 23 file(s) (+10/-6691)",
+    "- **CI checks**: 8 passed, 0 failed",
+    "- **AI review**: clean (0 blocking findings)",
+    "- **Action / rollback**: Add `owner-approved` to approve; Autoland then merges. Rollback via single `git revert` of squash commit.",
+  ].join("\n");
+  const ev = (over = {}) => ({ action: "created", repository: repo,
+    issue: { number: 12, title: "Retire monitor", pull_request: {}, html_url: "https://github.com/o/r/pull/12" },
+    comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: card }, ...over });
+  const m = telegramAlert("issue_comment", ev(), OWNERS);
+  assert.match(m, /需要你处理 · o\/r#12/);
+  assert.match(m, /原因: 改动了受保护路径/);
+  assert.match(m, /规模: 23 file\(s\)/);
+  assert.match(m, /AI 审查: clean/);
+  assert.match(m, /你要做: 打开链接 → Labels 勾选 owner-approved/);
+  assert.match(m, /https:\/\/github.com\/o\/r\/pull\/12$/);
+  const stuck = telegramAlert("issue_comment", ev({ comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" },
+    body: "@boss needs a human: no progress (same failure on 3 consecutive pushes).\n\n- **Action / rollback**: Review blockers below and push fix or comment guidance." } }), OWNERS);
+  assert.match(stuck, /AI 多轮修复没有进展/);
+  assert.match(stuck, /回复一句指导，或者直接 Close/);
+  // Other commenters, edits and non-escalation comments are ignored.
+  assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "someone", type: "User" }, body: card } }), OWNERS), null);
+  assert.equal(telegramAlert("issue_comment", ev({ action: "edited" }), OWNERS), null);
+  assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: "**Autoland:** merged" } }), OWNERS), null);
+});
+
+test("telegramAlert: parses the card Autoland generates, honors login and owner allowlist", () => {
+  const card = readFileSync(new URL("./fixtures/decision-card.md", import.meta.url), "utf8");
+  const ev = (login = "cgl-agent-coordinator[bot]", r = repo) => ({ action: "created", repository: r,
+    issue: { number: 7, title: "x".repeat(500), pull_request: {}, html_url: "https://github.com/o/r/pull/7" },
+    comment: { user: { login, type: "Bot" }, body: card } });
+  const m = telegramAlert("issue_comment", ev(), OWNERS);
+  assert.match(m, /原因: 改动了受保护路径/);
+  assert.match(m, /规模: 4 file\(s\) \(\+82\/-15\)/);
+  assert.match(m, /CI: 1 passed, 0 failed/);
+  assert.match(m, /AI 审查: clean/);
+  assert.match(m, /你要做: 打开链接 → Labels 勾选 owner-approved/);
+  assert.ok(m.split("\n").every((line) => line.length <= 220));
+  // Logins compare case-insensitively; a custom login replaces the default.
+  assert.ok(telegramAlert("issue_comment", ev("CGL-Agent-Coordinator[bot]"), OWNERS));
+  assert.equal(telegramAlert("issue_comment", ev(), OWNERS, "other-coordinator[bot]"), null);
+  assert.ok(telegramAlert("issue_comment", ev("other-coordinator[bot]"), OWNERS, "Other-Coordinator[bot]"));
+  // Repositories outside ALLOWED_OWNERS never alert.
+  assert.equal(telegramAlert("issue_comment", ev(), "someone-else"), null);
+  // An empty field does not swallow the next line.
+  const gap = card.replace(/- \*\*CI checks\*\*: .*/, "- **CI checks**:");
+  const g = telegramAlert("issue_comment", { ...ev(), comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: gap } }, OWNERS);
+  assert.doesNotMatch(g, /CI: - \*\*AI review/);
 });
 
 test("sendTelegramAlert and fetch: forwards workflow_run failure without failing when unset", async () => {
