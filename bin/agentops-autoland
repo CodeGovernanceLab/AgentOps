@@ -1108,10 +1108,10 @@ class Coordinator:
         else:
             ai_str = "exempt / pending"
         lower_reason = reason.lower()
-        if "must merge manually" in lower_reason or ".github/workflows" in lower_reason:
+        if "must merge manually" in lower_reason:
             action_str = "Owner must merge manually (Coordinator App lacks workflows permission); rollback via single `git revert` of squash commit."
         elif "owner" in lower_reason or "risk-gate" in lower_reason:
-            action_str = "Add `owner-approved` to approve merge; rollback via single `git revert` of squash commit."
+            action_str = "Add `owner-approved` to approve; Autoland then merges. Rollback via single `git revert` of squash commit."
         else:
             action_str = "Review blockers below and push fix or comment guidance."
         lines = [

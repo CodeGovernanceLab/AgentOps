@@ -570,6 +570,13 @@ class AutolandTests(unittest.TestCase):
         )
         self.assertIn("must merge manually", card_wf)
         self.assertNotIn("Add `owner-approved`", card_wf)
+        # Workflow edits needing approval: the owner adds the label and Autoland merges.
+        card_wf_ok = al.Coordinator.format_decision_card(
+            "boss", "modifies .github/workflows beyond pure SHA pin updates (x); owner approval needed",
+            context={"pr": rich_pr, "runs": [ok_run], "statuses": {}, "found": []},
+        )
+        self.assertIn("Add `owner-approved` to approve; Autoland then merges", card_wf_ok)
+        self.assertNotIn("must merge manually", card_wf_ok)
 
         # Non-contextual escalations stay concise without stub placeholder rows.
         plain = al.Coordinator.format_decision_card("boss", "private gate missing")
