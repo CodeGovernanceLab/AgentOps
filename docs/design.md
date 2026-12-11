@@ -150,8 +150,9 @@ succeeded. A failed action is not retried; the agent asks again. The lists are r
 from the default branch's policy (an owner path) or the owner's
 `AGENTOPS_POLICY_OVERRIDES`. Unlike `agent_dispatch`, listed workflows run reviewed
 default-branch code and may use secrets, so list only workflows that are read-only
-or safe to repeat. Never list a workflow that deploys, writes secrets, IAM or
-trading state, or one whose environment has no branch policy.
+or safe to repeat. Never list a workflow that deploys or writes secrets, IAM or
+trading state. Give the environment such a workflow uses a main-only branch policy,
+so only the reviewed definition can reach its credentials.
 
 ## Dependency updates
 
