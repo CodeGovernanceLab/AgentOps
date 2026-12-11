@@ -1185,8 +1185,19 @@ class Coordinator:
             lines.extend(f"- {b}" for b in blockers)
         return "\n".join(lines)
 
+    @staticmethod
+    def reason_key(reason):
+        """Category of an escalation reason: the text before details such as paths or counts."""
+        return re.split(r"[(:]", str(reason), maxsplit=1)[0].strip().lower()
+
     def escalate(self, gh, repo, n, labels, cid, st, reason, blockers=(), context=None):
-        first = st.get("escalated") != reason
+        # One card per pull request and reason category; a later head or a cleared state does not re-page the owner.
+        notified = st.setdefault("notified_reasons", [])
+        key = self.reason_key(reason)
+        first = st.get("escalated") != reason and key not in notified
+        if first:
+            notified.append(key)
+            del notified[:-10]
         self.label(gh, repo, n, labels, add=[NEEDS_HUMAN], remove=[NEEDS_FIX])
         if first and self.owner_login:
             self.act(gh, "POST", f"/repos/{repo}/issues/{n}/assignees", {"assignees": [self.owner_login]})

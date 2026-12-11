@@ -459,6 +459,19 @@ class AutolandTests(unittest.TestCase):
         self.assertEqual(len(c.findings(g, REPO, 1, SHA, "P3")), 3)
         self.assertIsNone(c.findings(g, REPO, 1, "c" * 40, "P2"))
 
+    def test_escalation_card_sent_once_per_reason_category(self):
+        fake = Fake({})
+        c = al.Coordinator({"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss"},
+                           token_fn=lambda role, owner: role, client=lambda tok: fake, out=lambda m: None)
+        st = {}
+        cards = lambda: [w for w in fake.writes if w[0] == "POST" and w[1].endswith("/comments") and "needs a human" in w[2]["body"]]
+        c.escalate(fake, REPO, 1, [], None, st, "changes owner paths: a.json")
+        st.pop("escalated", None)  # PR made progress, then blocks again on another path
+        c.escalate(fake, REPO, 1, [], None, st, "changes owner paths: b.json")
+        self.assertEqual(len(cards()), 1)
+        c.escalate(fake, REPO, 1, [], None, st, "no progress (same failure on 3 consecutive pushes)")
+        self.assertEqual(len(cards()), 2)
+
     def test_workflow_403_merge_refusal_escalates_immediately_without_retry(self):
         extra = {f"/repos/{REPO}/pulls/1/files": [{"filename": ".github/workflows/ci.yml"}]}
         r = routes(pr(labels=[{"name": "owner-approved"}]), [ok_run], [ai_ok, risk_ok,
