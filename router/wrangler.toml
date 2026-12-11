@@ -10,3 +10,4 @@ crons = ["23 */2 * * *"]
 #   COORDINATOR_APP_ID, BUILDER_LOGIN, ALLOWED_OWNERS, REVIEWER_LOGINS, DISPATCH_REPO
 # Secrets: WEBHOOK_SECRET, COORDINATOR_PRIVATE_KEY
 # Optional alert secrets: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+# Optional var: COORDINATOR_LOGIN (default cgl-agent-coordinator[bot]), whose decision cards are alerted

@@ -612,6 +612,15 @@ class AutolandTests(unittest.TestCase):
         self.assertNotIn("Owner Decision Card", plain)
         self.assertEqual(plain, "@boss needs a human: private gate missing.")
 
+    def test_decision_card_matches_router_fixture(self):
+        # The router parses this card for Telegram alerts (router/test/fixtures/decision-card.md).
+        # If the card changes, regenerate the fixture so the router test checks the new layout.
+        card = al.Coordinator.format_decision_card(
+            "boss", "changes owner paths: .github/CODEOWNERS",
+            context={"pr": pr(changed_files=4, additions=82, deletions=15), "runs": [ok_run], "statuses": {}, "found": []})
+        fixture = (ROOT / "router/test/fixtures/decision-card.md").read_text()
+        self.assertEqual(card + "\n", fixture)
+
     def test_policy_inherits_top_level_blocking_severity(self):
         med = receipt(True, "- **[MEDIUM]** `a.py`: logic bug")
         # Top-level P1 makes MEDIUM advisory without needing an autoland sub-block override.
