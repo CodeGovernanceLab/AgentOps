@@ -6,6 +6,7 @@ import worker, {
   verifySignature,
   targets,
   telegramAlert,
+  workflowAlertIsNew,
   sendTelegramAlert,
   appJwt,
   dispatchAll,
@@ -438,4 +439,17 @@ test("checkAutolandWatchdog and scheduled: sends Telegram alert on startup_failu
   tgMessages.length = 0;
   await assert.rejects(() => worker.scheduled({ cron: "23 */2 * * *" }, env), /502/);
   assert.ok(tgMessages.some((m) => m.includes("Reconcile 定时触发失败")));
+});
+
+test("workflowAlertIsNew: first failure pages, repeats do not, success re-arms", async () => {
+  const store = new Map();
+  const cache = { match: async (k) => store.get(k), put: async (k, v) => { store.set(k, v); }, delete: async (k) => store.delete(k) };
+  const ev = (conclusion, branch = "main") => ({ action: "completed", repository: { full_name: "o/r" },
+    workflow_run: { workflow_id: 7, head_branch: branch, conclusion } });
+  assert.equal(await workflowAlertIsNew(ev("failure"), cache), true);
+  assert.equal(await workflowAlertIsNew(ev("failure"), cache), false);
+  assert.equal(await workflowAlertIsNew(ev("failure", "other"), cache), true);
+  assert.equal(await workflowAlertIsNew(ev("success"), cache), false);
+  assert.equal(await workflowAlertIsNew(ev("failure"), cache), true);
+  assert.equal(await workflowAlertIsNew(ev("failure"), undefined), true);
 });

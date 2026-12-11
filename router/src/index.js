@@ -314,6 +314,30 @@ export function telegramAlert(event, p, allowedOwners = "", coordinatorLogin = D
   return null;
 }
 
+// A workflow that keeps failing pages once: the first failure is sent, repeats are not, and a
+// success on the same workflow and branch re-arms it. State lives in the Workers Cache API
+// (per data center), so a rare duplicate is possible; a missed first failure is not.
+const FAILING_TTL_SECONDS = 14 * 24 * 3600;
+
+function failingKey(p) {
+  const run = p.workflow_run || {};
+  const id = run.workflow_id ?? run.path ?? run.name ?? "unknown";
+  return `https://agentops-router.invalid/failing/${encodeURIComponent(p.repository?.full_name || "")}/${encodeURIComponent(String(id))}/${encodeURIComponent(run.head_branch || "")}`;
+}
+
+export async function workflowAlertIsNew(p, cache) {
+  const run = p.workflow_run;
+  if (!cache || !run || p.action !== "completed") return true;
+  const key = failingKey(p);
+  if (run.conclusion === "success") {
+    await cache.delete(key);
+    return false;
+  }
+  if (await cache.match(key)) return false;
+  await cache.put(key, new Response("1", { headers: { "cache-control": `max-age=${FAILING_TTL_SECONDS}` } }));
+  return true;
+}
+
 export async function sendTelegramAlert(env, text, fetchImpl = fetch) {
   const token = String(env.TELEGRAM_BOT_TOKEN || "").trim();
   const chatId = String(env.TELEGRAM_CHAT_ID || "").trim();
@@ -341,7 +365,14 @@ export default {
     const event = request.headers.get("x-github-event") || "";
     let payload;
     try { payload = JSON.parse(body); } catch { return new Response("bad json\n", { status: 400 }); }
-    const alertText = telegramAlert(event, payload, env.ALLOWED_OWNERS || "", env.COORDINATOR_LOGIN || undefined);
+    let alertText = telegramAlert(event, payload, env.ALLOWED_OWNERS || "", env.COORDINATOR_LOGIN || undefined);
+    if (event === "workflow_run" && (alertText || payload.workflow_run?.conclusion === "success")) {
+      try {
+        if (!(await workflowAlertIsNew(payload, globalThis.caches?.default))) alertText = null;
+      } catch (err) {
+        console.error("failure dedupe skipped:", String(err));
+      }
+    }
     let alerted = false;
     if (alertText) {
       try {
