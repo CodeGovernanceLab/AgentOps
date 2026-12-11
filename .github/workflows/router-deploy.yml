@@ -1,8 +1,15 @@
 name: Deploy webhook router
 
-# Manual, owner-approved deployment of the Cloudflare Worker that turns Coordinator App
-# webhooks into Autoland runs. The router-production environment requires the owner's approval.
+# Deploys the Cloudflare Worker that turns Coordinator App webhooks into Autoland runs.
+# Router changes reach main only through a reviewed pull request, so a push to main that
+# touches router/ deploys without a second approval. The router-production environment is
+# limited to main; manual runs stay available for redeploys.
 on:
+  push:
+    branches: [main]
+    paths:
+      - "router/**"
+      - ".github/workflows/router-deploy.yml"
   workflow_dispatch:
 
 permissions:

@@ -26,10 +26,12 @@ agentops-router Cron Trigger (hourly)
    `AGENTOPS_COORDINATOR_LOGIN`.
 3. **`coordinator` environment** (deployment branch `main` only): secrets
    `COORDINATOR_PRIVATE_KEY`, `CI_PRIVATE_KEY`.
-4. **`router-production` environment** (branch `main`, required reviewer = owner):
+4. **`router-production` environment** (deployment branch `main` only, no required
+   reviewer: the router PR was already reviewed):
    secrets `CLOUDFLARE_API_TOKEN` (Workers Scripts: Edit), `CLOUDFLARE_ACCOUNT_ID`,
    `ROUTER_WEBHOOK_SECRET` (random), `ROUTER_COORDINATOR_PRIVATE_KEY`.
-5. **Deploy** with the "Deploy webhook router" workflow and approve it; the log
+5. **Deploy**: a merge to `main` that touches `router/` deploys automatically; run the
+   "Deploy webhook router" workflow by hand for the first deploy or a redeploy. The log
    shows the `workers.dev` URL.
 6. **Webhook** on the Coordinator App: active, URL = router, secret =
    `ROUTER_WEBHOOK_SECRET`, events *Check suite*, *Issue comments*,
