@@ -9,7 +9,10 @@ const enc = new TextEncoder();
 const DISPATCH_STATUS_CONTEXTS = new Set(["risk-gate", "ai-review", "clearing-label"]);
 const DISPATCH_SUITE_CONCLUSIONS = new Set(["success", "failure", "cancelled", "timed_out"]);
 const ALERT_WORKFLOW_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure"]);
-const IGNORED_ALERT_WORKFLOW_EVENTS = new Set(["pull_request", "pull_request_target"]);
+// PR runs and Dependabot update jobs ("dynamic") already show up on their pull requests.
+const IGNORED_ALERT_WORKFLOW_EVENTS = new Set(["pull_request", "pull_request_target", "dynamic"]);
+// Re-approval cards caused only by a stale base: an agent updates the branch, and the fresh head raises its own card if approval is still needed.
+const SILENT_DECISION_REASONS = [/branch is behind base/i];
 const DEFAULT_MAX_STALE_MINUTES = 150;
 const DEFAULT_ALERT_LOOKBACK_MINUTES = 130;
 
@@ -264,6 +267,7 @@ export function decisionCardAlert(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGI
   const head = body.match(/^@\S+ needs a human: (.+?)\.?\s*$/m);
   if (!head) return null;
   const reason = head[1];
+  if (SILENT_DECISION_REASONS.some((re) => re.test(reason))) return null;
   const action = cardField(body, "Action / rollback");
   const kind = issue.pull_request ? "PR" : "Issue";
   const lines = [
@@ -293,6 +297,9 @@ export function telegramAlert(event, p, allowedOwners = "", coordinatorLogin = D
     if (p.action !== "completed" || !run) return null;
     if (!ALERT_WORKFLOW_CONCLUSIONS.has(run.conclusion || "")) return null;
     if (IGNORED_ALERT_WORKFLOW_EVENTS.has(run.event || "")) return null;
+    // Only the default branch reports state the owner relies on; feature-branch failures surface on their PRs.
+    const defaultBranch = p.repository?.default_branch;
+    if (defaultBranch && run.head_branch && run.head_branch !== defaultBranch) return null;
     const lines = [
       `⚠️ Actions 失败 · ${repo}`,
       `Workflow: ${run.name || "unknown"}（触发: ${run.event || "unknown"}，分支: ${run.head_branch || "-"}）`,

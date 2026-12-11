@@ -166,6 +166,10 @@ test("telegramAlert: workflow_run failures and Autoland decision cards only", ()
   assert.equal(telegramAlert("workflow_run", wf({ event: "pull_request" }), OWNERS), null);
   assert.equal(telegramAlert("workflow_run", wf({ event: "pull_request_target" }), OWNERS), null);
   assert.equal(telegramAlert("workflow_run", wf({}), "other"), null);
+  assert.equal(telegramAlert("workflow_run", wf({ event: "dynamic" }), OWNERS), null);
+  const withDefault = (over) => ({ ...wf(over), repository: { ...repo, default_branch: "main" } });
+  assert.ok(telegramAlert("workflow_run", withDefault({}), OWNERS));
+  assert.equal(telegramAlert("workflow_run", withDefault({ event: "push", head_branch: "chore/x" }), OWNERS), null);
 
   // The needs-human label alone no longer alerts: the decision card carries the details.
   const labeled = { action: "labeled", label: { name: "needs-human" }, repository: repo,
@@ -198,6 +202,8 @@ test("telegramAlert: workflow_run failures and Autoland decision cards only", ()
   // Other commenters, edits and non-escalation comments are ignored.
   assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "someone", type: "User" }, body: card } }), OWNERS), null);
   assert.equal(telegramAlert("issue_comment", ev({ action: "edited" }), OWNERS), null);
+  const behind = card.replace("changes owner paths: .github/CODEOWNERS.", "branch is behind base while owner-approved; update branch manually to avoid silently invalidating approval.");
+  assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: behind } }), OWNERS), null);
   assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: "**Autoland:** merged" } }), OWNERS), null);
 });
 
