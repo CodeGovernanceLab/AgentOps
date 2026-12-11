@@ -357,13 +357,14 @@ class AutolandTests(unittest.TestCase):
         c2.evaluate(REPO, 1)
         self.assertEqual(ci2.writes, [])
 
-    def _ops(self, labels, policy, user=None, ci=True):
+    def _ops(self, labels, policy, user=None, ci=True, fresh=None):
         issue = {"number": 5, "state": "open", "labels": [{"name": x} for x in labels],
                  "user": user or {"login": "cgl-agent-builder[bot]", "type": "Bot"},
                  "repository_url": f"https://api.github.com/repos/{REPO}"}
         fake = Fake({f"/repos/{REPO}": {"default_branch": "main"},
                      f"/repos/{REPO}/contents/.github/governance/policy.json": b64(policy),
-                     "/search/issues": {"items": [issue]}})
+                     "/search/issues": {"items": [issue]},
+                     f"/repos/{REPO}/issues/5": fresh if fresh is not None else issue})
         cif = Fake({}) if ci else None
         c = al.Coordinator({"AGENTOPS_OWNERS": "acme"}, token_fn=lambda role, o: role if role == "coordinator" or cif else None,
                            client=lambda tok: {"coordinator": fake, "ci": cif}[tok], out=lambda *_: None)
@@ -380,6 +381,14 @@ class AutolandTests(unittest.TestCase):
         res, fake, ci = self._ops(["agentops:run/research.yml", "agentops:enable/guard.yml"], pol)
         self.assertEqual(ci.writes, [])
         self.assertTrue(any("refused" in (w[2] or {}).get("body", "") for w in fake.writes if w[0] == "POST"))
+
+    def test_ops_request_rechecks_the_live_issue(self):
+        pol = {"autoland": {"ops_dispatch": ["guard.yml"]}}
+        live = {"number": 5, "state": "open", "labels": [], "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"}}
+        _res, fake, ci = self._ops(["agentops:run/guard.yml"], pol, fresh=live)
+        self.assertEqual((ci.writes, [w for w in fake.writes if w[0] != "GET"]), ([], []))
+        _res, fake, ci = self._ops(["agentops:run/guard.yml"], pol, fresh={**live, "state": "closed"})
+        self.assertEqual(ci.writes, [])
 
     def test_ops_request_ignores_other_authors_and_missing_ci(self):
         pol = {"autoland": {"ops_dispatch": ["guard.yml"]}}
@@ -565,7 +574,7 @@ class AutolandTests(unittest.TestCase):
         # Workflow-403 escalation renders manual merge guidance instead of owner-approved.
         card_wf = al.Coordinator.format_decision_card(
             "boss",
-            "modifies .github/workflows (coordinator App lacks workflows permission; owner must merge manually)",
+            "modifies .github/workflows (GitHub refused the merge with 403; owner must merge manually)",
             context={"pr": rich_pr, "runs": [ok_run], "statuses": {}, "found": []},
         )
         self.assertIn("must merge manually", card_wf)

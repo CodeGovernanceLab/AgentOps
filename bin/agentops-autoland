@@ -938,6 +938,10 @@ class Coordinator:
         gh = self.api(repo.split("/")[0])
         if gh is None:
             return self.say(repo, n, "skipped: no coordinator token")
+        # Search results can be stale: act only on the issue as it is now.
+        issue = gh.get(f"/repos/{repo}/issues/{n}") or {}
+        if issue.get("pull_request") or issue.get("state") != "open" or not self.is_author(issue.get("user") or {}):
+            return "skip"
         labels = {lb["name"] for lb in issue.get("labels", [])}
         asks = sorted(name for name in labels if OPS_LABEL_RE.fullmatch(name))
         if not asks:
@@ -950,7 +954,10 @@ class Coordinator:
         ci = self.api(repo.split("/")[0], "ci")
         lines, done = [], True
         for name in asks:
-            self.label(gh, repo, n, labels, remove=[name])
+            # Removing the label claims the request; if another pass already removed it, do nothing.
+            status, _ = self.act(gh, "DELETE", f"/repos/{repo}/issues/{n}/labels/{urllib.parse.quote(name, safe='')}")
+            if status >= 300:
+                continue
             action, wf = OPS_LABEL_RE.fullmatch(name).groups()
             allowed = pol.get("ops_dispatch" if action == "run" else "ops_toggle", [])
             if not pol.get("enabled", True) or wf not in allowed:
@@ -968,6 +975,8 @@ class Coordinator:
             ok = status < 300
             done = done and ok
             lines.append(f"- `{action} {wf}` on `{branch}`: {'done' if ok else f'failed ({status})'}")
+        if not lines:
+            return "skip"
         self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": "Autoland:\n" + "\n".join(lines)})
         if done:
             self.act(gh, "PATCH", f"/repos/{repo}/issues/{n}", {"state": "closed", "state_reason": "completed"})
@@ -1136,7 +1145,7 @@ class Coordinator:
             ai_str = "exempt / pending"
         lower_reason = reason.lower()
         if "must merge manually" in lower_reason:
-            action_str = "Owner must merge manually (Coordinator App lacks workflows permission); rollback via single `git revert` of squash commit."
+            action_str = "Owner must merge manually (GitHub refused the Coordinator's merge with 403); rollback via single `git revert` of squash commit."
         elif "owner" in lower_reason or "risk-gate" in lower_reason:
             action_str = "Add `owner-approved` to approve; Autoland then merges. Rollback via single `git revert` of squash commit."
         else:
@@ -1496,7 +1505,7 @@ class Coordinator:
                 return self.say(repo, n, "labeled agent-approved")
             return self.waiting(gh, repo, n, labels, cid, st, pol, f"risk-gate: {desc}")
         workflow_reason = (
-            "modifies .github/workflows (coordinator App lacks workflows permission; owner must merge manually)"
+            "modifies .github/workflows (GitHub refused the merge with 403; owner must merge manually)"
         )
         if (
             st.get("escalated") == workflow_reason
