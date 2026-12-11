@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, createPublicKey, verify, createHmac } from "node:crypto";
@@ -198,6 +199,30 @@ test("telegramAlert: workflow_run failures and Autoland decision cards only", ()
   assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "someone", type: "User" }, body: card } }), OWNERS), null);
   assert.equal(telegramAlert("issue_comment", ev({ action: "edited" }), OWNERS), null);
   assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: "**Autoland:** merged" } }), OWNERS), null);
+});
+
+test("telegramAlert: parses the card Autoland generates, honors login and owner allowlist", () => {
+  const card = readFileSync(new URL("./fixtures/decision-card.md", import.meta.url), "utf8");
+  const ev = (login = "cgl-agent-coordinator[bot]", r = repo) => ({ action: "created", repository: r,
+    issue: { number: 7, title: "x".repeat(500), pull_request: {}, html_url: "https://github.com/o/r/pull/7" },
+    comment: { user: { login, type: "Bot" }, body: card } });
+  const m = telegramAlert("issue_comment", ev(), OWNERS);
+  assert.match(m, /原因: 改动了受保护路径/);
+  assert.match(m, /规模: 4 file\(s\) \(\+82\/-15\)/);
+  assert.match(m, /CI: 1 passed, 0 failed/);
+  assert.match(m, /AI 审查: clean/);
+  assert.match(m, /你要做: 打开链接 → Labels 勾选 owner-approved/);
+  assert.ok(m.split("\n").every((line) => line.length <= 220));
+  // Logins compare case-insensitively; a custom login replaces the default.
+  assert.ok(telegramAlert("issue_comment", ev("CGL-Agent-Coordinator[bot]"), OWNERS));
+  assert.equal(telegramAlert("issue_comment", ev(), OWNERS, "other-coordinator[bot]"), null);
+  assert.ok(telegramAlert("issue_comment", ev("other-coordinator[bot]"), OWNERS, "Other-Coordinator[bot]"));
+  // Repositories outside ALLOWED_OWNERS never alert.
+  assert.equal(telegramAlert("issue_comment", ev(), "someone-else"), null);
+  // An empty field does not swallow the next line.
+  const gap = card.replace(/- \*\*CI checks\*\*: .*/, "- **CI checks**:");
+  const g = telegramAlert("issue_comment", { ...ev(), comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: gap } }, OWNERS);
+  assert.doesNotMatch(g, /CI: - \*\*AI review/);
 });
 
 test("sendTelegramAlert and fetch: forwards workflow_run failure without failing when unset", async () => {

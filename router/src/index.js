@@ -242,16 +242,24 @@ function pick(table, text, fallback) {
   return fallback;
 }
 
-function cardField(body, name) {
-  const m = body.match(new RegExp(`\\*\\*${name}\\*\\*:\\s*(.+)`));
-  return m ? m[1].trim() : "";
+const DEFAULT_COORDINATOR_LOGIN = "cgl-agent-coordinator[bot]";
+const FIELD_MAX = 200;
+
+function clip(text, max = FIELD_MAX) {
+  return text.length > max ? text.slice(0, max - 3) + "..." : text;
 }
 
-export function decisionCardAlert(p, coordinatorLogin = "cgl-agent-coordinator[bot]") {
+// One card list item, on one line: `- **Name**: value`.
+function cardField(body, name) {
+  const m = body.match(new RegExp(`^- \\*\\*${name}\\*\\*:[ \\t]*([^\\n]+)$`, "m"));
+  return m ? clip(m[1].trim()) : "";
+}
+
+export function decisionCardAlert(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGIN) {
   const c = p.comment;
   const issue = p.issue;
   if (p.action !== "created" || !c || !issue) return null;
-  if (c.user?.login !== coordinatorLogin || c.user?.type !== "Bot") return null;
+  if (String(c.user?.login || "").toLowerCase() !== String(coordinatorLogin).toLowerCase() || c.user?.type !== "Bot") return null;
   const body = String(c.body || "");
   const head = body.match(/^@\S+ needs a human: (.+?)\.?\s*$/m);
   if (!head) return null;
@@ -260,9 +268,9 @@ export function decisionCardAlert(p, coordinatorLogin = "cgl-agent-coordinator[b
   const kind = issue.pull_request ? "PR" : "Issue";
   const lines = [
     `🔴 需要你处理 · ${p.repository.full_name}#${issue.number}`,
-    `${kind}: ${issue.title || "-"}`,
+    `${kind}: ${clip(issue.title || "-")}`,
     `原因: ${pick(REASON_ZH, reason, "需要你决定")}`,
-    `  (${reason.length > 160 ? reason.slice(0, 157) + "..." : reason})`,
+    `  (${clip(reason, 160)})`,
   ];
   const scope = cardField(body, "Diff scope");
   const ci = cardField(body, "CI checks");
@@ -275,7 +283,7 @@ export function decisionCardAlert(p, coordinatorLogin = "cgl-agent-coordinator[b
   return lines.join("\n");
 }
 
-export function telegramAlert(event, p, allowedOwners = "", coordinatorLogin = "cgl-agent-coordinator[bot]") {
+export function telegramAlert(event, p, allowedOwners = "", coordinatorLogin = DEFAULT_COORDINATOR_LOGIN) {
   const repo = p.repository?.full_name;
   if (!repo) return null;
   const owners = allowedOwners.split(/[\s,]+/).filter(Boolean).map((o) => o.toLowerCase());
