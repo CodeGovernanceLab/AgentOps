@@ -38,6 +38,9 @@ class Fake:
             data = self._get(path)
             return (200, data) if data is not None else (404, None)
         self.writes.append((method, path.split("?")[0], body))
+        forced = self.routes.get(("status", method, path.split("?")[0]))
+        if forced is not None:
+            return forced, None
         if path.endswith("/merge"):
             return self.routes.get("merge_status", 200), {"sha": "b" * 40}
         return 200, None
@@ -357,6 +360,63 @@ class AutolandTests(unittest.TestCase):
         c2.evaluate(REPO, 1)
         self.assertEqual(ci2.writes, [])
 
+    def _ops(self, labels, policy, user=None, ci=True, fresh=None, statuses=None):
+        issue = {"number": 5, "state": "open", "labels": [{"name": x} for x in labels],
+                 "user": user or {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+                 "repository_url": f"https://api.github.com/repos/{REPO}"}
+        fake = Fake({f"/repos/{REPO}": {"default_branch": "main"},
+                     f"/repos/{REPO}/contents/.github/governance/policy.json": b64(policy),
+                     "/search/issues": {"items": [issue]},
+                     f"/repos/{REPO}/issues/5": fresh if fresh is not None else issue})
+        cif = Fake(dict(statuses or {})) if ci else None
+        for key, code in (statuses or {}).items():
+            fake.routes[key] = code
+        c = al.Coordinator({"AGENTOPS_OWNERS": "acme"}, token_fn=lambda role, o: role if role == "coordinator" or cif else None,
+                           client=lambda tok: {"coordinator": fake, "ci": cif}[tok], out=lambda *_: None)
+        return c.reconcile(), fake, cif
+
+    def test_ops_request_runs_only_allowlisted_default_branch_workflows(self):
+        pol = {"autoland": {"ops_dispatch": ["guard.yml"], "ops_toggle": ["research.yml"]}}
+        res, fake, ci = self._ops(["agentops:run/guard.yml", "agentops:disable/research.yml"], pol)
+        self.assertIn(("POST", f"/repos/{REPO}/actions/workflows/guard.yml/dispatches", {"ref": "main"}), ci.writes)
+        self.assertIn(("PUT", f"/repos/{REPO}/actions/workflows/research.yml/disable", None), ci.writes)
+        self.assertTrue(any(w[0] == "DELETE" and "agentops%3Arun%2Fguard.yml" in w[1] for w in fake.writes))
+        self.assertIn(("PATCH", f"/repos/{REPO}/issues/5", {"state": "closed", "state_reason": "completed"}), fake.writes)
+        # Each list allows only its own action: a toggle entry cannot be started and vice versa.
+        res, fake, ci = self._ops(["agentops:run/research.yml", "agentops:enable/guard.yml"], pol)
+        self.assertEqual(ci.writes, [])
+        self.assertTrue(any("refused" in (w[2] or {}).get("body", "") for w in fake.writes if w[0] == "POST"))
+
+    def test_ops_request_rechecks_the_live_issue(self):
+        pol = {"autoland": {"ops_dispatch": ["guard.yml"]}}
+        live = {"number": 5, "state": "open", "labels": [], "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"}}
+        _res, fake, ci = self._ops(["agentops:run/guard.yml"], pol, fresh=live)
+        self.assertEqual((ci.writes, [w for w in fake.writes if w[0] != "GET"]), ([], []))
+        _res, fake, ci = self._ops(["agentops:run/guard.yml"], pol, fresh={**live, "state": "closed"})
+        self.assertEqual(ci.writes, [])
+
+    def test_ops_request_runs_once_and_never_retries(self):
+        pol = {"autoland": {"ops_dispatch": ["guard.yml"]}}
+        label_path = f"/repos/{REPO}/issues/5/labels/agentops%3Arun%2Fguard.yml"
+        # Another pass already claimed the label: nothing runs and nothing is posted.
+        _res, fake, ci = self._ops(["agentops:run/guard.yml"], pol, statuses={("status", "DELETE", label_path): 404})
+        self.assertEqual(ci.writes, [])
+        self.assertFalse([w for w in fake.writes if w[0] in ("POST", "PATCH")])
+        # A failed dispatch is reported once and the issue stays open for the agent to ask again.
+        dispatch = f"/repos/{REPO}/actions/workflows/guard.yml/dispatches"
+        _res, fake, ci = self._ops(["agentops:run/guard.yml"], pol, statuses={("status", "POST", dispatch): 500})
+        self.assertEqual(len([w for w in ci.writes if w[1] == dispatch]), 1)
+        body = next(w[2]["body"] for w in fake.writes if w[0] == "POST" and w[1].endswith("/comments"))
+        self.assertIn("failed (500)", body)
+        self.assertFalse([w for w in fake.writes if w[0] == "PATCH"])
+
+    def test_ops_request_ignores_other_authors_and_missing_ci(self):
+        pol = {"autoland": {"ops_dispatch": ["guard.yml"]}}
+        res, fake, ci = self._ops(["agentops:run/guard.yml"], pol, user={"login": "cgl-agent-builder[bot]", "type": "User"})
+        self.assertEqual((res[-1], fake.writes, ci.writes), ("skip", [], []))
+        res, fake, _ = self._ops(["agentops:run/guard.yml"], pol, ci=False)
+        self.assertNotIn(("PATCH", f"/repos/{REPO}/issues/5", {"state": "closed", "state_reason": "completed"}), fake.writes)
+
     def test_owner_overrides_take_precedence(self):
         cfg = {"AGENTOPS_POLICY_OVERRIDES": json.dumps({"ACME/App": {"merge_deploys": True}})}
         res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], policy={"autoland": {"merge_deploys": False}}), cfg)[2]
@@ -534,11 +594,18 @@ class AutolandTests(unittest.TestCase):
         # Workflow-403 escalation renders manual merge guidance instead of owner-approved.
         card_wf = al.Coordinator.format_decision_card(
             "boss",
-            "modifies .github/workflows (coordinator App lacks workflows permission; owner must merge manually)",
+            "modifies .github/workflows (GitHub refused the merge with 403; owner must merge manually)",
             context={"pr": rich_pr, "runs": [ok_run], "statuses": {}, "found": []},
         )
         self.assertIn("must merge manually", card_wf)
         self.assertNotIn("Add `owner-approved`", card_wf)
+        # Workflow edits needing approval: the owner adds the label and Autoland merges.
+        card_wf_ok = al.Coordinator.format_decision_card(
+            "boss", "modifies .github/workflows beyond pure SHA pin updates (x); owner approval needed",
+            context={"pr": rich_pr, "runs": [ok_run], "statuses": {}, "found": []},
+        )
+        self.assertIn("Add `owner-approved` to approve; Autoland then merges", card_wf_ok)
+        self.assertNotIn("must merge manually", card_wf_ok)
 
         # Non-contextual escalations stay concise without stub placeholder rows.
         plain = al.Coordinator.format_decision_card("boss", "private gate missing")
@@ -559,6 +626,64 @@ class AutolandTests(unittest.TestCase):
         # Top-level P1 makes MEDIUM advisory without needing an autoland sub-block override.
         res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[med], policy={"blocking_severity": "P1"}))[2]
         self.assertTrue(res.startswith("merged"))
+
+    def test_privileged_workflow_reason(self):
+        pin = "a" * 40
+        base = f"name: t\non: [pull_request]\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{pin}\n      - run: make test\n"
+        self.assertEqual(al.privileged_workflow_reason(base), "")
+        self.assertEqual(al.privileged_workflow_reason(base + "        env:\n          T: ${{ secrets.GITHUB_TOKEN }}\n"), "")
+        for label, text in [
+            ("secret", base + "        env:\n          K: ${{ secrets.API_KEY }}\n"),
+            ("inherit", base + "  r:\n    uses: o/r/.github/workflows/x.yml@" + pin + "\n    secrets: inherit\n"),
+            ("environment", base.replace("    runs-on", "    environment: prod\n    runs-on")),
+            ("oidc", base.replace("contents: read", "contents: read\n  id-token: write")),
+            ("write", base.replace("contents: read", "contents: write")),
+            ("target", base.replace("[pull_request]", "[pull_request_target]")),
+            ("no-perms", base.replace("permissions:\n  contents: read\n", "")),
+            ("unpinned", base.replace(f"@{pin}", "@v4")),
+            ("secret-index", base + "        env:\n          K: ${{ secrets['API_KEY'] }}\n"),
+            ("secret-dump", base + "      - run: echo '${{ toJSON(secrets) }}'\n"),
+            ("flow-write", base.replace("permissions:\n  contents: read\n", "permissions: {contents: write}\n")),
+            ("job-flow-write", base.replace("    runs-on", "    permissions: { pull-requests: write }\n    runs-on")),
+            ("docker", base + "      - uses: docker://alpine:3\n"),
+            ("quoted-flow-write", base.replace("permissions:\n  contents: read\n", 'permissions: { "contents": "write" }\n')),
+            ("quoted-block-write", base.replace("contents: read", '"contents": write')),
+            ("flow-environment", base.replace("jobs:\n", "jobs:\n  d: {runs-on: ubuntu-latest, environment: prod}\n")),
+            ("self-hosted", base.replace("ubuntu-latest", "[self-hosted, linux]")),
+            ("flow-uses", base + "      - {uses: actions/cache@v4}\n"),
+        ]:
+            with self.subTest(case=label):
+                self.assertNotEqual(al.privileged_workflow_reason(text), "")
+
+    def test_unprivileged_workflow_edit_merges_without_owner(self):
+        pin = "a" * 40
+        wf = f"name: t\non: [pull_request]\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{pin}\n      - run: make test\n"
+        files = [{"filename": ".github/workflows/tests.yml", "status": "added", "additions": 9, "deletions": 0, "patch": "@@"}]
+        extra = {f"/repos/{REPO}/pulls/1/files": files,
+                 f"/repos/{REPO}/contents/.github/workflows/tests.yml": b64(wf.encode())}
+        res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=extra))[2]
+        self.assertTrue(res.startswith("merged"), res)
+        priv = dict(extra)
+        priv[f"/repos/{REPO}/contents/.github/workflows/tests.yml"] = b64(wf.replace("contents: read", "contents: write").encode())
+        self.assertIn("write permissions", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=priv))[2])
+        removed = dict(extra)
+        removed[f"/repos/{REPO}/pulls/1/files"] = [{**files[0], "status": "removed"}]
+        self.assertIn("needs human", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=removed))[2])
+
+    def test_tagged_release_pin_is_accepted(self):
+        old_sha, new_sha = "1" * 40, "2" * 40
+        target = "actions/checkout"
+        wf = f"name: t\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: {target}@{new_sha} # v6.1.0\n"
+        patch = f"@@ -6,1 +6,1 @@\n-      - uses: {target}@{old_sha} # v6.0.0\n+      - uses: {target}@{new_sha} # v6.1.0\n"
+        extra = {f"/repos/{REPO}/pulls/1/files": [{"filename": ".github/workflows/ci.yml", "status": "modified",
+                                                   "additions": 1, "deletions": 1, "patch": patch}],
+                 f"/repos/{REPO}/contents/.github/workflows/ci.yml": b64(wf.encode()),
+                 f"/repos/{target}": {"default_branch": "main"},
+                 f"/repos/{target}/compare/{new_sha}...main": {"status": "diverged"},
+                 f"/repos/{target}/tags": [{"name": "v6.1.0", "commit": {"sha": new_sha}}]}
+        self.assertTrue(run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=extra))[2].startswith("merged"))
+        extra[f"/repos/{target}/tags"] = [{"name": "v6.0.0", "commit": {"sha": old_sha}}]
+        self.assertIn("nor a tagged release", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=extra))[2])
 
     def test_pure_workflow_sha_bump_merges_and_non_sha_workflow_changes_escalate(self):
         old_sha = "1" * 40
@@ -598,7 +723,7 @@ class AutolandTests(unittest.TestCase):
         bad_branch[f"/repos/{target}/compare/{new_sha}...main"] = {"status": "diverged"}
         res_div = run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=bad_branch))[2]
         self.assertIn("needs human", res_div)
-        self.assertIn("default branch", res_div)
+        self.assertIn("default branch", res_div)  # and no tag matches
 
         # Sneaking in permissions:, with:, run:, or an extra step -> rejected.
         for label, bad_patch, adds, dels in [

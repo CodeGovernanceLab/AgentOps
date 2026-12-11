@@ -42,6 +42,8 @@ FLAKE_RE = re.compile(
     r"HTTP (?:502|503|504)|received a shutdown signal|Connection reset by peer|TLS handshake timeout",
     re.I)
 RUN_LABEL = "agentops:run/"
+# Issue labels asking Autoland to start, disable or enable an allowlisted default-branch workflow.
+OPS_LABEL_RE = re.compile(r"agentops:(run|disable|enable)/([\w.-]+\.ya?ml)")
 # Changes to the rules themselves always go to the owner.
 GOVERNANCE_PATHS = [".github/governance", "governance/policy.json", "governance/merge_gate.py", "CODEOWNERS", ".github/CODEOWNERS"]
 GATE_SYNC_TEST_PATH_RE = re.compile(r"^governance/tests/test_merge_gate(?:_[A-Za-z0-9_]+)?\.py$")
@@ -50,9 +52,39 @@ USES_SHA_LINE_RE = re.compile(
     r"^(\s*(?:-\s*)?uses:\s*)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)((?:/[^\s@#]+)?)@([0-9a-f]{40})(\s*(?:#.*)?)$"
 )
 VERSION_COMMENT_RE = re.compile(r"^#(?:\s+v?[A-Za-z0-9._-]+)?$")
+_PRIVILEGED_WORKFLOW_RES = [
+    # Any mention of the secrets context except `secrets.GITHUB_TOKEN`: index, whole-context and inherit forms too.
+    (re.compile(r"\bsecrets\b(?!\.GITHUB_TOKEN\b)"), "uses secrets"),
+    (re.compile(r"(?:^|[\s{,])['\"]?environment['\"]?\s*:", re.M), "uses an environment"),
+    (re.compile(r"\bself-hosted\b"), "runs on a self-hosted runner"),
+    (re.compile(r"\bid-token\b"), "requests an OIDC token"),
+    (re.compile(r"\b(pull_request_target|workflow_run)\b"), "privileged trigger"),
+    # Any `write` scope, block or flow style, quoted keys too (`permissions: {"contents": write}`).
+    (re.compile(r"\bwrite-all\b|[\s{,]['\"]?[a-z-]+['\"]?\s*:\s*['\"]?write\b"), "write permissions"),
+]
+_USES_RE = re.compile(r"(?:^|[\s{,])['\"]?uses['\"]?\s*:\s*['\"]?([^'\"\s#,}]+)", re.M)
+
+
+def privileged_workflow_reason(text: str) -> str:
+    """Why a workflow file is privileged (needs the owner to change), or "" when it is not."""
+    for rx, why in _PRIVILEGED_WORKFLOW_RES:
+        if rx.search(text):
+            return why
+    if not re.search(r"^permissions\s*:", text, re.M):
+        return "no top-level permissions (default token scope)"
+    for ref in _USES_RE.findall(text):
+        if ref.startswith("./"):
+            continue
+        if ref.startswith("docker://"):
+            if "@sha256:" not in ref:
+                return f"unpinned uses: {ref}"
+            continue
+        if not re.fullmatch(r"[^@]+@[0-9a-f]{40}", ref):
+            return f"unpinned uses: {ref}"
+    return ""
 DEFAULTS = {"enabled": True, "merge_deploys": False, "blocking_severity": "P2", "owner_paths": [],
             "dependabot_auto": ["patch", "minor"], "dependabot_major": "review",
-            "agent_dispatch": [],
+            "agent_dispatch": [], "ops_dispatch": [], "ops_toggle": [],
             "flake_rerun_jobs": ["Repository hygiene", "Emulator Smoke Tests", "Gitleaks"],
             "lease_hours": 12, "max_flake_reruns": 3,
             "stuck": {"same_fingerprint": 3, "oscillation": True, "max_hours": 72}}
@@ -894,6 +926,65 @@ class Coordinator:
                              {"ref": pr["base"]["ref"], "inputs": {"pr": str(n)}})
         return self.say(repo, n, f"agent run {wf}: {'started' if status < 300 else f'failed ({status})'}")
 
+    def ops_request(self, repo: str, issue: dict) -> str:
+        """Start, disable or enable a workflow a Builder issue asks for, only if the repository allows it.
+
+        The workflow file and action must be listed in the default branch's policy
+        (`ops_dispatch` to start, `ops_toggle` to disable or enable); runs use the
+        default-branch definition with no inputs, so an agent cannot change what runs.
+        """
+        n = issue["number"]
+        if not self.owned(repo) or issue.get("pull_request") or issue.get("state") != "open":
+            return "skip"
+        if not self.is_author(issue.get("user") or {}):
+            return "skip"
+        gh = self.api(repo.split("/")[0])
+        if gh is None:
+            return self.say(repo, n, "skipped: no coordinator token")
+        # Search results can be stale: act only on the issue as it is now.
+        issue = gh.get(f"/repos/{repo}/issues/{n}") or {}
+        if issue.get("pull_request") or issue.get("state") != "open" or not self.is_author(issue.get("user") or {}):
+            return "skip"
+        labels = {lb["name"] for lb in issue.get("labels", [])}
+        asks = sorted(name for name in labels if OPS_LABEL_RE.fullmatch(name))
+        if not asks:
+            return "skip"
+        meta = gh.get(f"/repos/{repo}") or {}
+        branch = meta.get("default_branch")
+        if not branch:
+            return self.say(repo, n, "skipped: default branch unknown")
+        pol = self.policy(gh, repo, branch)
+        ci = self.api(repo.split("/")[0], "ci")
+        lines, done = [], True
+        for name in asks:
+            # Removing the label claims the request; if another pass already removed it, do nothing.
+            status, _ = self.act(gh, "DELETE", f"/repos/{repo}/issues/{n}/labels/{urllib.parse.quote(name, safe='')}")
+            if status >= 300:
+                continue
+            action, wf = OPS_LABEL_RE.fullmatch(name).groups()
+            allowed = pol.get("ops_dispatch" if action == "run" else "ops_toggle", [])
+            if not pol.get("enabled", True) or wf not in allowed:
+                lines.append(f"- `{action} {wf}`: refused, not in this repository's "
+                             f"`autoland.{'ops_dispatch' if action == 'run' else 'ops_toggle'}`")
+                continue
+            if ci is None:
+                lines.append(f"- `{action} {wf}`: not run, no CI identity")
+                done = False
+                continue
+            if action == "run":
+                status, _ = self.act(ci, "POST", f"/repos/{repo}/actions/workflows/{wf}/dispatches", {"ref": branch})
+            else:
+                status, _ = self.act(ci, "PUT", f"/repos/{repo}/actions/workflows/{wf}/{action}")
+            ok = status < 300
+            done = done and ok
+            lines.append(f"- `{action} {wf}` on `{branch}`: {'done' if ok else f'failed ({status})'}")
+        if not lines:
+            return "skip"
+        self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": "Autoland:\n" + "\n".join(lines)})
+        if done:
+            self.act(gh, "PATCH", f"/repos/{repo}/issues/{n}", {"state": "closed", "state_reason": "completed"})
+        return self.say(repo, n, "ops request: " + "; ".join(line[2:] for line in lines))
+
     def has_coordinator_merge_pollution(self, commits) -> bool:
         """True when a Dependabot PR has coordinator/branch-update merge commits mixed in."""
         if not commits or len(commits) < 2:
@@ -1056,10 +1147,10 @@ class Coordinator:
         else:
             ai_str = "exempt / pending"
         lower_reason = reason.lower()
-        if "must merge manually" in lower_reason or ".github/workflows" in lower_reason:
-            action_str = "Owner must merge manually (Coordinator App lacks workflows permission); rollback via single `git revert` of squash commit."
+        if "must merge manually" in lower_reason:
+            action_str = "Owner must merge manually (GitHub refused the Coordinator's merge with 403); rollback via single `git revert` of squash commit."
         elif "owner" in lower_reason or "risk-gate" in lower_reason:
-            action_str = "Add `owner-approved` to approve merge; rollback via single `git revert` of squash commit."
+            action_str = "Add `owner-approved` to approve; Autoland then merges. Rollback via single `git revert` of squash commit."
         else:
             action_str = "Review blockers below and push fix or comment guidance."
         lines = [
@@ -1280,9 +1371,47 @@ class Coordinator:
             cmp_data = client.get(
                 f"/repos/{target_repo}/compare/{new_sha}...{urllib.parse.quote(default_branch, safe='')}"
             )
-            if not isinstance(cmp_data, dict) or cmp_data.get("status") not in ("ahead", "identical"):
-                return False, f"{new_sha[:8]} is not on {target_repo} default branch {default_branch}"
+            on_default = isinstance(cmp_data, dict) and cmp_data.get("status") in ("ahead", "identical")
+            if not on_default and not self.is_tagged_commit(client, target_repo, new_sha):
+                return False, f"{new_sha[:8]} is neither on {target_repo} default branch {default_branch} nor a tagged release"
         return True, f"pure workflow SHA pin update ({len(seen)} verified)"
+
+    @staticmethod
+    def is_tagged_commit(client, repo: str, sha: str) -> bool:
+        """True when `sha` is the commit of one of the repository's tags (release branches included)."""
+        try:
+            tags = client.pages(f"/repos/{repo}/tags?per_page=100") or []
+        except (ApiError, urllib.error.URLError, TimeoutError):
+            return False
+        return any(((t.get("commit") or {}).get("sha") or "") == sha for t in tags if isinstance(t, dict))
+
+    def verify_unprivileged_workflow_pr(self, gh, repo, n, head_sha: str) -> tuple[bool, str]:
+        """Allow workflow edits without the owner when every touched workflow is unprivileged at head.
+
+        Unprivileged: explicit read-only `permissions`, no secrets (other than GITHUB_TOKEN), no
+        environment, no OIDC, no privileged triggers, and every remote `uses:` pinned to a full SHA.
+        Deleting or renaming a workflow always needs the owner (it can remove a safety check).
+        """
+        files = gh.pages(f"/repos/{repo}/pulls/{n}/files") or []
+        wf = [f for f in files if WORKFLOW_PATH_RE.match(f.get("filename") or "")
+               or WORKFLOW_PATH_RE.match(f.get("previous_filename") or "")]
+        if not wf:
+            return False, "no workflow files"
+        for f in wf:
+            fname = f.get("filename") or ""
+            if f.get("status") not in ("modified", "added") or f.get("previous_filename"):
+                return False, f"{fname}: workflow {f.get('status')}"
+            obj = gh.get(f"/repos/{repo}/contents/{fname}?ref={urllib.parse.quote(head_sha, safe='')}")
+            if not isinstance(obj, dict) or "content" not in obj:
+                return False, f"unable to read {fname} at head"
+            try:
+                text = base64.b64decode(obj["content"]).decode("utf-8")
+            except (ValueError, UnicodeDecodeError):
+                return False, f"unable to decode {fname}"
+            reason = privileged_workflow_reason(text)
+            if reason:
+                return False, f"{fname}: {reason}"
+        return True, f"unprivileged workflow edits ({len(wf)} file(s))"
 
     def verify_allowlisted_gate_sync_pr(
         self,
@@ -1359,6 +1488,9 @@ class Coordinator:
             if wf_files:
                 pure_ok, wf_reason = self.verify_pure_workflow_sha_pr(gh, repo, n, sha)
                 if not pure_ok:
+                    pure_ok, low_reason = self.verify_unprivileged_workflow_pr(gh, repo, n, sha)
+                    wf_reason = wf_reason if pure_ok else f"{wf_reason}; {low_reason}"
+                if not pure_ok:
                     return self.escalate(
                         gh, repo, n, labels, cid, st,
                         f"modifies .github/workflows beyond pure SHA pin updates ({wf_reason}); owner approval needed",
@@ -1376,10 +1508,10 @@ class Coordinator:
                 return self.say(repo, n, "labeled agent-approved")
             return self.waiting(gh, repo, n, labels, cid, st, pol, f"risk-gate: {desc}")
         workflow_reason = (
-            "modifies .github/workflows (coordinator App lacks workflows permission; owner must merge manually)"
+            "modifies .github/workflows (GitHub refused the merge with 403; owner must merge manually)"
         )
         if (
-            st.get("escalated") == workflow_reason
+            "owner must merge manually" in str(st.get("escalated") or "")
             and st.get("escalated_head") == sha
             and NEEDS_HUMAN in labels
         ):
@@ -1514,6 +1646,23 @@ class Coordinator:
             for it in items:
                 repo = it["repository_url"].split("/repos/")[1]
                 results.append(self.evaluate(repo, it["number"]))
+            # Ops requests: open Builder issues carrying an agentops:run|disable|enable label.
+            asks = []
+            for author in self.authors:
+                if not author.endswith("[bot]"):
+                    continue
+                q = f"is:issue is:open user:{owner} author:app/{author[:-5]}"
+                try:
+                    asks += gh.pages(f"/search/issues?q={urllib.parse.quote(q)}", "items")
+                except (ApiError, urllib.error.URLError, TimeoutError) as err:
+                    self.out(f"{owner}: issue search failed ({err})")
+            for it in asks:
+                if any(OPS_LABEL_RE.fullmatch(lb.get("name", "")) for lb in it.get("labels", [])):
+                    repo = it["repository_url"].split("/repos/")[1]
+                    try:
+                        results.append(self.ops_request(repo, it))
+                    except (ApiError, urllib.error.URLError, TimeoutError) as err:
+                        results.append(self.say(repo, it["number"], f"GitHub API error ({err}); request not completed, ask again if it is still needed"))
         return results
 
 

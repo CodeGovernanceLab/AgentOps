@@ -116,8 +116,8 @@ immediately without a pull request in the target repository.
 
 ## Verification workflows agents can run
 
-Agents cannot start workflows (both Apps have `actions: read`), so deploy
-workflows stay out of their reach. Verification workflows that need a manual
+Agents cannot start workflows themselves (both Apps have `actions: read`), so
+deploy workflows stay out of their reach. Verification workflows that need a manual
 start (screenshots, visual checks, long suites) are listed per repository in
 `autoland.agent_dispatch`. An agent adds the label `agentops:run/<file>.yml` to
 its PR; Autoland removes the label and, if the file is listed, starts the
@@ -130,6 +130,29 @@ come back as checks and artifacts, which the Builder App can read.
 Verification must not need real accounts or personal data: workflows render
 with synthetic or demo data, so their artifacts are safe even in public
 repositories. Production checks that need real credentials stay with the owner.
+
+## Ops workflows agents can request
+
+Routine operations that need no judgement (starting a read-only audit, pausing or
+resuming a research schedule) go through the same CI App, so no development host
+holds a key that can start workflows. An agent opens an issue in the target
+repository with one or more labels:
+
+| Label | Effect | Allowed when the file is listed in |
+| --- | --- | --- |
+| `agentops:run/<file>.yml` | start the default-branch workflow with no inputs | `autoland.ops_dispatch` |
+| `agentops:disable/<file>.yml` | disable the workflow | `autoland.ops_toggle` |
+| `agentops:enable/<file>.yml` | enable the workflow | `autoland.ops_toggle` |
+
+The reconcile pass picks these issues up (Builder-authored, open), removes each
+label, acts once, comments the result, and closes the issue when every action
+succeeded. A failed action is not retried; the agent asks again. The lists are read
+from the default branch's policy (an owner path) or the owner's
+`AGENTOPS_POLICY_OVERRIDES`. Unlike `agent_dispatch`, listed workflows run reviewed
+default-branch code and may use secrets, so list only workflows that are read-only
+or safe to repeat. Never list a workflow that deploys or writes secrets, IAM or
+trading state. Give the environment such a workflow uses a main-only branch policy,
+so only the reviewed definition can reach its credentials.
 
 ## Dependency updates
 
@@ -151,6 +174,7 @@ With `dependabot[bot]` in `AGENTOPS_AUTHORS`:
 | failing tests, lint, types, formatting | stuck PRs (no progress) |
 | review findings at blocking severity | P0 security findings, leaked credentials |
 | infrastructure flakes (rerun) | deploys, secrets, IAM, trading, money |
+| workflow edits that stay unprivileged (read-only `permissions`, no secrets, environment, OIDC, privileged triggers or self-hosted runners, all `uses:` SHA-pinned), action pins to default-branch or tagged commits | workflow edits touching secrets, environments, OIDC, write permissions, privileged triggers or self-hosted runners; deleted or renamed workflows |
 | conflicts, branch behind base | authority grants, governance and policy changes |
 | dependency updates | merges in `merge_deploys` repositories, `owner_paths` |
 
