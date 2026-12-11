@@ -110,9 +110,10 @@ merge into `needs-human` until the owner adds `owner-approved`. `owner_paths`
 lists paths whose changes always need the owner.
 
 Precedence: built-in defaults < organization `.github/governance/autoland.json`
-< repository policy < the owner-managed `AGENTOPS_POLICY_OVERRIDES` repository
-variable of this repository (JSON keyed by `owner/repo`), which takes effect
-immediately without a pull request in the target repository.
+< repository policy < the owner-managed `AGENTOPS_POLICY_OVERRIDES` secret of
+this repository's `coordinator` environment (JSON keyed by `owner/repo`), which
+takes effect immediately without a pull request in the target repository. It is
+a secret so public run logs show `***` instead of repository names.
 
 ## Verification workflows agents can run
 
