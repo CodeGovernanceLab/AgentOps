@@ -11,12 +11,29 @@
   "Pigbibi/PersonalAIService": {
     "merge_deploys": true
   },
-  "QuantStrategyLab/quantstrategylab.github.io": {
-    "merge_deploys": true
+  "QuantStrategyLab/CharlesSchwabPlatform": {
+    "ops_toggle": [
+      "execution-report-heartbeat.yml"
+    ]
+  },
+  "QuantStrategyLab/HkEquityStrategies": {
+    "ops_toggle": [
+      "drift-check.yml"
+    ]
+  },
+  "QuantStrategyLab/InteractiveBrokersPlatform": {
+    "ops_toggle": [
+      "execution-report-heartbeat.yml"
+    ]
   },
   "QuantStrategyLab/QuantInternalOps": {
     "ops_dispatch": [
       "ops-free-tier-guard.yml"
+    ]
+  },
+  "QuantStrategyLab/QuantRuntimeSettings": {
+    "ops_toggle": [
+      "runtime-artifact-evidence-gate.yml"
     ]
   },
   "QuantStrategyLab/UsEquitySnapshotPipelines": {
@@ -29,5 +46,8 @@
       "tqqq-p3-replay-recovery.yml",
       "portfolio-candidate-readiness.yml"
     ]
+  },
+  "QuantStrategyLab/quantstrategylab.github.io": {
+    "merge_deploys": true
   }
 }
