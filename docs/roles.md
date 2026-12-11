@@ -12,6 +12,9 @@ several roles; its local config lists them.
 | Owner | personal account | the owner | `owner-approved`, settings, secrets, IAM, deploys, money and trading switches | — |
 
 Both Apps have `actions: read` only, so neither can start a deployment workflow.
+The CI App (`actions: write`, held only by the `Autoland` workflow) starts, disables
+or enables workflows that a repository's policy lists for agents
+([design.md](design.md#ops-workflows-agents-can-request)); no host holds it.
 Merge gates verify who added `agent-approved` (Coordinator) and
 `owner-approved` (owner), so the labels cannot be forged by another identity.
 

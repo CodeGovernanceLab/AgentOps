@@ -357,6 +357,37 @@ class AutolandTests(unittest.TestCase):
         c2.evaluate(REPO, 1)
         self.assertEqual(ci2.writes, [])
 
+    def _ops(self, labels, policy, user=None, ci=True):
+        issue = {"number": 5, "state": "open", "labels": [{"name": x} for x in labels],
+                 "user": user or {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+                 "repository_url": f"https://api.github.com/repos/{REPO}"}
+        fake = Fake({f"/repos/{REPO}": {"default_branch": "main"},
+                     f"/repos/{REPO}/contents/.github/governance/policy.json": b64(policy),
+                     "/search/issues": {"items": [issue]}})
+        cif = Fake({}) if ci else None
+        c = al.Coordinator({"AGENTOPS_OWNERS": "acme"}, token_fn=lambda role, o: role if role == "coordinator" or cif else None,
+                           client=lambda tok: {"coordinator": fake, "ci": cif}[tok], out=lambda *_: None)
+        return c.reconcile(), fake, cif
+
+    def test_ops_request_runs_only_allowlisted_default_branch_workflows(self):
+        pol = {"autoland": {"ops_dispatch": ["guard.yml"], "ops_toggle": ["research.yml"]}}
+        res, fake, ci = self._ops(["agentops:run/guard.yml", "agentops:disable/research.yml"], pol)
+        self.assertIn(("POST", f"/repos/{REPO}/actions/workflows/guard.yml/dispatches", {"ref": "main"}), ci.writes)
+        self.assertIn(("PUT", f"/repos/{REPO}/actions/workflows/research.yml/disable", None), ci.writes)
+        self.assertTrue(any(w[0] == "DELETE" and "agentops%3Arun%2Fguard.yml" in w[1] for w in fake.writes))
+        self.assertIn(("PATCH", f"/repos/{REPO}/issues/5", {"state": "closed", "state_reason": "completed"}), fake.writes)
+        # Each list allows only its own action: a toggle entry cannot be started and vice versa.
+        res, fake, ci = self._ops(["agentops:run/research.yml", "agentops:enable/guard.yml"], pol)
+        self.assertEqual(ci.writes, [])
+        self.assertTrue(any("refused" in (w[2] or {}).get("body", "") for w in fake.writes if w[0] == "POST"))
+
+    def test_ops_request_ignores_other_authors_and_missing_ci(self):
+        pol = {"autoland": {"ops_dispatch": ["guard.yml"]}}
+        res, fake, ci = self._ops(["agentops:run/guard.yml"], pol, user={"login": "cgl-agent-builder[bot]", "type": "User"})
+        self.assertEqual((res[-1], fake.writes, ci.writes), ("skip", [], []))
+        res, fake, _ = self._ops(["agentops:run/guard.yml"], pol, ci=False)
+        self.assertNotIn(("PATCH", f"/repos/{REPO}/issues/5", {"state": "closed", "state_reason": "completed"}), fake.writes)
+
     def test_owner_overrides_take_precedence(self):
         cfg = {"AGENTOPS_POLICY_OVERRIDES": json.dumps({"ACME/App": {"merge_deploys": True}})}
         res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], policy={"autoland": {"merge_deploys": False}}), cfg)[2]

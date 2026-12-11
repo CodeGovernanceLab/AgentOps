@@ -42,6 +42,8 @@ FLAKE_RE = re.compile(
     r"HTTP (?:502|503|504)|received a shutdown signal|Connection reset by peer|TLS handshake timeout",
     re.I)
 RUN_LABEL = "agentops:run/"
+# Issue labels asking Autoland to start, disable or enable an allowlisted default-branch workflow.
+OPS_LABEL_RE = re.compile(r"agentops:(run|disable|enable)/([\w.-]+\.ya?ml)")
 # Changes to the rules themselves always go to the owner.
 GOVERNANCE_PATHS = [".github/governance", "governance/policy.json", "governance/merge_gate.py", "CODEOWNERS", ".github/CODEOWNERS"]
 GATE_SYNC_TEST_PATH_RE = re.compile(r"^governance/tests/test_merge_gate(?:_[A-Za-z0-9_]+)?\.py$")
@@ -52,7 +54,7 @@ USES_SHA_LINE_RE = re.compile(
 VERSION_COMMENT_RE = re.compile(r"^#(?:\s+v?[A-Za-z0-9._-]+)?$")
 DEFAULTS = {"enabled": True, "merge_deploys": False, "blocking_severity": "P2", "owner_paths": [],
             "dependabot_auto": ["patch", "minor"], "dependabot_major": "review",
-            "agent_dispatch": [],
+            "agent_dispatch": [], "ops_dispatch": [], "ops_toggle": [],
             "flake_rerun_jobs": ["Repository hygiene", "Emulator Smoke Tests", "Gitleaks"],
             "lease_hours": 12, "max_flake_reruns": 3,
             "stuck": {"same_fingerprint": 3, "oscillation": True, "max_hours": 72}}
@@ -894,6 +896,56 @@ class Coordinator:
                              {"ref": pr["base"]["ref"], "inputs": {"pr": str(n)}})
         return self.say(repo, n, f"agent run {wf}: {'started' if status < 300 else f'failed ({status})'}")
 
+    def ops_request(self, repo: str, issue: dict) -> str:
+        """Start, disable or enable a workflow a Builder issue asks for, only if the repository allows it.
+
+        The workflow file and action must be listed in the default branch's policy
+        (`ops_dispatch` to start, `ops_toggle` to disable or enable); runs use the
+        default-branch definition with no inputs, so an agent cannot change what runs.
+        """
+        n = issue["number"]
+        if not self.owned(repo) or issue.get("pull_request") or issue.get("state") != "open":
+            return "skip"
+        if not self.is_author(issue.get("user") or {}):
+            return "skip"
+        gh = self.api(repo.split("/")[0])
+        if gh is None:
+            return self.say(repo, n, "skipped: no coordinator token")
+        labels = {lb["name"] for lb in issue.get("labels", [])}
+        asks = sorted(name for name in labels if OPS_LABEL_RE.fullmatch(name))
+        if not asks:
+            return "skip"
+        meta = gh.get(f"/repos/{repo}") or {}
+        branch = meta.get("default_branch")
+        if not branch:
+            return self.say(repo, n, "skipped: default branch unknown")
+        pol = self.policy(gh, repo, branch)
+        ci = self.api(repo.split("/")[0], "ci")
+        lines, done = [], True
+        for name in asks:
+            self.label(gh, repo, n, labels, remove=[name])
+            action, wf = OPS_LABEL_RE.fullmatch(name).groups()
+            allowed = pol.get("ops_dispatch" if action == "run" else "ops_toggle", [])
+            if not pol.get("enabled", True) or wf not in allowed:
+                lines.append(f"- `{action} {wf}`: refused, not in this repository's "
+                             f"`autoland.{'ops_dispatch' if action == 'run' else 'ops_toggle'}`")
+                continue
+            if ci is None:
+                lines.append(f"- `{action} {wf}`: not run, no CI identity")
+                done = False
+                continue
+            if action == "run":
+                status, _ = self.act(ci, "POST", f"/repos/{repo}/actions/workflows/{wf}/dispatches", {"ref": branch})
+            else:
+                status, _ = self.act(ci, "PUT", f"/repos/{repo}/actions/workflows/{wf}/{action}")
+            ok = status < 300
+            done = done and ok
+            lines.append(f"- `{action} {wf}` on `{branch}`: {'done' if ok else f'failed ({status})'}")
+        self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": "Autoland:\n" + "\n".join(lines)})
+        if done:
+            self.act(gh, "PATCH", f"/repos/{repo}/issues/{n}", {"state": "closed", "state_reason": "completed"})
+        return self.say(repo, n, "ops request: " + "; ".join(line[2:] for line in lines))
+
     def has_coordinator_merge_pollution(self, commits) -> bool:
         """True when a Dependabot PR has coordinator/branch-update merge commits mixed in."""
         if not commits or len(commits) < 2:
@@ -1514,6 +1566,23 @@ class Coordinator:
             for it in items:
                 repo = it["repository_url"].split("/repos/")[1]
                 results.append(self.evaluate(repo, it["number"]))
+            # Ops requests: open Builder issues carrying an agentops:run|disable|enable label.
+            asks = []
+            for author in self.authors:
+                if not author.endswith("[bot]"):
+                    continue
+                q = f"is:issue is:open user:{owner} author:app/{author[:-5]}"
+                try:
+                    asks += gh.pages(f"/search/issues?q={urllib.parse.quote(q)}", "items")
+                except (ApiError, urllib.error.URLError) as err:
+                    self.out(f"{owner}: issue search failed ({err})")
+            for it in asks:
+                if any(OPS_LABEL_RE.fullmatch(lb.get("name", "")) for lb in it.get("labels", [])):
+                    repo = it["repository_url"].split("/repos/")[1]
+                    try:
+                        results.append(self.ops_request(repo, it))
+                    except (ApiError, urllib.error.URLError, TimeoutError) as err:
+                        results.append(self.say(repo, it["number"], f"GitHub API error ({err}); retrying later"))
         return results
 
 
