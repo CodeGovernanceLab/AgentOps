@@ -55,13 +55,14 @@ VERSION_COMMENT_RE = re.compile(r"^#(?:\s+v?[A-Za-z0-9._-]+)?$")
 _PRIVILEGED_WORKFLOW_RES = [
     # Any mention of the secrets context except `secrets.GITHUB_TOKEN`: index, whole-context and inherit forms too.
     (re.compile(r"\bsecrets\b(?!\.GITHUB_TOKEN\b)"), "uses secrets"),
-    (re.compile(r"^\s*environment\s*:", re.M), "uses an environment"),
+    (re.compile(r"(?:^|[\s{,])['\"]?environment['\"]?\s*:", re.M), "uses an environment"),
+    (re.compile(r"\bself-hosted\b"), "runs on a self-hosted runner"),
     (re.compile(r"\bid-token\b"), "requests an OIDC token"),
     (re.compile(r"\b(pull_request_target|workflow_run)\b"), "privileged trigger"),
-    # Any `write` scope, in block or flow style (`permissions: {contents: write}`).
-    (re.compile(r"\bwrite-all\b|[\s{,][a-z-]+\s*:\s*['\"]?write\b"), "write permissions"),
+    # Any `write` scope, block or flow style, quoted keys too (`permissions: {"contents": write}`).
+    (re.compile(r"\bwrite-all\b|[\s{,]['\"]?[a-z-]+['\"]?\s*:\s*['\"]?write\b"), "write permissions"),
 ]
-_USES_RE = re.compile(r"^\s*(?:-\s*)?uses\s*:\s*['\"]?([^'\"\s#]+)", re.M)
+_USES_RE = re.compile(r"(?:^|[\s{,])['\"]?uses['\"]?\s*:\s*['\"]?([^'\"\s#,}]+)", re.M)
 
 
 def privileged_workflow_reason(text: str) -> str:

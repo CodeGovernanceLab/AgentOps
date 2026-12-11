@@ -174,7 +174,7 @@ With `dependabot[bot]` in `AGENTOPS_AUTHORS`:
 | failing tests, lint, types, formatting | stuck PRs (no progress) |
 | review findings at blocking severity | P0 security findings, leaked credentials |
 | infrastructure flakes (rerun) | deploys, secrets, IAM, trading, money |
-| workflow edits that stay unprivileged (read-only `permissions`, no secrets, environment, OIDC or privileged triggers, all `uses:` SHA-pinned), action pins to default-branch or tagged commits | workflow edits touching secrets, environments, OIDC, write permissions or privileged triggers; deleted or renamed workflows |
+| workflow edits that stay unprivileged (read-only `permissions`, no secrets, environment, OIDC, privileged triggers or self-hosted runners, all `uses:` SHA-pinned), action pins to default-branch or tagged commits | workflow edits touching secrets, environments, OIDC, write permissions, privileged triggers or self-hosted runners; deleted or renamed workflows |
 | conflicts, branch behind base | authority grants, governance and policy changes |
 | dependency updates | merges in `merge_deploys` repositories, `owner_paths` |
 

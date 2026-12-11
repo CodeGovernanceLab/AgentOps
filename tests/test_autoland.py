@@ -646,6 +646,11 @@ class AutolandTests(unittest.TestCase):
             ("flow-write", base.replace("permissions:\n  contents: read\n", "permissions: {contents: write}\n")),
             ("job-flow-write", base.replace("    runs-on", "    permissions: { pull-requests: write }\n    runs-on")),
             ("docker", base + "      - uses: docker://alpine:3\n"),
+            ("quoted-flow-write", base.replace("permissions:\n  contents: read\n", 'permissions: { "contents": "write" }\n')),
+            ("quoted-block-write", base.replace("contents: read", '"contents": write')),
+            ("flow-environment", base.replace("jobs:\n", "jobs:\n  d: {runs-on: ubuntu-latest, environment: prod}\n")),
+            ("self-hosted", base.replace("ubuntu-latest", "[self-hosted, linux]")),
+            ("flow-uses", base + "      - {uses: actions/cache@v4}\n"),
         ]:
             with self.subTest(case=label):
                 self.assertNotEqual(al.privileged_workflow_reason(text), "")
