@@ -589,6 +589,55 @@ class AutolandTests(unittest.TestCase):
         res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[med], policy={"blocking_severity": "P1"}))[2]
         self.assertTrue(res.startswith("merged"))
 
+    def test_privileged_workflow_reason(self):
+        pin = "a" * 40
+        base = f"name: t\non: [pull_request]\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{pin}\n      - run: make test\n"
+        self.assertEqual(al.privileged_workflow_reason(base), "")
+        self.assertEqual(al.privileged_workflow_reason(base + "        env:\n          T: ${{ secrets.GITHUB_TOKEN }}\n"), "")
+        for label, text in [
+            ("secret", base + "        env:\n          K: ${{ secrets.API_KEY }}\n"),
+            ("inherit", base + "  r:\n    uses: o/r/.github/workflows/x.yml@" + pin + "\n    secrets: inherit\n"),
+            ("environment", base.replace("    runs-on", "    environment: prod\n    runs-on")),
+            ("oidc", base.replace("contents: read", "contents: read\n  id-token: write")),
+            ("write", base.replace("contents: read", "contents: write")),
+            ("target", base.replace("[pull_request]", "[pull_request_target]")),
+            ("no-perms", base.replace("permissions:\n  contents: read\n", "")),
+            ("unpinned", base.replace(f"@{pin}", "@v4")),
+            ("docker", base + "      - uses: docker://alpine:3\n"),
+        ]:
+            with self.subTest(case=label):
+                self.assertNotEqual(al.privileged_workflow_reason(text), "")
+
+    def test_unprivileged_workflow_edit_merges_without_owner(self):
+        pin = "a" * 40
+        wf = f"name: t\non: [pull_request]\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{pin}\n      - run: make test\n"
+        files = [{"filename": ".github/workflows/tests.yml", "status": "added", "additions": 9, "deletions": 0, "patch": "@@"}]
+        extra = {f"/repos/{REPO}/pulls/1/files": files,
+                 f"/repos/{REPO}/contents/.github/workflows/tests.yml": b64(wf.encode())}
+        res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=extra))[2]
+        self.assertTrue(res.startswith("merged"), res)
+        priv = dict(extra)
+        priv[f"/repos/{REPO}/contents/.github/workflows/tests.yml"] = b64(wf.replace("contents: read", "contents: write").encode())
+        self.assertIn("write permissions", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=priv))[2])
+        removed = dict(extra)
+        removed[f"/repos/{REPO}/pulls/1/files"] = [{**files[0], "status": "removed"}]
+        self.assertIn("needs human", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=removed))[2])
+
+    def test_tagged_release_pin_is_accepted(self):
+        old_sha, new_sha = "1" * 40, "2" * 40
+        target = "actions/checkout"
+        wf = f"name: t\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: {target}@{new_sha} # v6.1.0\n"
+        patch = f"@@ -6,1 +6,1 @@\n-      - uses: {target}@{old_sha} # v6.0.0\n+      - uses: {target}@{new_sha} # v6.1.0\n"
+        extra = {f"/repos/{REPO}/pulls/1/files": [{"filename": ".github/workflows/ci.yml", "status": "modified",
+                                                   "additions": 1, "deletions": 1, "patch": patch}],
+                 f"/repos/{REPO}/contents/.github/workflows/ci.yml": b64(wf.encode()),
+                 f"/repos/{target}": {"default_branch": "main"},
+                 f"/repos/{target}/compare/{new_sha}...main": {"status": "diverged"},
+                 f"/repos/{target}/tags": [{"name": "v6.1.0", "commit": {"sha": new_sha}}]}
+        self.assertTrue(run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=extra))[2].startswith("merged"))
+        extra[f"/repos/{target}/tags"] = [{"name": "v6.0.0", "commit": {"sha": old_sha}}]
+        self.assertIn("nor a tagged release", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=extra))[2])
+
     def test_pure_workflow_sha_bump_merges_and_non_sha_workflow_changes_escalate(self):
         old_sha = "1" * 40
         new_sha = "2" * 40
@@ -627,7 +676,7 @@ class AutolandTests(unittest.TestCase):
         bad_branch[f"/repos/{target}/compare/{new_sha}...main"] = {"status": "diverged"}
         res_div = run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=bad_branch))[2]
         self.assertIn("needs human", res_div)
-        self.assertIn("default branch", res_div)
+        self.assertIn("default branch", res_div)  # and no tag matches
 
         # Sneaking in permissions:, with:, run:, or an extra step -> rejected.
         for label, bad_patch, adds, dels in [

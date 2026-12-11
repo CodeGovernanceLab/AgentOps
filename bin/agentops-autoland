@@ -52,6 +52,33 @@ USES_SHA_LINE_RE = re.compile(
     r"^(\s*(?:-\s*)?uses:\s*)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)((?:/[^\s@#]+)?)@([0-9a-f]{40})(\s*(?:#.*)?)$"
 )
 VERSION_COMMENT_RE = re.compile(r"^#(?:\s+v?[A-Za-z0-9._-]+)?$")
+_PRIVILEGED_WORKFLOW_RES = [
+    (re.compile(r"\bsecrets\.(?!GITHUB_TOKEN\b)[A-Za-z_]|\bsecrets:\s*inherit\b"), "uses secrets"),
+    (re.compile(r"^\s*environment\s*:", re.M), "uses an environment"),
+    (re.compile(r"\bid-token\b"), "requests an OIDC token"),
+    (re.compile(r"\b(pull_request_target|workflow_run)\b"), "privileged trigger"),
+    (re.compile(r"\bwrite-all\b|^\s*[a-z-]+\s*:\s*write\b", re.M), "write permissions"),
+]
+_USES_RE = re.compile(r"^\s*(?:-\s*)?uses\s*:\s*['\"]?([^'\"\s#]+)", re.M)
+
+
+def privileged_workflow_reason(text: str) -> str:
+    """Why a workflow file is privileged (needs the owner to change), or "" when it is not."""
+    for rx, why in _PRIVILEGED_WORKFLOW_RES:
+        if rx.search(text):
+            return why
+    if not re.search(r"^permissions\s*:", text, re.M):
+        return "no top-level permissions (default token scope)"
+    for ref in _USES_RE.findall(text):
+        if ref.startswith("./"):
+            continue
+        if ref.startswith("docker://"):
+            if "@sha256:" not in ref:
+                return f"unpinned uses: {ref}"
+            continue
+        if not re.fullmatch(r"[^@]+@[0-9a-f]{40}", ref):
+            return f"unpinned uses: {ref}"
+    return ""
 DEFAULTS = {"enabled": True, "merge_deploys": False, "blocking_severity": "P2", "owner_paths": [],
             "dependabot_auto": ["patch", "minor"], "dependabot_major": "review",
             "agent_dispatch": [], "ops_dispatch": [], "ops_toggle": [],
@@ -1332,9 +1359,47 @@ class Coordinator:
             cmp_data = client.get(
                 f"/repos/{target_repo}/compare/{new_sha}...{urllib.parse.quote(default_branch, safe='')}"
             )
-            if not isinstance(cmp_data, dict) or cmp_data.get("status") not in ("ahead", "identical"):
-                return False, f"{new_sha[:8]} is not on {target_repo} default branch {default_branch}"
+            on_default = isinstance(cmp_data, dict) and cmp_data.get("status") in ("ahead", "identical")
+            if not on_default and not self.is_tagged_commit(client, target_repo, new_sha):
+                return False, f"{new_sha[:8]} is neither on {target_repo} default branch {default_branch} nor a tagged release"
         return True, f"pure workflow SHA pin update ({len(seen)} verified)"
+
+    @staticmethod
+    def is_tagged_commit(client, repo: str, sha: str) -> bool:
+        """True when `sha` is the commit of one of the repository's tags (release branches included)."""
+        try:
+            tags = client.pages(f"/repos/{repo}/tags?per_page=100") or []
+        except (ApiError, urllib.error.URLError, TimeoutError):
+            return False
+        return any(((t.get("commit") or {}).get("sha") or "") == sha for t in tags if isinstance(t, dict))
+
+    def verify_unprivileged_workflow_pr(self, gh, repo, n, head_sha: str) -> tuple[bool, str]:
+        """Allow workflow edits without the owner when every touched workflow is unprivileged at head.
+
+        Unprivileged: explicit read-only `permissions`, no secrets (other than GITHUB_TOKEN), no
+        environment, no OIDC, no privileged triggers, and every remote `uses:` pinned to a full SHA.
+        Deleting or renaming a workflow always needs the owner (it can remove a safety check).
+        """
+        files = gh.pages(f"/repos/{repo}/pulls/{n}/files") or []
+        wf = [f for f in files if WORKFLOW_PATH_RE.match(f.get("filename") or "")
+               or WORKFLOW_PATH_RE.match(f.get("previous_filename") or "")]
+        if not wf:
+            return False, "no workflow files"
+        for f in wf:
+            fname = f.get("filename") or ""
+            if f.get("status") not in ("modified", "added") or f.get("previous_filename"):
+                return False, f"{fname}: workflow {f.get('status')}"
+            obj = gh.get(f"/repos/{repo}/contents/{fname}?ref={urllib.parse.quote(head_sha, safe='')}")
+            if not isinstance(obj, dict) or "content" not in obj:
+                return False, f"unable to read {fname} at head"
+            try:
+                text = base64.b64decode(obj["content"]).decode("utf-8")
+            except (ValueError, UnicodeDecodeError):
+                return False, f"unable to decode {fname}"
+            reason = privileged_workflow_reason(text)
+            if reason:
+                return False, f"{fname}: {reason}"
+        return True, f"unprivileged workflow edits ({len(wf)} file(s))"
 
     def verify_allowlisted_gate_sync_pr(
         self,
@@ -1410,6 +1475,9 @@ class Coordinator:
             wf_files = self.owner_paths_hit(gh, repo, n, [".github/workflows"])
             if wf_files:
                 pure_ok, wf_reason = self.verify_pure_workflow_sha_pr(gh, repo, n, sha)
+                if not pure_ok:
+                    pure_ok, low_reason = self.verify_unprivileged_workflow_pr(gh, repo, n, sha)
+                    wf_reason = wf_reason if pure_ok else f"{wf_reason}; {low_reason}"
                 if not pure_ok:
                     return self.escalate(
                         gh, repo, n, labels, cid, st,
