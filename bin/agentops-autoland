@@ -44,6 +44,14 @@ FLAKE_RE = re.compile(
 RUN_LABEL = "agentops:run/"
 # Issue labels asking Autoland to start, disable or enable an allowlisted default-branch workflow.
 OPS_LABEL_RE = re.compile(r"agentops:(run|disable|enable)/([\w.-]+\.ya?ml)")
+# GitHub caps label names at 50 characters, so a long file name goes in the issue body:
+# a bare `agentops:<action>` label plus one `agentops-workflow: <file>.yml` line per workflow.
+OPS_BARE_LABEL_RE = re.compile(r"agentops:(run|disable|enable)")
+OPS_BODY_WORKFLOW_RE = re.compile(r"^[ \t]*agentops-workflow:[ \t]*`?([\w.-]+\.ya?ml)`?[ \t]*$", re.M)
+
+
+def is_ops_label(name: str) -> bool:
+    return bool(OPS_LABEL_RE.fullmatch(name) or OPS_BARE_LABEL_RE.fullmatch(name))
 # Changes to the rules themselves always go to the owner.
 GOVERNANCE_PATHS = [".github/governance", "governance/policy.json", "governance/merge_gate.py", "CODEOWNERS", ".github/CODEOWNERS"]
 GATE_SYNC_TEST_PATH_RE = re.compile(r"^governance/tests/test_merge_gate(?:_[A-Za-z0-9_]+)?\.py$")
@@ -951,7 +959,7 @@ class Coordinator:
         if issue.get("pull_request") or issue.get("state") != "open" or not self.is_author(issue.get("user") or {}):
             return "skip"
         labels = {lb["name"] for lb in issue.get("labels", [])}
-        asks = sorted(name for name in labels if OPS_LABEL_RE.fullmatch(name))
+        asks = sorted(name for name in labels if is_ops_label(name))
         if not asks:
             return "skip"
         meta = gh.get(f"/repos/{repo}") or {}
@@ -966,23 +974,33 @@ class Coordinator:
             status, _ = self.act(gh, "DELETE", f"/repos/{repo}/issues/{n}/labels/{urllib.parse.quote(name, safe='')}")
             if status >= 300:
                 continue
-            action, wf = OPS_LABEL_RE.fullmatch(name).groups()
-            allowed = pol.get("ops_dispatch" if action == "run" else "ops_toggle", [])
-            if not pol.get("enabled", True) or wf not in allowed:
-                lines.append(f"- `{action} {wf}`: refused, not in this repository's "
-                             f"`autoland.{'ops_dispatch' if action == 'run' else 'ops_toggle'}`")
-                continue
-            if ci is None:
-                lines.append(f"- `{action} {wf}`: not run, no CI identity")
-                done = False
-                continue
-            if action == "run":
-                status, _ = self.act(ci, "POST", f"/repos/{repo}/actions/workflows/{wf}/dispatches", {"ref": branch})
+            per_file = OPS_LABEL_RE.fullmatch(name)
+            if per_file:
+                action, wfs = per_file.group(1), [per_file.group(2)]
             else:
-                status, _ = self.act(ci, "PUT", f"/repos/{repo}/actions/workflows/{wf}/{action}")
-            ok = status < 300
-            done = done and ok
-            lines.append(f"- `{action} {wf}` on `{branch}`: {'done' if ok else f'failed ({status})'}")
+                action = OPS_BARE_LABEL_RE.fullmatch(name).group(1)
+                wfs = sorted(set(OPS_BODY_WORKFLOW_RE.findall(issue.get("body") or "")))
+                if not wfs:
+                    lines.append(f"- `{action}`: refused, no `agentops-workflow: <file>.yml` line in the issue body")
+                    done = False
+                    continue
+            allowed = pol.get("ops_dispatch" if action == "run" else "ops_toggle", [])
+            for wf in wfs:
+                if not pol.get("enabled", True) or wf not in allowed:
+                    lines.append(f"- `{action} {wf}`: refused, not in this repository's "
+                                 f"`autoland.{'ops_dispatch' if action == 'run' else 'ops_toggle'}`")
+                    continue
+                if ci is None:
+                    lines.append(f"- `{action} {wf}`: not run, no CI identity")
+                    done = False
+                    continue
+                if action == "run":
+                    status, _ = self.act(ci, "POST", f"/repos/{repo}/actions/workflows/{wf}/dispatches", {"ref": branch})
+                else:
+                    status, _ = self.act(ci, "PUT", f"/repos/{repo}/actions/workflows/{wf}/{action}")
+                ok = status < 300
+                done = done and ok
+                lines.append(f"- `{action} {wf}` on `{branch}`: {'done' if ok else f'failed ({status})'}")
         if not lines:
             return "skip"
         self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": "Autoland:\n" + "\n".join(lines)})
@@ -1662,7 +1680,7 @@ class Coordinator:
                 except (ApiError, urllib.error.URLError, TimeoutError) as err:
                     self.out(f"{owner}: issue search failed ({err})")
             for it in asks:
-                if any(OPS_LABEL_RE.fullmatch(lb.get("name", "")) for lb in it.get("labels", [])):
+                if any(is_ops_label(lb.get("name", "")) for lb in it.get("labels", [])):
                     repo = it["repository_url"].split("/repos/")[1]
                     try:
                         results.append(self.ops_request(repo, it))
