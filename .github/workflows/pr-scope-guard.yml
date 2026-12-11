@@ -1,0 +1,29 @@
+name: PR scope guard
+
+# Rejects PRs that mix code logic edits with large data/generated file diffs
+# (>= 500 changed lines) unless explicitly waived with `allow-mixed-diff`.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  scope:
+    name: PR scope split guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check code vs large data diff split
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          ALLOW_MIXED_DIFF: ${{ contains(github.event.pull_request.labels.*.name, 'allow-mixed-diff') && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          python3 bin/agentops-pr-scope --base "$PR_BASE" --head "$PR_HEAD"
