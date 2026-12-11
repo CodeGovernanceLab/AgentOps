@@ -6,7 +6,7 @@ name: Builder autofix
 # environment that holds NO Coordinator credentials.
 on:
   schedule:
-    - cron: "*/20 * * * *"
+    - cron: "0 */2 * * *"
   workflow_dispatch:
     inputs:
       repo:
@@ -109,7 +109,7 @@ jobs:
           OPENCODE_CLI_VERSION: ${{ vars.OPENCODE_CLI_VERSION }}
         run: |
           set -euo pipefail
-          npm install --no-audit --no-fund -g "opencode-ai@${OPENCODE_CLI_VERSION}"
+          npm_config_ignore_scripts=false npm install --no-audit --no-fund -g "opencode-ai@${OPENCODE_CLI_VERSION}"
       - name: Run fix worker
         if: steps.guard.outputs.ready == 'true'
         env:
@@ -120,6 +120,12 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
+          # Forward OPENCODE_MODEL to opencode run automatically if not already explicit in AGENTOPS_FIX_RUNNER.
+          if [ -n "${OPENCODE_MODEL:-}" ] && [[ "${AGENTOPS_FIX_RUNNER:-}" == opencode\ run* ]] && [[ "${AGENTOPS_FIX_RUNNER}" != *"--model"* ]] && [[ "${AGENTOPS_FIX_RUNNER}" != *" -m "* ]]; then
+            model_arg="$OPENCODE_MODEL"
+            [[ "$model_arg" == */* ]] || model_arg="opencode-go/$model_arg"
+            export AGENTOPS_FIX_RUNNER="${AGENTOPS_FIX_RUNNER} --model ${model_arg}"
+          fi
           args=(--max-prs "$MAX_PRS")
           if [ "$DRY_RUN" = "true" ]; then
             args+=(--dry-run)
