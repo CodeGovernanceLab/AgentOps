@@ -9,7 +9,10 @@ const enc = new TextEncoder();
 const DISPATCH_STATUS_CONTEXTS = new Set(["risk-gate", "ai-review", "clearing-label"]);
 const DISPATCH_SUITE_CONCLUSIONS = new Set(["success", "failure", "cancelled", "timed_out"]);
 const ALERT_WORKFLOW_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure"]);
-const IGNORED_ALERT_WORKFLOW_EVENTS = new Set(["pull_request", "pull_request_target"]);
+// PR runs and Dependabot update jobs ("dynamic") already show up on their pull requests.
+const IGNORED_ALERT_WORKFLOW_EVENTS = new Set(["pull_request", "pull_request_target", "dynamic"]);
+// Re-approval cards caused only by a stale base: an agent updates the branch, and the fresh head raises its own card if approval is still needed.
+const SILENT_DECISION_REASONS = [/branch is behind base/i];
 const DEFAULT_MAX_STALE_MINUTES = 150;
 const DEFAULT_ALERT_LOOKBACK_MINUTES = 130;
 
@@ -264,6 +267,7 @@ export function decisionCardAlert(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGI
   const head = body.match(/^@\S+ needs a human: (.+?)\.?\s*$/m);
   if (!head) return null;
   const reason = head[1];
+  if (SILENT_DECISION_REASONS.some((re) => re.test(reason))) return null;
   const action = cardField(body, "Action / rollback");
   const kind = issue.pull_request ? "PR" : "Issue";
   const lines = [
@@ -293,6 +297,9 @@ export function telegramAlert(event, p, allowedOwners = "", coordinatorLogin = D
     if (p.action !== "completed" || !run) return null;
     if (!ALERT_WORKFLOW_CONCLUSIONS.has(run.conclusion || "")) return null;
     if (IGNORED_ALERT_WORKFLOW_EVENTS.has(run.event || "")) return null;
+    // Only the default branch reports state the owner relies on; feature-branch failures surface on their PRs.
+    const defaultBranch = p.repository?.default_branch;
+    if (defaultBranch && run.head_branch && run.head_branch !== defaultBranch) return null;
     const lines = [
       `⚠️ Actions 失败 · ${repo}`,
       `Workflow: ${run.name || "unknown"}（触发: ${run.event || "unknown"}，分支: ${run.head_branch || "-"}）`,
@@ -305,6 +312,30 @@ export function telegramAlert(event, p, allowedOwners = "", coordinatorLogin = D
   // Escalations are announced once, from the decision card Autoland posts with the needs-human label.
   if (event === "issue_comment") return decisionCardAlert(p, coordinatorLogin);
   return null;
+}
+
+// A workflow that keeps failing pages once: the first failure is sent, repeats are not, and a
+// success on the same workflow and branch re-arms it. State lives in the Workers Cache API
+// (per data center), so a rare duplicate is possible; a missed first failure is not.
+const FAILING_TTL_SECONDS = 14 * 24 * 3600;
+
+function failingKey(p) {
+  const run = p.workflow_run || {};
+  const id = run.workflow_id ?? run.path ?? run.name ?? "unknown";
+  return `https://agentops-router.invalid/failing/${encodeURIComponent(p.repository?.full_name || "")}/${encodeURIComponent(String(id))}/${encodeURIComponent(run.head_branch || "")}`;
+}
+
+export async function workflowAlertIsNew(p, cache) {
+  const run = p.workflow_run;
+  if (!cache || !run || p.action !== "completed") return true;
+  const key = failingKey(p);
+  if (run.conclusion === "success") {
+    await cache.delete(key);
+    return false;
+  }
+  if (await cache.match(key)) return false;
+  await cache.put(key, new Response("1", { headers: { "cache-control": `max-age=${FAILING_TTL_SECONDS}` } }));
+  return true;
 }
 
 export async function sendTelegramAlert(env, text, fetchImpl = fetch) {
@@ -334,7 +365,14 @@ export default {
     const event = request.headers.get("x-github-event") || "";
     let payload;
     try { payload = JSON.parse(body); } catch { return new Response("bad json\n", { status: 400 }); }
-    const alertText = telegramAlert(event, payload, env.ALLOWED_OWNERS || "", env.COORDINATOR_LOGIN || undefined);
+    let alertText = telegramAlert(event, payload, env.ALLOWED_OWNERS || "", env.COORDINATOR_LOGIN || undefined);
+    if (event === "workflow_run" && (alertText || payload.workflow_run?.conclusion === "success")) {
+      try {
+        if (!(await workflowAlertIsNew(payload, globalThis.caches?.default))) alertText = null;
+      } catch (err) {
+        console.error("failure dedupe skipped:", String(err));
+      }
+    }
     let alerted = false;
     if (alertText) {
       try {

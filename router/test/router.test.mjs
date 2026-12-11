@@ -6,6 +6,7 @@ import worker, {
   verifySignature,
   targets,
   telegramAlert,
+  workflowAlertIsNew,
   sendTelegramAlert,
   appJwt,
   dispatchAll,
@@ -166,6 +167,10 @@ test("telegramAlert: workflow_run failures and Autoland decision cards only", ()
   assert.equal(telegramAlert("workflow_run", wf({ event: "pull_request" }), OWNERS), null);
   assert.equal(telegramAlert("workflow_run", wf({ event: "pull_request_target" }), OWNERS), null);
   assert.equal(telegramAlert("workflow_run", wf({}), "other"), null);
+  assert.equal(telegramAlert("workflow_run", wf({ event: "dynamic" }), OWNERS), null);
+  const withDefault = (over) => ({ ...wf(over), repository: { ...repo, default_branch: "main" } });
+  assert.ok(telegramAlert("workflow_run", withDefault({}), OWNERS));
+  assert.equal(telegramAlert("workflow_run", withDefault({ event: "push", head_branch: "chore/x" }), OWNERS), null);
 
   // The needs-human label alone no longer alerts: the decision card carries the details.
   const labeled = { action: "labeled", label: { name: "needs-human" }, repository: repo,
@@ -198,6 +203,8 @@ test("telegramAlert: workflow_run failures and Autoland decision cards only", ()
   // Other commenters, edits and non-escalation comments are ignored.
   assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "someone", type: "User" }, body: card } }), OWNERS), null);
   assert.equal(telegramAlert("issue_comment", ev({ action: "edited" }), OWNERS), null);
+  const behind = card.replace("changes owner paths: .github/CODEOWNERS.", "branch is behind base while owner-approved; update branch manually to avoid silently invalidating approval.");
+  assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: behind } }), OWNERS), null);
   assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: "**Autoland:** merged" } }), OWNERS), null);
 });
 
@@ -432,4 +439,17 @@ test("checkAutolandWatchdog and scheduled: sends Telegram alert on startup_failu
   tgMessages.length = 0;
   await assert.rejects(() => worker.scheduled({ cron: "23 */2 * * *" }, env), /502/);
   assert.ok(tgMessages.some((m) => m.includes("Reconcile 定时触发失败")));
+});
+
+test("workflowAlertIsNew: first failure pages, repeats do not, success re-arms", async () => {
+  const store = new Map();
+  const cache = { match: async (k) => store.get(k), put: async (k, v) => { store.set(k, v); }, delete: async (k) => store.delete(k) };
+  const ev = (conclusion, branch = "main") => ({ action: "completed", repository: { full_name: "o/r" },
+    workflow_run: { workflow_id: 7, head_branch: branch, conclusion } });
+  assert.equal(await workflowAlertIsNew(ev("failure"), cache), true);
+  assert.equal(await workflowAlertIsNew(ev("failure"), cache), false);
+  assert.equal(await workflowAlertIsNew(ev("failure", "other"), cache), true);
+  assert.equal(await workflowAlertIsNew(ev("success"), cache), false);
+  assert.equal(await workflowAlertIsNew(ev("failure"), cache), true);
+  assert.equal(await workflowAlertIsNew(ev("failure"), undefined), true);
 });
