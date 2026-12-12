@@ -50,6 +50,26 @@ class HandoffTests(unittest.TestCase):
         self.assertIn('"waiting_head": "' + SHA + '"', fake.writes[0][2]["body"])
         self.assertNotIn(old["waiting_since"], fake.writes[0][2]["body"])
 
+    def test_same_risk_is_announced_once_per_ready_revision(self):
+        reason = "merging this repository deploys; owner approval needed"
+        for prior, expected in [(None, 1), ("b" * 40, 1), (SHA, 0)]:
+            state = {"escalated": reason, "owner_card_head": prior}
+            comment = {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                       "body": f"{al.STATE_MARK}{json.dumps(state)} -->"}
+            _, fake, result = run(routes(
+                pr(labels=[{"name": "needs-human"}]), [ok_run], [ai_ok, risk_ok],
+                comments=[vote(), vote(2), comment], policy={"autoland": {"merge_deploys": True}},
+            ))
+            self.assertIn("deploys", result)
+            cards = [body["body"] for method, path, body in fake.writes
+                     if method == "POST" and path.endswith("/comments") and "Owner Decision Card" in body["body"]]
+            self.assertEqual(len(cards), expected)
+            if cards:
+                self.assertIn("**Revision**: " + SHA, cards[0])
+                self.assertIn("**Decision**: owner", cards[0])
+                self.assertTrue(any(method == "PATCH" and '"owner_card_head": "' + SHA + '"' in body["body"]
+                                    for method, _, body in fake.writes))
+
     def test_escalation_includes_owner_decision_card(self):
         rich_pr = pr(changed_files=4, additions=82, deletions=15)
         _, fake, res = run(routes(rich_pr, [ok_run], [ai_ok, risk_ok], policy={"autoland": {"merge_deploys": True}}))

@@ -5,15 +5,19 @@ import { generateKeyPairSync, createPublicKey, verify, createHmac } from "node:c
 import worker, {
   verifySignature,
   targets,
-  telegramAlert,
+  telegramAlert as renderAlert,
   sendTelegramAlert,
   appJwt,
   dispatchAll,
   dispatchReconcile,
-  evaluateAutolandWatchdog,
+  evaluateAutolandWatchdog as renderWatchdog,
   checkAutolandWatchdog,
 } from "../src/index.js";
 
+const telegramAlert = (event, payload, owners, login) =>
+  renderAlert(event, payload, owners, login, { TELEGRAM_LOCALE: "zh-CN" });
+const evaluateAutolandWatchdog = (runs, repo, opts) =>
+  renderWatchdog(runs, repo, { ...opts, locale: "zh-CN" });
 const BUILDER = "cgl-agent-builder[bot]";
 const REVIEWERS = "reviewer-a[bot] reviewer-b[bot]";
 const OWNERS = "o";
@@ -186,8 +190,8 @@ test("telegramAlert: workflow_run failures and Autoland decision cards only", ()
     comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: card }, ...over });
   const m = telegramAlert("issue_comment", ev(), OWNERS);
   assert.match(m, /需要你处理 · o\/r#12/);
-  assert.match(m, /原因: 改动了受保护路径/);
-  assert.match(m, /规模: 23 file\(s\)/);
+  assert.match(m, /原因　改动了受保护路径/);
+  assert.match(m, /规模　23 个文件/);
   assert.match(m, /AI 审查　未发现阻塞问题/);
   assert.match(m, /缺少当前版本的审批依据/);
   assert.match(m, /https:\/\/github.com\/o\/r\/pull\/12$/);
@@ -213,8 +217,8 @@ test("telegramAlert: parses the card Autoland generates, honors login and owner 
     issue: { number: 7, title: "x".repeat(500), pull_request: {}, html_url: "https://github.com/o/r/pull/7" },
     comment: { user: { login, type: "Bot" }, body: card } });
   const m = telegramAlert("issue_comment", ev(), OWNERS);
-  assert.match(m, /原因: 改动了受保护路径/);
-  assert.match(m, /规模: 4 file\(s\) \(\+82\/-15\)/);
+  assert.match(m, /原因　改动了受保护路径/);
+  assert.match(m, /规模　4 个文件 \(\+82\/-15\)/);
   assert.match(m, /检查　1 项通过，0 项失败/);
   assert.match(m, /AI 审查　未发现阻塞问题/);
   assert.match(m, /批准后.*合并/);
@@ -404,6 +408,7 @@ test("checkAutolandWatchdog and scheduled: sends Telegram alert on startup_failu
     COORDINATOR_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
     TELEGRAM_BOT_TOKEN: "tok123",
     TELEGRAM_CHAT_ID: "999",
+    TELEGRAM_LOCALE: "zh-CN",
   };
   const tgMessages = [];
   const nowMs = Date.parse("2026-12-07T21:23:00Z");

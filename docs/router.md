@@ -48,3 +48,16 @@ agentops-router Cron Trigger (hourly)
   own runs do not trigger more runs.
 - Autoland runs evaluate once and exit; concurrent events for the same pull
   request queue behind each other.
+
+## Telegram decisions
+
+Messages default to English. Set the Worker binding `TELEGRAM_LOCALE` to
+`zh-CN` for simplified Chinese. Set `TELEGRAM_MODE` to `decisions` to
+forward only the Coordinator's owner requests with an exact revision, green
+checks and no blocking findings. Use persistent Worker secret bindings for
+deployment-specific preferences. Unset the mode to restore operational alerts.
+Keep monitoring failures in the operations logs when using decisions only.
+
+A message identifies the PR and revision and links to the diff. Check the
+latest review and deployment impact in GitHub before deciding. A Telegram
+reply cannot approve a PR. Waiting does not cancel running jobs.

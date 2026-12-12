@@ -1232,11 +1232,15 @@ class Coordinator:
 
     @staticmethod
     def format_decision_card(owner_login: str, reason: str, blockers=(), context: dict | None = None) -> str:
+        return Coordinator._decision_card(owner_login, reason, blockers, context)[0]
+
+    @staticmethod
+    def _decision_card(owner_login, reason, blockers, context):
         header = f"@{owner_login} needs a human: {reason}."
         if not context:
             if not blockers:
-                return header
-            return header + "\n\n" + "\n".join(f"- {b}" for b in blockers)
+                return header, None
+            return header + "\n\n" + "\n".join(f"- {b}" for b in blockers), None
         pr_obj = context.get("pr") or {}
         runs = context.get("runs") or []
         statuses = context.get("statuses") or {}
@@ -1301,15 +1305,20 @@ class Coordinator:
         if blockers:
             lines.append("")
             lines.extend(f"- {b}" for b in blockers)
-        return "\n".join(lines)
+        return "\n".join(lines), head if decision == "owner" else None
 
     def escalate(self, gh, repo, n, labels, cid, st, reason, blockers=(), context=None):
         first = st.get("escalated") != reason
         self.label(gh, repo, n, labels, add=[NEEDS_HUMAN], remove=[NEEDS_FIX])
-        if first and self.owner_login:
-            self.act(gh, "POST", f"/repos/{repo}/issues/{n}/assignees", {"assignees": [self.owner_login]})
-            body = self.format_decision_card(self.owner_login, reason, blockers, context=context)
-            self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": body})
+        if self.owner_login:
+            body, ready_head = self._decision_card(self.owner_login, reason, blockers, context)
+            if first:
+                self.act(gh, "POST", f"/repos/{repo}/issues/{n}/assignees", {"assignees": [self.owner_login]})
+            # A hold can become actionable without changing the reason.
+            if first or (ready_head and st.get("owner_card_head") != ready_head):
+                status, _ = self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": body})
+                if ready_head and status < 300:
+                    st["owner_card_head"] = ready_head
         st["escalated"] = reason
         self.save_state(gh, repo, n, cid, st, f"escalated to the owner: {reason}")
         return self.say(repo, n, f"needs human: {reason}")
