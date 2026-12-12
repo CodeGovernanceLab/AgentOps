@@ -6,6 +6,7 @@ import worker, {
   verifySignature,
   targets,
   telegramAlert as renderAlert,
+  deliverWorkflowAlert,
   sendTelegramAlert,
   appJwt,
   dispatchAll,
@@ -170,6 +171,10 @@ test("telegramAlert: workflow_run failures and Autoland decision cards only", ()
   assert.equal(telegramAlert("workflow_run", wf({ event: "pull_request" }), OWNERS), null);
   assert.equal(telegramAlert("workflow_run", wf({ event: "pull_request_target" }), OWNERS), null);
   assert.equal(telegramAlert("workflow_run", wf({}), "other"), null);
+  assert.equal(telegramAlert("workflow_run", wf({ event: "dynamic" }), OWNERS), null);
+  const withDefault = (over) => ({ ...wf(over), repository: { ...repo, default_branch: "main" } });
+  assert.ok(telegramAlert("workflow_run", withDefault({}), OWNERS));
+  assert.equal(telegramAlert("workflow_run", withDefault({ event: "push", head_branch: "chore/x" }), OWNERS), null);
 
   // The needs-human label alone no longer alerts: the decision card carries the details.
   const labeled = { action: "labeled", label: { name: "needs-human" }, repository: repo,
@@ -208,6 +213,8 @@ test("telegramAlert: workflow_run failures and Autoland decision cards only", ()
   // Other commenters, edits and non-escalation comments are ignored.
   assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "someone", type: "User" }, body: card } }), OWNERS), null);
   assert.equal(telegramAlert("issue_comment", ev({ action: "edited" }), OWNERS), null);
+  const behind = card.replace("changes owner paths: .github/CODEOWNERS.", "branch is behind base while owner-approved; update branch manually to avoid silently invalidating approval.");
+  assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: behind } }), OWNERS), null);
   assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: "**Autoland:** merged" } }), OWNERS), null);
 });
 
@@ -469,4 +476,40 @@ test("repository events are informational and scoped to a known owner and ID", (
   assert.equal(telegramAlert("repository", { ...event, repository: repo }, OWNERS), null);
   assert.equal(telegramAlert("repository", { ...event, action: "edited" }, OWNERS), null);
   assert.deepEqual(targets("repository", event, BUILDER, OWNERS), []);
+});
+
+test("deliverWorkflowAlert: first failure pages, repeats do not, success re-arms", async () => {
+  const store = new Map();
+  const cache = { match: async (k) => store.get(k), put: async (k, v) => { store.set(k, v); }, delete: async (k) => store.delete(k) };
+  const send = async () => true;
+  const ev = (conclusion, branch = "main") => ({ action: "completed", repository: { full_name: "o/r" },
+    workflow_run: { workflow_id: 7, head_branch: branch, conclusion } });
+  assert.equal(await deliverWorkflowAlert(ev("failure"), cache, send), true);
+  assert.equal(await deliverWorkflowAlert(ev("failure"), cache, send), false);
+  assert.equal(await deliverWorkflowAlert(ev("failure", "other"), cache, send), true);
+  assert.equal(await deliverWorkflowAlert(ev("success"), cache, send), false);
+  assert.equal(await deliverWorkflowAlert(ev("failure"), cache, send), true);
+  assert.equal(await deliverWorkflowAlert(ev("failure"), undefined, send), true);
+});
+
+test("a failed Telegram delivery does not suppress the next workflow alert", async t => {
+  const prior = globalThis.caches;
+  const store = new Map();
+  globalThis.caches = { default: {
+    match: async key => store.get(key),
+    put: async (key, value) => store.set(key, value),
+    delete: async key => store.delete(key),
+  } };
+  t.after(() => { if (prior === undefined) delete globalThis.caches; else globalThis.caches = prior; });
+  const env = { WEBHOOK_SECRET: "test", ALLOWED_OWNERS: OWNERS, TELEGRAM_BOT_TOKEN: "test", TELEGRAM_CHAT_ID: "test" };
+  const body = JSON.stringify({ action: "completed", repository: repo,
+    workflow_run: { workflow_id: 1, event: "push", conclusion: "failure", head_branch: "main" } });
+  const deliver = () => worker.fetch(new Request("https://router.example/", { method: "POST", body,
+    headers: { "x-github-event": "workflow_run", "x-hub-signature-256": sign(env.WEBHOOK_SECRET, body) } }), env);
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: ++calls === 1 ? 503 : 200 }));
+  assert.equal((await deliver()).status, 204);
+  assert.equal((await deliver()).status, 202);
+  assert.equal((await deliver()).status, 204);
+  assert.equal(calls, 2);
 });
