@@ -375,6 +375,9 @@ class Coordinator:
                 else:
                     merged[k] = v
         merged["_private_gate"] = private_policy is not None
+        merged["_review_hours"] = repo_policy.get("max_evidence_age_hours", 168)
+        merged["_r0_paths"] = (public_policy or {}).get("r0_paths", [])
+        merged["_r2_paths"] = (public_policy or {}).get("r2_paths", [])
         merged["_merge_method"] = (private_policy or public_policy or {}).get("merge_method", "squash")
         merged["_require_owner_approval_on_r2"] = bool(
             (private_policy or {}).get("require_owner_label_for_protected")
@@ -436,13 +439,12 @@ class Coordinator:
                 break
         return first, bool(FLAKE_RE.search(text[-20000:]))
 
-    def findings(self, gh, repo, n, sha, threshold, comments=None):
-        """Blocking findings aggregated across every reviewer bot's newest receipt on this head; None if no receipt yet."""
-        limit = SEVERITY.get(str(threshold).upper(), 1)
-        complete_values = {"complete", "completed", "full", "reported_complete", "all"}
-        latest_by_reviewer: dict[str, tuple[dict, str]] = {}
-        all_comments = comments if comments is not None else gh.pages(f"/repos/{repo}/issues/{n}/comments")
-        for c in reversed(all_comments):
+    def head_receipts(self, comments, sha):
+        latest_by_reviewer = {}
+        def receipt_order(c):
+            return (c.get("updated_at") or c.get("created_at") or "", c.get("id") or 0)
+
+        for c in sorted(reversed(comments), key=receipt_order, reverse=True):
             user = c.get("user") or {}
             if not self.is_reviewer(user):
                 continue
@@ -451,19 +453,83 @@ class Coordinator:
                 continue
             body = c.get("body") or ""
             m = re.search(r"<!-- ai-review-receipt:v1 (\{.*?\}) -->", body)
-            if not m:
+            if "<!-- ai-review-receipt:v1" not in body:
                 continue
             try:
-                review = json.loads(m.group(1)).get("review", {})
+                payload = json.loads(m.group(1)) if m else None
+                review = payload.get("review") if isinstance(payload, dict) else None
             except ValueError:
+                review = None
+            if not isinstance(review, dict) or not review.get("commit_sha") or body.count("<!-- ai-review-receipt:v1") != 1:
+                latest_by_reviewer[login] = ({}, body, None, None)
                 continue
-            if not isinstance(review, dict) or review.get("commit_sha") != sha:
+            if review.get("commit_sha") != sha:
                 continue
-            latest_by_reviewer[login] = (review, body)
+            latest_by_reviewer[login] = (review, body, user.get("id"), c.get("created_at"))
 
+        return latest_by_reviewer
+
+    def dual_review(self, comments, sha, hours):
+        if type(hours) is not int or not 1 <= hours <= 720:
+            return False
+        at = now()
+        ids = set()
+        for login, (review, _, uid, created) in self.head_receipts(comments, sha).items():
+            try:
+                if not at - timedelta(hours=hours) <= parse_iso(created) <= at:
+                    return False
+            except (TypeError, ValueError):
+                return False
+            if login in self.authors or login == f"{self.coordinator}[bot]":
+                return False
+            batches = review.get("batches")
+            count = review.get("batch_count")
+            if (type(uid) is not int or uid <= 0 or review.get("status") != "completed"
+                    or review.get("coverage") != "complete" or review.get("unresolved_findings") is not False
+                    or review.get("dismissed_by") or review.get("dismissed_findings") or review.get("skipped_assets")
+                    or type(count) is not int or count < 1 or not isinstance(batches, list) or len(batches) != count):
+                return False
+            for batch in batches:
+                if (not isinstance(batch, dict) or not isinstance(batch.get("model"), str)
+                        or not batch["model"].strip() or batch.get("coverage") != "complete"
+                        or batch.get("fallback") is not False or batch.get("unresolved_findings") is not False):
+                    return False
+            ids.add(uid)
+        return len(ids) >= 2
+
+    @staticmethod
+    def low_risk_docs(gh, repo, n, pr, pol, statuses):
+        # A status alone cannot waive review. Verify both paths of renames and
+        # the file count against base policy. Unknown risk requires two votes.
+        status = statuses.get("risk-gate") or {}
+        if (pol["_private_gate"] or status.get("state") != "success"
+                or not (status.get("description") or "").startswith("R0:") or not pol["_r0_paths"]):
+            return False
+        files = gh.pages(f"/repos/{repo}/pulls/{n}/files")
+        if not files or len(files) != pr.get("changed_files"):
+            return False
+        def matches(path, rules):
+            return any(path.startswith(rule) if rule.endswith("/") else path == rule for rule in rules)
+        for item in files:
+            paths = [item.get("filename")]
+            if item.get("status") == "renamed" or item.get("previous_filename"):
+                paths.append(item.get("previous_filename"))
+            for name in paths:
+                if (not name or not name.lower().endswith((".md", ".txt")) or name.startswith(".github/")
+                        or name.lower().split("/")[-1] in ("agents.md", "claude.md")
+                        or not matches(name, pol["_r0_paths"]) or matches(name, pol["_r2_paths"])):
+                    return False
+        return True
+
+    def findings(self, gh, repo, n, sha, threshold, comments=None):
+        """Blocking findings aggregated across every reviewer bot's newest receipt on this head; None if no receipt yet."""
+        limit = SEVERITY.get(str(threshold).upper(), 1)
+        complete_values = {"complete", "completed", "full", "reported_complete", "all"}
+        all_comments = comments if comments is not None else gh.pages(f"/repos/{repo}/issues/{n}/comments")
+        latest_by_reviewer = self.head_receipts(all_comments, sha)
         on_head = [
             (login, review, body)
-            for login, (review, body) in latest_by_reviewer.items()
+            for login, (review, body, _, _) in latest_by_reviewer.items()
             if review.get("status") == "completed"
         ]
         if not on_head:
@@ -900,7 +966,7 @@ class Coordinator:
         if dependabot and not blockers:
             kind = self.dependabot_update_type(gh, repo, n, commits=dependabot_commits)
             if kind in pol.get("dependabot_auto", []):
-                return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses, runs=runs, found=None)
+                return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses, comments, runs=runs, found=None)
             if kind is not None and pol.get("dependabot_major") == "owner" and not self.is_owner_approved(gh, repo, n, sha, labels, statuses):
                 return self.escalate(gh, repo, n, labels, cid, st, f"Dependabot {kind} update needs the owner",
                                      context={"pr": pr, "runs": runs, "statuses": statuses, "found": None})
@@ -916,7 +982,7 @@ class Coordinator:
         if blockers:
             return self.needs_fix(gh, repo, n, pr, labels, cid, st, pol, blockers,
                                   context={"pr": pr, "runs": runs, "statuses": statuses, "found": found})
-        return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses, runs=runs, found=found)
+        return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses, comments, runs=runs, found=found)
 
     def agent_run(self, gh, repo, n, pr, labels, pol, label):
         """Run a verification workflow an agent asked for, only if the repository allows it."""
@@ -1483,7 +1549,7 @@ class Coordinator:
             return False, f"merge_gate.py sha256 {digest[:12]} is not on allowlist"
         return True, f"allowlisted merge_gate.py ({digest[:12]})"
 
-    def green(self, gh, repo, n, pr, labels, cid, st, pol, statuses, runs=None, found=None):
+    def green(self, gh, repo, n, pr, labels, cid, st, pol, statuses, comments, runs=None, found=None):
         sha = pr["head"]["sha"]
         self.label(gh, repo, n, labels, remove=[NEEDS_FIX])
         card_ctx = {"pr": pr, "runs": runs or [], "statuses": statuses, "found": found}
@@ -1514,6 +1580,8 @@ class Coordinator:
                         f"modifies .github/workflows beyond pure SHA pin updates ({wf_reason}); owner approval needed",
                         wf_files[:5], context=card_ctx,
                     )
+        if not self.dual_review(comments, sha, pol["_review_hours"]) and not self.low_risk_docs(gh, repo, n, pr, pol, statuses):
+            return self.waiting(gh, repo, n, labels, cid, st, pol, "two complete independent reviews for this head")
         if pol["_private_gate"]:
             return self.gate_merge(gh, repo, n, pr, labels, cid, st, pol, context=card_ctx)
         risk = statuses.get("risk-gate")

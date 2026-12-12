@@ -67,12 +67,20 @@ def receipt(unresolved=False, body_extra="", user=None):
                     % (SHA, "true" if unresolved else "false", body_extra)}
 
 
+def vote(uid=1, **overrides):
+    user = {"id": uid, "login": f"acme-review-{uid}[bot]", "type": "Bot"}
+    review = {"commit_sha": SHA, "status": "completed", "coverage": "complete", "unresolved_findings": False,
+              "batch_count": 1, "batches": [{"model": "a+b", "fallback": False, "coverage": "complete",
+                                             "unresolved_findings": False}], **overrides}
+    return {"id": uid, "created_at": al.iso(al.now()), "user": user, "body": "<!-- ai-review-receipt:v1 " + json.dumps({"review": review}) + " -->"}
+
+
 CLEAN = object()
 
 
 def routes(pull, runs=(), statuses=(), comments=CLEAN, policy=None, private=False, extra=None):
     if comments is CLEAN:
-        comments = [receipt()]
+        comments = [vote(), vote(2)]
     r = {f"/repos/{REPO}/pulls/1": pull,
          f"/repos/{REPO}/commits/{SHA}/check-runs": {"check_runs": list(runs)},
          f"/repos/{REPO}/commits/{SHA}/statuses": list(statuses),
@@ -88,7 +96,7 @@ def run(r, cfg=None, ci=None):
     fakes = {"coordinator": fake, "ci": ci}
     out = []
     c = al.Coordinator({"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss",
-                        "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]", **(cfg or {})},
+                        "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot] acme-review-1[bot] acme-review-2[bot]", **(cfg or {})},
                        token_fn=lambda role, owner: role if fakes.get(role) else None,
                        client=lambda tok: fakes[tok], out=out.append)
     return c, fake, c.evaluate(REPO, 1)
@@ -104,6 +112,35 @@ REVIEWER = {"login": "acme-opencode-reviewer[bot]", "type": "Bot"}
 
 
 class AutolandTests(unittest.TestCase):
+    def test_dual_head_evidence(self):
+        same_id = vote(2)
+        same_id["user"]["id"] = 1
+        for second in [vote(), same_id, vote(2, skipped_assets=["image"]), vote(2, dismissed_by="owner"),
+                       vote(2, commit_sha="0"*40), vote(2, batch_count=2),
+                       vote(2, status="pending"), vote(2, coverage="partial"), vote(2, batches=[
+                           {"model": "b", "fallback": True, "unresolved_findings": False, "coverage": "complete"}])]:
+            with self.subTest(second=second):
+                _, fake, result = run(routes(pr(), [ok_run], [risk_ok], comments=[vote(), second]))
+                self.assertNotIn("merged", result)
+                self.assertFalse(any(w[0] == "PUT" for w in fake.writes))
+        self.assertEqual(run(routes(pr(), [ok_run], [risk_ok], comments=[vote(), vote(2), vote(2, status="pending")]))[2], "wait")
+
+    def test_stale_missing_future_and_edited_receipts(self):
+        for stamp in ["2000-01-01T00:00:00Z", None, "2999-01-01T00:00:00Z", "invalid"]:
+            second = dict(vote(2), created_at=stamp)
+            self.assertEqual(run(routes(pr(), [ok_run], [risk_ok], comments=[vote(), second]))[2], "wait")
+        edited = dict(vote(2, unresolved_findings=True), updated_at=al.iso(al.now()))
+        recent = dict(vote(2), created_at=al.iso(al.now() - al.timedelta(minutes=2)))
+        result = run(routes(pr(), [ok_run], [risk_ok], comments=[edited, vote(), recent]))[2]
+        self.assertIn("needs fix", result)
+
+    def test_r0_cannot_be_claimed_by_status_only(self):
+        for name, expect in [("docs/readme.md", "merged"), ("src/code.py", "wait"), ("docs/AGENTS.md", "wait")]:
+            r = routes(pr(changed_files=1), [ok_run], [dict(risk_ok, description="R0: verified")],
+                       comments=[receipt()], policy={"r0_paths": ["docs/"]},
+                       extra={f"/repos/{REPO}/pulls/1/files": [{"filename": name}]})
+            self.assertTrue(run(r)[2].startswith(expect))
+
     def test_merges_green_public_pr_pinned_to_head(self):
         _, fake, res = run(routes(pr(), [ok_run], [ai_ok, risk_ok]))
         self.assertTrue(res.startswith("merged"))
@@ -149,7 +186,7 @@ class AutolandTests(unittest.TestCase):
         self.assertEqual(t(msg("Bump group foo from 0.2.0 to 0.3.0", "semver-patch", "semver-minor")), "major")
         self.assertEqual(t("Bump x from 1.0.0 to 1.0.1"), "unknown")
 
-    def test_dependabot_minor_merges_without_review_major_escalates(self):
+    def test_dependabot_minor_requires_review_major_escalates(self):
         cfg = {"AGENTOPS_AUTHORS": "cgl-agent-builder[bot] dependabot[bot]"}
         def dep_commit(subject, semver, verified=True, author="dependabot[bot]"):
             body = f"{subject}\n\n---\nupdated-dependencies:\n- dependency-name: x\n  update-type: version-update:{semver}\n"
@@ -162,7 +199,8 @@ class AutolandTests(unittest.TestCase):
         minor_c = dep_commit("Bump x from 1.2.0 to 1.3.0", "semver-minor")
         major_c = dep_commit("Bump x from 1.2.0 to 2.0.0", "semver-major")
         routes = lambda *a, **k: {**base_routes(*a, **k), f"/repos/{REPO}/pulls/1/commits": minor_c}
-        self.assertTrue(run(routes(dep("Edited title does not matter"), [ok_run], [risk_ok], comments=[]), cfg)[2].startswith("merged"))
+        self.assertEqual(run(routes(dep("Edited title does not matter"), [ok_run], [risk_ok], comments=[]), cfg)[2], "wait")
+        self.assertTrue(run(routes(dep("Bump x"), [ok_run], [risk_ok]), cfg)[2].startswith("merged"))
         self.assertIn("needs fix", run(routes(dep("Bump x"), [bad_run], [risk_ok], comments=[]), cfg)[2])
         # a failing governance status still blocks the fast path
         tpl_fail = dict(risk_ok, context="pr-template", state="failure", description="missing sections")
@@ -221,7 +259,7 @@ class AutolandTests(unittest.TestCase):
         self.assertEqual(run(routes(pr(), [ok_run], [risk_ok], comments=[fake_receipt]))[2], "wait")
         squatter = receipt(user={"login": "evil-reviewer[bot]", "type": "Bot"})
         self.assertEqual(run(routes(pr(), [ok_run], [risk_ok], comments=[squatter]))[2], "wait")
-        self.assertTrue(run(routes(pr(), [ok_run], [risk_ok], comments=[receipt()]))[2].startswith("merged"))
+        self.assertEqual(run(routes(pr(), [ok_run], [risk_ok], comments=[receipt()]))[2], "wait")
 
     def test_waiting_escalates_after_max_hours(self):
         st = {"waiting_head": SHA, "waiting_since": "2000-01-01T00:00:00Z"}
@@ -442,9 +480,7 @@ class AutolandTests(unittest.TestCase):
     def test_untrusted_private_gate_is_not_executed(self):
         marker = Path(tempfile.gettempdir()) / f"agentops-gate-ran-{os.getpid()}"
         gate = {f"/repos/{REPO}/contents/governance/merge_gate.py": b64(f"open({str(marker)!r}, 'w').write('x')".encode())}
-        receipt = {"id": 3, "user": REVIEWER,
-                   "body": '<!-- ai-review-receipt:v1 {"review":{"commit_sha":"%s","status":"completed","unresolved_findings":false}} -->' % SHA}
-        res = run(routes(pr(), [ok_run], [], comments=[receipt], policy={}, private=True, extra=gate))[2]
+        res = run(routes(pr(), [ok_run], [], comments=[vote(), vote(2)], policy={}, private=True, extra=gate))[2]
         self.assertIn("allowlist", res)
         self.assertFalse(marker.exists(), "unlisted gate code must not run")
 
@@ -474,18 +510,13 @@ class AutolandTests(unittest.TestCase):
 
         # Subsequent event on the same head after escalation does not retry PUT /merge.
         state_comment = next(b for b in comments if "agentops-state" in b)
-        receipt = {
-            "id": 3,
-            "user": REVIEWER,
-            "body": '<!-- ai-review-receipt:v1 {"review":{"commit_sha":"%s","status":"completed","unresolved_findings":false}} -->' % SHA,
-        }
         r2 = routes(
             pr(labels=[{"name": "owner-approved"}, {"name": "needs-human"}]),
             [ok_run],
             [ai_ok, risk_ok,
              {"context": "clearing-label", "state": "success",
               "description": "owner-approved for PR 1 at event 10 on this head", "creator": GHA}],
-            comments=[receipt, {"id": 9, "user": {"login": "acme-coordinator[bot]", "type": "Bot"}, "body": state_comment}],
+            comments=[vote(), vote(2), {"id": 9, "user": {"login": "acme-coordinator[bot]", "type": "Bot"}, "body": state_comment}],
             extra=extra,
         )
         r2["merge_status"] = 403
@@ -642,7 +673,7 @@ class AutolandTests(unittest.TestCase):
         med = receipt(True, "- **[MEDIUM]** `a.py`: logic bug")
         # Top-level P1 makes MEDIUM advisory without needing an autoland sub-block override.
         res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[med], policy={"blocking_severity": "P1"}))[2]
-        self.assertTrue(res.startswith("merged"))
+        self.assertEqual(res, "wait")  # advisory findings still need complete dual evidence
 
     def test_privileged_workflow_reason(self):
         pin = "a" * 40
@@ -1077,7 +1108,7 @@ class AutolandTests(unittest.TestCase):
         fake = Fake(r)
         c = al.Coordinator(
             {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss",
-             "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]"},
+             "AGENTOPS_REVIEWER_LOGINS": "acme-review-1[bot] acme-review-2[bot]"},
             token_fn=lambda role, owner: role if role == "coordinator" else None,
             client=lambda tok: fake,
             out=lambda *_: None,
@@ -1091,7 +1122,7 @@ class AutolandTests(unittest.TestCase):
         fake_bad = Fake(r_bad)
         c_bad = al.Coordinator(
             {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss",
-             "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]"},
+             "AGENTOPS_REVIEWER_LOGINS": "acme-review-1[bot] acme-review-2[bot]"},
             token_fn=lambda role, owner: role if role == "coordinator" else None,
             client=lambda tok: fake_bad,
             out=lambda *_: None,
@@ -1116,7 +1147,7 @@ class AutolandTests(unittest.TestCase):
             fake_mix = Fake(r_mix)
             c_mix = al.Coordinator(
                 {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss",
-                 "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]"},
+                 "AGENTOPS_REVIEWER_LOGINS": "acme-review-1[bot] acme-review-2[bot]"},
                 token_fn=lambda role, owner: role if role == "coordinator" else None,
                 client=lambda tok: fake_mix,
                 out=lambda *_: None,
@@ -1130,7 +1161,7 @@ class AutolandTests(unittest.TestCase):
         fake_sym = Fake(r_sym)
         c_sym = al.Coordinator(
             {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss",
-             "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]"},
+             "AGENTOPS_REVIEWER_LOGINS": "acme-review-1[bot] acme-review-2[bot]"},
             token_fn=lambda role, owner: role if role == "coordinator" else None,
             client=lambda tok: fake_sym,
             out=lambda *_: None,
@@ -1148,7 +1179,7 @@ class AutolandTests(unittest.TestCase):
         fake_req = Fake(r_owner_req)
         c_req = al.Coordinator(
             {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss",
-             "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]"},
+             "AGENTOPS_REVIEWER_LOGINS": "acme-review-1[bot] acme-review-2[bot]"},
             token_fn=lambda role, owner: role if role == "coordinator" else None,
             client=lambda tok: fake_req,
             out=lambda *_: None,
@@ -1200,10 +1231,6 @@ class AutolandTests(unittest.TestCase):
             labels=[{"name": "owner-approved"}],
         )
         carry_comment = {"id": 500, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}, "body": state_comments[0]}
-        merge_receipt = {
-            "id": 78, "user": REVIEWER,
-            "body": f'<!-- ai-review-receipt:v1 {{"review":{{"commit_sha":"{merge_sha}","status":"completed","unresolved_findings":false}}}} -->\ncarry-forward',
-        }
         owner_timeline_after = owner_timeline_before + [{"event": "committed", "sha": merge_sha}]
         clean_merge_commit = {
             "sha": merge_sha,
@@ -1215,7 +1242,7 @@ class AutolandTests(unittest.TestCase):
             f"/repos/{REPO}/pulls/1": merged_pr,
             f"/repos/{REPO}/commits/{merge_sha}/check-runs": {"check_runs": [ok_run]},
             f"/repos/{REPO}/commits/{merge_sha}/statuses": [ai_ok, risk_ok],
-            f"/repos/{REPO}/issues/1/comments": [carry_comment, merge_receipt],
+            f"/repos/{REPO}/issues/1/comments": [carry_comment, vote(commit_sha=merge_sha), vote(2, commit_sha=merge_sha)],
             f"/repos/{REPO}/contents/.github/governance/policy.json": b64({"autoland": {"merge_deploys": True}, "require_owner_approval_on_r2": False}),
             f"/repos/{REPO}/issues/1/timeline": owner_timeline_after,
             f"/repos/{REPO}/pulls/1/files": pr_files,
