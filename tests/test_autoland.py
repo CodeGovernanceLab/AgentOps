@@ -115,7 +115,8 @@ class AutolandTests(unittest.TestCase):
     def test_dual_head_evidence(self):
         same_id = vote(2)
         same_id["user"]["id"] = 1
-        for second in [vote(), same_id, vote(2, skipped_assets=["image"]), vote(2, dismissed_by="owner"),
+        for second in [vote(), same_id, vote(2, skipped_assets=["image"]),
+                       vote(2, skipped_assets={}), vote(2, dismissed_findings=False), vote(2, dismissed_by="owner"),
                        vote(2, commit_sha="0"*40), vote(2, batch_count=2),
                        vote(2, status="pending"), vote(2, coverage="partial"), vote(2, batches=[
                            {"model": "b", "fallback": True, "unresolved_findings": False, "coverage": "complete"}])]:

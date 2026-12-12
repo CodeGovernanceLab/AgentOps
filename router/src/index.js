@@ -342,9 +342,10 @@ export function telegramAlert(event, p, allowedOwners = "", coordinatorLogin = D
     if (p.action !== "completed" || !run) return null;
     if (!ALERT_WORKFLOW_CONCLUSIONS.has(run.conclusion || "")) return null;
     if (IGNORED_ALERT_WORKFLOW_EVENTS.has(run.event || "")) return null;
-    // Only the default branch reports state the owner relies on; feature-branch failures surface on their PRs.
+    // Suppress non-default branch failures only when a PR already reports them.
     const defaultBranch = p.repository?.default_branch;
-    if (defaultBranch && run.head_branch && run.head_branch !== defaultBranch) return null;
+    if (defaultBranch && run.head_branch && run.head_branch !== defaultBranch &&
+        Array.isArray(run.pull_requests) && run.pull_requests.length) return null;
     if (!zh) return [`Actions failure · ${repo}`, `${run.name || "unknown"} · ${run.conclusion}`, run.html_url].filter(Boolean).join("\n");
     const lines = [
       `⚠️ Actions 失败 · ${repo}`,

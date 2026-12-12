@@ -149,11 +149,21 @@ class HandoffTests(unittest.TestCase):
 
 
     def merge_routes(self):
-        return routes(pr(), [ok_run], [ai_ok, risk_ok], extra={
+        pull = pr()
+        pull["head"]["repo"]["fork"] = False
+        return routes(pull, [ok_run], [ai_ok, risk_ok], extra={
             f"/repos/{REPO}/branches/feat%2Fx": {"name": "feat/x", "protected": False, "commit": {"sha": SHA}},
             f"/repos/{REPO}/pulls": [],
             ("status", "DELETE", f"/repos/{REPO}/git/refs/heads/feat/x"): 204,
         })
+
+    def test_keep_topic_when_upstream_dependencies_cannot_be_checked(self):
+        for fork in (True, None):
+            r = self.merge_routes()
+            r[f"/repos/{REPO}/pulls/1"]["head"]["repo"]["fork"] = fork
+            _, fake, result = run(r)
+            self.assertTrue(result.startswith("merged"))
+            self.assertFalse(any(m == "DELETE" for m, _, _ in fake.writes))
 
     def test_keep_changed_protected_missing_shared_or_unconfirmed_topic(self):
         path = f"/repos/{REPO}/branches/feat%2Fx"
@@ -217,7 +227,7 @@ class HandoffTests(unittest.TestCase):
             seen.append(query)
             return [] if "head=" in query else [pr()]
         fake.get = check
-        self.assertIn("retained", coordinator.cleanup_topic(fake, REPO, pr()))
+        self.assertIn("retained", coordinator.cleanup_topic(fake, REPO, data[f"/repos/{REPO}/pulls/1"]))
         self.assertIn("head=acme%3Afeat%2Fx", seen[0])
         self.assertIn("base=feat%2Fx", seen[1])
         self.assertFalse(fake.writes)

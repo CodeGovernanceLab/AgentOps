@@ -486,7 +486,8 @@ class Coordinator:
             count = review.get("batch_count")
             if (type(uid) is not int or uid <= 0 or review.get("status") != "completed"
                     or review.get("coverage") != "complete" or review.get("unresolved_findings") is not False
-                    or review.get("dismissed_by") or review.get("dismissed_findings") or review.get("skipped_assets")
+                    or review.get("dismissed_by") or review.get("dismissed_findings", []) != []
+                    or review.get("skipped_assets", []) != []
                     or type(count) is not int or count < 1 or not isinstance(batches, list) or len(batches) != count):
                 return False
             for batch in batches:
@@ -1709,6 +1710,9 @@ class Coordinator:
         head = pr["head"]
         ref = head.get("ref")
         base = pr["base"]
+        # A fork branch can also back a PR in another repository.
+        if (head.get("repo") or {}).get("fork") is not False:
+            return "branch retained, upstream dependencies unknown"
         if (not ref or ref in (base["ref"], (base.get("repo") or {}).get("default_branch"))
                 or (head.get("repo") or {}).get("full_name") != repo):
             return "branch retained"

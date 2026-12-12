@@ -246,7 +246,8 @@ nor an approval. Restore the service and obtain fresh evidence for this head.
 
 After a confirmed direct merge the coordinator checks for dependent open PRs
 and re-reads the source branch. It retains protected, changed and unverified
-branches. A failed cleanup does not trigger another merge. GitHub's REST
+branches, including fork branches that might back an upstream PR.
+A failed cleanup does not trigger another merge. GitHub's REST
 deletion has no expected SHA parameter, so avoid reusing merged topic names.
 Private gate and queue merges have separate completion paths. This step never
 deletes local branches.
