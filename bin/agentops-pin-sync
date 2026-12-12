@@ -310,6 +310,24 @@ def open_upgrade_pr(
     return True, f"opened PR #{pr_data.get('number')} ({pr_data.get('html_url') or title})"
 
 
+def pin_summary(alerts: list[dict], target: str) -> str:
+    """Group upstream comparisons only. Every caller still has its own gate."""
+    groups = {}
+    for item in alerts:
+        key = tuple(sorted(set(item["pins"])))
+        groups.setdefault(key, []).append(item["repo"])
+    lines = [f"中央治理组件 · {len(alerts)} 个仓库待更新至 {target[:12]}",
+             "同一上游版本只需对照一次。各仓仍需检查调用参数、权限和测试，未自动批准。"]
+    for pins, names in sorted(groups.items()):
+        text = ", ".join(v[:12] for v in pins)
+        lines.append(f"从 {text} 升级 · {len(names)} 仓")
+        if len(pins) == 1:
+            lines.append(f"https://github.com/{PRGOVERNANCE_REPO}/compare/{pins[0]}...{target}")
+        lines.append("、".join(sorted(names)))
+    body = "\n".join(lines)
+    return body if len(body) <= 3900 else body[:3800] + "\n其余仓库请查看本轮完整审计。"
+
+
 def send_telegram_alert(token: str, chat_id: str, text: str) -> bool:
     if not token or not chat_id or not text:
         return False
@@ -434,10 +452,7 @@ def run_audit(
     if alert_repo and alert_token and not dry_run:
         sync_alert_issue(client_cls(alert_token), alert_repo, report["alerts"], recommended_sha, owner_login=owner_login)
     if report["alerts"] and telegram_token and telegram_chat_id and not dry_run:
-        lines = [f"[PrGovernance 版本落后] 推荐版本 `{short}`"]
-        for item in report["alerts"]:
-            lines.append(f"- {item['repo']}: {', '.join(p[:8] for p in item['pins'])} ({item['note']})")
-        send_telegram_alert(telegram_token, telegram_chat_id, "\n".join(lines))
+        send_telegram_alert(telegram_token, telegram_chat_id, pin_summary(report["alerts"], recommended_sha))
     return report
 
 

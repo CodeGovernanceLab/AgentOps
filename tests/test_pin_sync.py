@@ -55,6 +55,17 @@ class FakeClient:
 
 
 class PinSyncTests(unittest.TestCase):
+    def test_summary_groups_complete_pins_without_approving_any_caller(self):
+        other_sha = OLD_SHA[:-1] + "1"
+        alerts = [{"repo": "Org/A", "pins": [OLD_SHA]}, {"repo": "Org/B", "pins": [OLD_SHA]},
+                  {"repo": "Org/C", "pins": [other_sha]}]
+        summary = ps.pin_summary(alerts, NEW_SHA)
+        self.assertEqual(summary.count("/compare/"), 2)
+        self.assertIn("Org/A、Org/B", summary)
+        self.assertIn("Org/C", summary)
+        self.assertIn("未自动批准", summary)
+        self.assertLess(len(ps.pin_summary(alerts * 500, NEW_SHA)), 4096)
+
     def test_detects_stale_repo_and_opens_single_sha_upgrade_pr(self):
         wf_old = f"jobs:\n  eval:\n    steps:\n      - uses: CodeGovernanceLab/PrGovernance/pr-governance@{OLD_SHA}\n"
         wf_cur = f"jobs:\n  eval:\n    steps:\n      - uses: CodeGovernanceLab/PrGovernance/pr-governance@{NEW_SHA}\n"

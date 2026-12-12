@@ -375,6 +375,9 @@ class Coordinator:
                 else:
                     merged[k] = v
         merged["_private_gate"] = private_policy is not None
+        merged["_review_hours"] = repo_policy.get("max_evidence_age_hours", 168)
+        merged["_r0_paths"] = (public_policy or {}).get("r0_paths", [])
+        merged["_r2_paths"] = (public_policy or {}).get("r2_paths", [])
         merged["_merge_method"] = (private_policy or public_policy or {}).get("merge_method", "squash")
         merged["_require_owner_approval_on_r2"] = bool(
             (private_policy or {}).get("require_owner_label_for_protected")
@@ -436,13 +439,12 @@ class Coordinator:
                 break
         return first, bool(FLAKE_RE.search(text[-20000:]))
 
-    def findings(self, gh, repo, n, sha, threshold, comments=None):
-        """Blocking findings aggregated across every reviewer bot's newest receipt on this head; None if no receipt yet."""
-        limit = SEVERITY.get(str(threshold).upper(), 1)
-        complete_values = {"complete", "completed", "full", "reported_complete", "all"}
-        latest_by_reviewer: dict[str, tuple[dict, str]] = {}
-        all_comments = comments if comments is not None else gh.pages(f"/repos/{repo}/issues/{n}/comments")
-        for c in reversed(all_comments):
+    def head_receipts(self, comments, sha):
+        latest_by_reviewer = {}
+        def receipt_order(c):
+            return (c.get("updated_at") or c.get("created_at") or "", c.get("id") or 0)
+
+        for c in sorted(reversed(comments), key=receipt_order, reverse=True):
             user = c.get("user") or {}
             if not self.is_reviewer(user):
                 continue
@@ -451,19 +453,83 @@ class Coordinator:
                 continue
             body = c.get("body") or ""
             m = re.search(r"<!-- ai-review-receipt:v1 (\{.*?\}) -->", body)
-            if not m:
+            if "<!-- ai-review-receipt:v1" not in body:
                 continue
             try:
-                review = json.loads(m.group(1)).get("review", {})
+                payload = json.loads(m.group(1)) if m else None
+                review = payload.get("review") if isinstance(payload, dict) else None
             except ValueError:
+                review = None
+            if not isinstance(review, dict) or not review.get("commit_sha") or body.count("<!-- ai-review-receipt:v1") != 1:
+                latest_by_reviewer[login] = ({}, body, None, None)
                 continue
-            if not isinstance(review, dict) or review.get("commit_sha") != sha:
+            if review.get("commit_sha") != sha:
                 continue
-            latest_by_reviewer[login] = (review, body)
+            latest_by_reviewer[login] = (review, body, user.get("id"), c.get("created_at"))
 
+        return latest_by_reviewer
+
+    def dual_review(self, comments, sha, hours):
+        if type(hours) is not int or not 1 <= hours <= 720:
+            return False
+        at = now()
+        ids = set()
+        for login, (review, _, uid, created) in self.head_receipts(comments, sha).items():
+            try:
+                if not at - timedelta(hours=hours) <= parse_iso(created) <= at:
+                    return False
+            except (TypeError, ValueError):
+                return False
+            if login in self.authors or login == f"{self.coordinator}[bot]":
+                return False
+            batches = review.get("batches")
+            count = review.get("batch_count")
+            if (type(uid) is not int or uid <= 0 or review.get("status") != "completed"
+                    or review.get("coverage") != "complete" or review.get("unresolved_findings") is not False
+                    or review.get("dismissed_by") or review.get("dismissed_findings") or review.get("skipped_assets")
+                    or type(count) is not int or count < 1 or not isinstance(batches, list) or len(batches) != count):
+                return False
+            for batch in batches:
+                if (not isinstance(batch, dict) or not isinstance(batch.get("model"), str)
+                        or not batch["model"].strip() or batch.get("coverage") != "complete"
+                        or batch.get("fallback") is not False or batch.get("unresolved_findings") is not False):
+                    return False
+            ids.add(uid)
+        return len(ids) >= 2
+
+    @staticmethod
+    def low_risk_docs(gh, repo, n, pr, pol, statuses):
+        # A status alone cannot waive review. Verify both paths of renames and
+        # the file count against base policy. Unknown risk requires two votes.
+        status = statuses.get("risk-gate") or {}
+        if (pol["_private_gate"] or status.get("state") != "success"
+                or not (status.get("description") or "").startswith("R0:") or not pol["_r0_paths"]):
+            return False
+        files = gh.pages(f"/repos/{repo}/pulls/{n}/files")
+        if not files or len(files) != pr.get("changed_files"):
+            return False
+        def matches(path, rules):
+            return any(path.startswith(rule) if rule.endswith("/") else path == rule for rule in rules)
+        for item in files:
+            paths = [item.get("filename")]
+            if item.get("status") == "renamed" or item.get("previous_filename"):
+                paths.append(item.get("previous_filename"))
+            for name in paths:
+                if (not name or not name.lower().endswith((".md", ".txt")) or name.startswith(".github/")
+                        or name.lower().split("/")[-1] in ("agents.md", "claude.md")
+                        or not matches(name, pol["_r0_paths"]) or matches(name, pol["_r2_paths"])):
+                    return False
+        return True
+
+    def findings(self, gh, repo, n, sha, threshold, comments=None):
+        """Blocking findings aggregated across every reviewer bot's newest receipt on this head; None if no receipt yet."""
+        limit = SEVERITY.get(str(threshold).upper(), 1)
+        complete_values = {"complete", "completed", "full", "reported_complete", "all"}
+        all_comments = comments if comments is not None else gh.pages(f"/repos/{repo}/issues/{n}/comments")
+        latest_by_reviewer = self.head_receipts(all_comments, sha)
         on_head = [
             (login, review, body)
-            for login, (review, body) in latest_by_reviewer.items()
+            for login, (review, body, _, _) in latest_by_reviewer.items()
             if review.get("status") == "completed"
         ]
         if not on_head:
@@ -683,17 +749,45 @@ class Coordinator:
             return False
         return login in self.reviewers  # empty list: no review is trusted, PRs wait and escalate
 
+    def review_wait_reason(self, comments, sha, default="AI review evidence for this head"):
+        """Read only a reviewer's current status. This never supplies a vote."""
+        completed = self.head_receipts(comments, sha)
+        for c in reversed(comments):
+            user = c.get("user") or {}
+            if not self.is_reviewer(user) or user["login"] in completed:
+                continue
+            marker = re.match(r"<!-- ai-review-status:v1 (.+?) -->", c.get("body") or "")
+            if not marker:
+                continue
+            try:
+                status = json.loads(marker[1])
+            except ValueError:
+                continue
+            if (isinstance(status, dict) and status.get("commit_sha") == sha
+                    and status.get("status") == "fallback_unavailable"):
+                return "review service unavailable for this head. Restore service before retrying review"
+        return default
+
     def waiting(self, gh, repo, n, labels, cid, st, pol, what):
         """Waiting is fine, but not forever: past stuck.max_hours it becomes needs-human."""
         sha = st.get("_head", "")
+        alerted = st.get("escalated", "").startswith("waiting too long:")
         if st.get("waiting_head") != sha:
+            if alerted:
+                st.pop("escalated")
             st["waiting_head"], st["waiting_since"] = sha, iso(now())
+            st["waiting_for"] = what
             self.save_state(gh, repo, n, cid, st, f"waiting: {what}")
             self.say(repo, n, f"waiting: {what}")
             return "wait"
         limit = timedelta(hours=float(pol["stuck"].get("max_hours", 72)))
         if now() - parse_iso(st["waiting_since"]) > limit:
+            if alerted and NEEDS_HUMAN in labels:
+                return self.say(repo, n, f"needs human: {st['escalated']}")
             return self.escalate(gh, repo, n, labels, cid, st, f"waiting too long: {what}")
+        if st.get("waiting_for") != what:
+            st["waiting_for"] = what
+            self.save_state(gh, repo, n, cid, st, f"waiting: {what}")
         self.say(repo, n, f"waiting: {what}")
         return "wait"
 
@@ -728,16 +822,18 @@ class Coordinator:
             if name.startswith(RUN_LABEL):
                 self.agent_run(gh, repo, n, pr, labels, pol, name)
         sha, ms = pr["head"]["sha"], pr.get("mergeable_state", "unknown")
-        if ms == "unknown":
-            return "wait"
         comments = gh.pages(f"/repos/{repo}/issues/{n}/comments")
         cid, st = self.state(gh, repo, n, comments=comments)
         st["_head"] = sha
 
+        if ms == "unknown":
+            return self.waiting(gh, repo, n, labels, cid, st, pol, "GitHub mergeability")
         runs, statuses = self.checks(gh, repo, sha)
+        if statuses.get("ai-review", {}).get("state") == "pending":
+            return self.waiting(gh, repo, n, labels, cid, st, pol, self.review_wait_reason(comments, sha))
         if any(r.get("status") != "completed" for r in runs) or any(
                 s["state"] == "pending" for s in statuses.values()):
-            return "wait"
+            return self.waiting(gh, repo, n, labels, cid, st, pol, "checks or commit statuses")
 
         failed = [r for r in runs if r.get("conclusion") in FAILED and r["name"] not in GOVERNANCE_RUNS]
         failed_ctx = [s for c, s in statuses.items() if s["state"] in ("failure", "error") and c not in GOVERNANCE_CONTEXTS]
@@ -883,7 +979,7 @@ class Coordinator:
                             context={"pr": pr, "runs": runs, "statuses": statuses, "found": found},
                         )
                     if found is None:
-                        return self.waiting(gh, repo, n, labels, cid, st, pol, "AI review evidence for this head")
+                        return self.waiting(gh, repo, n, labels, cid, st, pol, self.review_wait_reason(comments, sha))
                 elif NEEDS_HUMAN in labels:
                     return self.say(repo, n, "needs human (behind base; skipped automatic branch update)")
                 else:
@@ -895,12 +991,12 @@ class Coordinator:
                         self.act(gh, "PUT", f"/repos/{repo}/pulls/{n}/update-branch", {"expected_head_sha": sha})
                         return self.say(repo, n, "updated branch with base")
                     if found is None:
-                        return self.waiting(gh, repo, n, labels, cid, st, pol, "AI review evidence for this head")
+                        return self.waiting(gh, repo, n, labels, cid, st, pol, self.review_wait_reason(comments, sha))
 
         if dependabot and not blockers:
             kind = self.dependabot_update_type(gh, repo, n, commits=dependabot_commits)
             if kind in pol.get("dependabot_auto", []):
-                return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses, runs=runs, found=None)
+                return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses, comments, runs=runs, found=None)
             if kind is not None and pol.get("dependabot_major") == "owner" and not self.is_owner_approved(gh, repo, n, sha, labels, statuses):
                 return self.escalate(gh, repo, n, labels, cid, st, f"Dependabot {kind} update needs the owner",
                                      context={"pr": pr, "runs": runs, "statuses": statuses, "found": None})
@@ -911,12 +1007,12 @@ class Coordinator:
             blockers += found
         review_ok = found == []  # receipts from listed reviewer bots only; statuses can be forged by workflows
         if not review_ok and pol.get("require_review", True) and not blockers:
-            return self.waiting(gh, repo, n, labels, cid, st, pol, "AI review evidence for this head")
+            return self.waiting(gh, repo, n, labels, cid, st, pol, self.review_wait_reason(comments, sha))
 
         if blockers:
             return self.needs_fix(gh, repo, n, pr, labels, cid, st, pol, blockers,
                                   context={"pr": pr, "runs": runs, "statuses": statuses, "found": found})
-        return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses, runs=runs, found=found)
+        return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses, comments, runs=runs, found=found)
 
     def agent_run(self, gh, repo, n, pr, labels, pol, label):
         """Run a verification workflow an agent asked for, only if the repository allows it."""
@@ -1156,7 +1252,14 @@ class Coordinator:
         ok_runs = sum(1 for r in runs if r.get("conclusion") == "success")
         bad_runs = sum(1 for r in runs if r.get("conclusion") in FAILED)
         ok_st = sum(1 for c, s in statuses.items() if s.get("state") == "success" and c not in GOVERNANCE_CONTEXTS)
-        bad_st = sum(1 for c, s in statuses.items() if s.get("state") in ("failure", "error"))
+        risk = statuses.get("risk-gate") or {}
+        description = risk.get("description") or ""
+        owner_only = (risk.get("state") == "failure" and "needs owner-approved" in description
+                      and "or agent-approved" not in description)
+        # The missing human decision is distinct from a broken test.
+        outstanding = [v for k, v in statuses.items()
+                       if not (k == "risk-gate" and owner_only) and v.get("state") != "success"]
+        bad_st = sum(1 for s in outstanding if s.get("state") in ("failure", "error"))
         ci_str = f"{ok_runs + ok_st} passed, {bad_runs + bad_st} failed" if (runs or statuses) else "no CI summary attached"
         if found == []:
             ai_str = "clean (0 blocking findings)"
@@ -1165,16 +1268,31 @@ class Coordinator:
         else:
             ai_str = "exempt / pending"
         lower_reason = reason.lower()
+        head = (pr_obj.get("head") or {}).get("sha") or ""
+        owner_request = (lower_reason.startswith(("changes owner paths:", "changes the coordinator itself",
+                                                  "merging this repository deploys", "modifies .github/workflows"))
+                         or (lower_reason.startswith("risk-gate:") and owner_only)
+                         or (lower_reason.startswith("gate:") and "requires owner-approved" in lower_reason
+                             and ";" not in lower_reason))
+        ready = (re.fullmatch(r"[0-9a-f]{40}", head) and not pr_obj.get("draft")
+                 and pr_obj.get("mergeable_state") in ("blocked", "clean", "has_hooks")
+                 and found == [] and not outstanding and not bad_runs and (ok_runs or ok_st)
+                 and all(r.get("status") == "completed" for r in runs))
+        decision = "hold"
         if "must merge manually" in lower_reason:
-            action_str = "Owner must merge manually (GitHub refused the Coordinator's merge with 403); rollback via single `git revert` of squash commit."
-        elif "owner" in lower_reason or "risk-gate" in lower_reason:
-            action_str = "Add `owner-approved` to approve; Autoland then merges. Rollback via single `git revert` of squash commit."
+            decision = "manual"
+            action_str = "Owner must merge manually if still appropriate after checking the latest revision and protections."
+        elif ready and owner_request:
+            decision = "owner"
+            action_str = "Add `owner-approved` only after checking this head and its effects. All other checks remain required."
         else:
-            action_str = "Review blockers below and push fix or comment guidance."
+            action_str = "Review blockers below and resolve outstanding checks before deciding."
         lines = [
             header,
             "",
             "**Owner Decision Card**",
+            f"- **Decision**: {decision}",
+            f"- **Revision**: {head or 'unknown'}",
             f"- **Diff scope**: {scope_str}",
             f"- **CI checks**: {ci_str}",
             f"- **AI review**: {ai_str}",
@@ -1483,7 +1601,7 @@ class Coordinator:
             return False, f"merge_gate.py sha256 {digest[:12]} is not on allowlist"
         return True, f"allowlisted merge_gate.py ({digest[:12]})"
 
-    def green(self, gh, repo, n, pr, labels, cid, st, pol, statuses, runs=None, found=None):
+    def green(self, gh, repo, n, pr, labels, cid, st, pol, statuses, comments, runs=None, found=None):
         sha = pr["head"]["sha"]
         self.label(gh, repo, n, labels, remove=[NEEDS_FIX])
         card_ctx = {"pr": pr, "runs": runs or [], "statuses": statuses, "found": found}
@@ -1514,6 +1632,9 @@ class Coordinator:
                         f"modifies .github/workflows beyond pure SHA pin updates ({wf_reason}); owner approval needed",
                         wf_files[:5], context=card_ctx,
                     )
+        if not self.dual_review(comments, sha, pol["_review_hours"]) and not self.low_risk_docs(gh, repo, n, pr, pol, statuses):
+            reason = self.review_wait_reason(comments, sha, "two complete independent reviews for this head")
+            return self.waiting(gh, repo, n, labels, cid, st, pol, reason)
         if pol["_private_gate"]:
             return self.gate_merge(gh, repo, n, pr, labels, cid, st, pol, context=card_ctx)
         risk = statuses.get("risk-gate")
@@ -1539,10 +1660,13 @@ class Coordinator:
         status, data = self.act(gh, "PUT", f"/repos/{repo}/pulls/{n}/merge",
                                 {"merge_method": pol["_merge_method"], "sha": sha})
         if status == 200:
-            if pr["head"]["repo"] and pr["head"]["repo"]["full_name"] == repo:
-                self.act(gh, "DELETE", f"/repos/{repo}/git/refs/heads/{urllib.parse.quote(pr['head']['ref'], safe='/')}")
+            if self.dry:
+                return self.say(repo, n, "would merge through GitHub")
+            if not isinstance(data, dict) or data.get("merged") is not True:
+                return self.say(repo, n, "merge not confirmed, keeping topic branch")
             st["merged"] = sha
-            return self.say(repo, n, f"merged {((data or {}).get('sha') or sha)[:8]}")
+            cleanup = self.cleanup_topic(gh, repo, pr)
+            return self.say(repo, n, f"merged {(data.get('sha') or sha)[:8]}, {cleanup}")
         if status == 405:  # requirements not met yet (checks, labels, rules, or merge queue):
             err_msg = str((data or {}).get("message") or "") if isinstance(data, dict) else ""
             if "merge queue" in err_msg.lower() and pr.get("node_id"):
@@ -1559,6 +1683,29 @@ class Coordinator:
             return self.escalate(gh, repo, n, labels, cid, st, f"GitHub refused the merge {refusals[sha]} times ({status})")
         self.save_state(gh, repo, n, cid, st, f"merge refused ({status}); retrying on the next event")
         return self.say(repo, n, f"merge refused ({status}); will retry on the next event")
+
+    def cleanup_topic(self, gh, repo, pr):
+        """Only consider the merged topic in this repository. Failures leave it alone."""
+        head = pr["head"]
+        ref = head.get("ref")
+        base = pr["base"]
+        if (not ref or ref in (base["ref"], (base.get("repo") or {}).get("default_branch"))
+                or (head.get("repo") or {}).get("full_name") != repo):
+            return "branch retained"
+        try:
+            for key, value in (("head", repo.split("/")[0] + ":" + ref), ("base", ref)):
+                query = urllib.parse.urlencode({"state": "open", key: value, "per_page": 1})
+                if gh.get(f"/repos/{repo}/pulls?{query}") != []:
+                    return "branch retained, dependency check not clear"
+            live = gh.get(f"/repos/{repo}/branches/{urllib.parse.quote(ref, safe='')}")
+            if (not live or live.get("name") != ref or live.get("protected") is not False
+                    or (live.get("commit") or {}).get("sha") != head["sha"]):
+                return "no unchanged unprotected topic to remove"
+            path = f"/repos/{repo}/git/refs/heads/{urllib.parse.quote(ref, safe='/')}"
+            status, _ = self.act(gh, "DELETE", path)
+            return "topic deleted" if status == 204 else "deletion unconfirmed"
+        except (ApiError, urllib.error.URLError, TimeoutError):
+            return "topic cleanup unconfirmed"
 
     def enqueue_merge_queue(self, gh, repo, n, pr, labels, cid, st, pol):
         """Enqueue a green PR into GitHub Merge Queue via GraphQL enqueuePullRequest bound to head SHA."""
