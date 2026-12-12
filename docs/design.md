@@ -88,8 +88,8 @@ Against over-engineering:
   findings are recorded, not required. The threshold mirrors the PrGovernance
   gate: the repository's `blocking_severity_by_tier` entry or
   `blocking_severity`, at most `P1` on R0/R1 when the policy has no per-tier
-  field, and at most `P1` on any tier once `owner-approved` is bound to the
-  head (the owner accepted the milder findings).
+  field. An `owner-approved` label bound to the head accepts the milder
+  findings of receipts posted before the label, never of later ones.
 - Re-review of a fix judges the lines the fix changed; untouched code does not
   gain new requirements in the same PR.
 
