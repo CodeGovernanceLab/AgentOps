@@ -266,11 +266,25 @@ class AutolandTests(unittest.TestCase):
         cfg = al.DEFAULTS["stuck"]
         st = {"first_fix": "2099-01-01T00:00:00Z"}
         mk = lambda fps, counts=None: [{"fp": f, "count": (counts or [1] * len(fps))[i]} for i, f in enumerate(fps)]
-        self.assertEqual(al.Coordinator.stuck(mk(["a", "b", "c"]), st, cfg), "")
+        self.assertEqual(al.Coordinator.stuck(mk(["a", "b"]), st, cfg), "")
+        self.assertIn("2 fix rounds", al.Coordinator.stuck(mk(["a", "b", "c"]), st, cfg))
+        self.assertEqual(al.Coordinator.stuck(mk(["a", "b", "c"]), st, {**cfg, "max_fix_rounds": 0}), "")
         self.assertIn("same failure", al.Coordinator.stuck(mk(["a", "a", "a"]), st, cfg))
         self.assertIn("oscillating", al.Coordinator.stuck(mk(["a", "b", "a", "b"]), st, cfg))
         self.assertIn("growing", al.Coordinator.stuck(mk(["a", "b", "c"], [1, 2, 3]), st, cfg))
         self.assertIn("hours", al.Coordinator.stuck(mk(["a"]), {"first_fix": "2000-01-01T00:00:00Z"}, cfg))
+
+    def test_review_threshold_mirrors_the_gate(self):
+        pol = {"blocking_severity": "P2", "_blocking_severity_by_tier": None}
+        self.assertEqual(al.review_threshold(pol, "R1", False), "P1")
+        self.assertEqual(al.review_threshold(pol, "R0", False), "P1")
+        self.assertEqual(al.review_threshold(pol, "R2", False), "P2")
+        self.assertEqual(al.review_threshold(pol, None, False), "P2")
+        self.assertEqual(al.review_threshold(pol, "R2", True), "P1")
+        self.assertEqual(al.review_threshold({**pol, "blocking_severity": "P0"}, "R1", False), "P0")
+        tiers = {**pol, "_blocking_severity_by_tier": {"R1": "P2"}}
+        self.assertEqual(al.review_threshold(tiers, "R1", False), "P2")
+        self.assertEqual(al.review_threshold(tiers, "R1", True), "P1")
 
     def test_flake_is_rerun_with_ci_identity(self):
         flaky = dict(bad_run, output={})

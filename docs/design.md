@@ -68,7 +68,7 @@ opened ──> checks + review ──> green ───────────�
 - If nobody claims it before `stuck.max_hours`, it becomes `needs-human`, like
   any other PR that stops making progress.
 
-## Progress instead of round limits
+## Progress and round limits
 
 After each evaluation the Coordinator records a fingerprint in a hidden state
 comment on the PR: failing check names with a normalized first error line, plus
@@ -78,12 +78,18 @@ the identifiers of blocking review findings.
 - The same fingerprint `stuck.same_fingerprint` times in a row, an A-B-A
   oscillation, or a growing number of blocking findings means stuck:
   `needs-human`.
+- `stuck.max_fix_rounds` (default 2): a head that is still blocked after that
+  many fix pushes becomes `needs-human`. Set `0` to turn the cap off.
 - `stuck.max_hours` is a coarse safety budget per PR, not a work limit.
 
 Against over-engineering:
 
-- Only findings at or above the repository's `blocking_severity` enter the fix
-  loop; lower findings are recorded, not required.
+- Only findings at or above the blocking threshold enter the fix loop; lower
+  findings are recorded, not required. The threshold mirrors the PrGovernance
+  gate: the repository's `blocking_severity_by_tier` entry or
+  `blocking_severity`, at most `P1` on R0/R1 when the policy has no per-tier
+  field, and at most `P1` on any tier once `owner-approved` is bound to the
+  head (the owner accepted the milder findings).
 - Re-review of a fix judges the lines the fix changed; untouched code does not
   gain new requirements in the same PR.
 
@@ -101,7 +107,7 @@ repository overrides only what differs.
   "blocking_severity": "P2",
   "owner_paths": [],
   "lease_hours": 12,
-  "stuck": { "same_fingerprint": 3, "oscillation": true, "max_hours": 72 }
+  "stuck": { "same_fingerprint": 3, "oscillation": true, "max_hours": 72, "max_fix_rounds": 2 }
 }
 ```
 
