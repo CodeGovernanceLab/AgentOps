@@ -95,7 +95,25 @@ DEFAULTS = {"enabled": True, "merge_deploys": False, "blocking_severity": "P2", 
             "agent_dispatch": [], "ops_dispatch": [], "ops_toggle": [],
             "flake_rerun_jobs": ["Repository hygiene", "Emulator Smoke Tests", "Gitleaks"],
             "lease_hours": 12, "max_flake_reruns": 3,
-            "stuck": {"same_fingerprint": 3, "oscillation": True, "max_hours": 72}}
+            "stuck": {"same_fingerprint": 3, "oscillation": True, "max_hours": 72, "max_fix_rounds": 2}}
+# Mirrors PrGovernance gate.cjs: without a per-tier policy R0/R1 block only on
+# P1 and above, and an owner label applied after a receipt accepts that
+# receipt's findings milder than P1 at any tier.
+ORG_TIER_CEILING = {"R0": "P1", "R1": "P1"}
+OWNER_ACCEPTANCE_CEILING = "P1"
+
+
+def lenient_severity(base, ceiling):
+    base = str(base).upper()
+    if ceiling and SEVERITY[ceiling] < SEVERITY.get(base, SEVERITY["P2"]):
+        return ceiling
+    return base
+
+
+def review_threshold(pol, tier):
+    by_tier = pol.get("_blocking_severity_by_tier")
+    base = (by_tier or {}).get(tier) or pol["blocking_severity"]
+    return lenient_severity(base, None if by_tier else ORG_TIER_CEILING.get(tier))
 
 
 def now() -> datetime:
@@ -376,6 +394,10 @@ class Coordinator:
                     merged[k] = v
         merged["_private_gate"] = private_policy is not None
         merged["_merge_method"] = (private_policy or public_policy or {}).get("merge_method", "squash")
+        by_tier = repo_policy.get("blocking_severity_by_tier")
+        merged["_blocking_severity_by_tier"] = {
+            k: v.upper() for k, v in by_tier.items() if isinstance(v, str) and v.upper() in SEVERITY
+        } if isinstance(by_tier, dict) else None
         merged["_require_owner_approval_on_r2"] = bool(
             (private_policy or {}).get("require_owner_label_for_protected")
             or (public_policy or {}).get("require_owner_approval_on_r2")
@@ -436,11 +458,22 @@ class Coordinator:
                 break
         return first, bool(FLAKE_RE.search(text[-20000:]))
 
-    def findings(self, gh, repo, n, sha, threshold, comments=None):
+    def review_limit(self, gh, repo, n, sha, labels, statuses, pol):
+        """Threshold for this head (tier from the risk gate) and when the owner accepted findings."""
+        m = re.match(r"(R[0-2]):", (statuses.get("risk-gate") or {}).get("description") or "")
+        accepted_at = None
+        if OWNER_OK in labels and self.is_owner_approved(gh, repo, n, sha, labels, statuses):
+            events = [ev for ev in gh.pages(f"/repos/{repo}/issues/{n}/timeline")
+                      if ev.get("event") == "labeled" and (ev.get("label") or {}).get("name") == OWNER_OK]
+            accepted_at = events[-1].get("created_at") if events else None
+        return {"threshold": review_threshold(pol, m.group(1) if m else None), "owner_accepted_at": accepted_at}
+
+    def findings(self, gh, repo, n, sha, threshold, comments=None, owner_accepted_at=None):
         """Blocking findings aggregated across every reviewer bot's newest receipt on this head; None if no receipt yet."""
-        limit = SEVERITY.get(str(threshold).upper(), 1)
+        base_limit = SEVERITY.get(str(threshold).upper(), 1)
+        accepted = parse_iso(owner_accepted_at) if owner_accepted_at else None
         complete_values = {"complete", "completed", "full", "reported_complete", "all"}
-        latest_by_reviewer: dict[str, tuple[dict, str]] = {}
+        latest_by_reviewer: dict[str, tuple[dict, str, str | None]] = {}
         all_comments = comments if comments is not None else gh.pages(f"/repos/{repo}/issues/{n}/comments")
         for c in reversed(all_comments):
             user = c.get("user") or {}
@@ -459,18 +492,21 @@ class Coordinator:
                 continue
             if not isinstance(review, dict) or review.get("commit_sha") != sha:
                 continue
-            latest_by_reviewer[login] = (review, body)
+            latest_by_reviewer[login] = (review, body, c.get("updated_at") or c.get("created_at"))
 
         on_head = [
-            (login, review, body)
-            for login, (review, body) in latest_by_reviewer.items()
+            (login, review, body, posted)
+            for login, (review, body, posted) in latest_by_reviewer.items()
             if review.get("status") == "completed"
         ]
         if not on_head:
             return None
 
         all_items: list[str] = []
-        for login, review, body in on_head:
+        for login, review, body, posted in on_head:
+            # The owner can only accept a receipt that existed when the label was applied.
+            owner_ok = bool(accepted and posted and parse_iso(posted) < accepted)
+            limit = min(base_limit, SEVERITY[OWNER_ACCEPTANCE_CEILING]) if owner_ok else base_limit
             coverage = review.get("coverage")
             if isinstance(coverage, str) and coverage.strip() and coverage.strip().lower() not in complete_values:
                 all_items.append(f"finding ({login}): incomplete review coverage ({coverage.strip()})")
@@ -850,7 +886,7 @@ class Coordinator:
         if ms == "behind" and not dependabot:
             if not blockers:
                 if OWNER_OK in labels:
-                    found = self.findings(gh, repo, n, sha, pol["blocking_severity"], comments=comments)
+                    found = self.findings(gh, repo, n, sha, comments=comments, **self.review_limit(gh, repo, n, sha, labels, statuses, pol))
                     found_checked = True
                     if found == [] or (found is None and not pol.get("require_review", True)):
                         prev_carry = st.get("owner_approved_carry") or {}
@@ -887,7 +923,7 @@ class Coordinator:
                 elif NEEDS_HUMAN in labels:
                     return self.say(repo, n, "needs human (behind base; skipped automatic branch update)")
                 else:
-                    found = self.findings(gh, repo, n, sha, pol["blocking_severity"], comments=comments)
+                    found = self.findings(gh, repo, n, sha, comments=comments, **self.review_limit(gh, repo, n, sha, labels, statuses, pol))
                     found_checked = True
                     ai_st = statuses.get("ai-review") or {}
                     base_outdated = ai_st.get("state") == "failure" and "base-outdated" in (ai_st.get("description") or "")
@@ -906,7 +942,7 @@ class Coordinator:
                                      context={"pr": pr, "runs": runs, "statuses": statuses, "found": None})
             # Otherwise a major/grouped/modified update is ordinary work: AI review and green checks.
         if not found_checked:
-            found = self.findings(gh, repo, n, sha, pol["blocking_severity"], comments=comments)
+            found = self.findings(gh, repo, n, sha, comments=comments, **self.review_limit(gh, repo, n, sha, labels, statuses, pol))
         if found:
             blockers += found
         review_ok = found == []  # receipts from listed reviewer bots only; statuses can be forged by workflows
@@ -1130,6 +1166,9 @@ class Coordinator:
         counts = [h["count"] for h in hist[-3:]]
         if len(counts) == 3 and counts[0] < counts[1] < counts[2]:
             return "blocking findings keep growing"
+        rounds = int(cfg.get("max_fix_rounds", 2))
+        if rounds and len(hist) > rounds:
+            return f"still blocked after {rounds} fix rounds"
         if now() - parse_iso(st["first_fix"]) > timedelta(hours=float(cfg.get("max_hours", 72))):
             return f"unresolved after {cfg.get('max_hours', 72)} hours"
         return ""
