@@ -1624,6 +1624,9 @@ class Coordinator:
     def green(self, gh, repo, n, pr, labels, cid, st, pol, statuses, comments, runs=None, found=None):
         sha = pr["head"]["sha"]
         self.label(gh, repo, n, labels, remove=[NEEDS_FIX])
+        if not self.dual_review(comments, sha, pol["_review_hours"]) and not self.low_risk_docs(gh, repo, n, pr, pol, statuses):
+            reason = self.review_wait_reason(comments, sha, "two complete independent reviews for this head")
+            return self.waiting(gh, repo, n, labels, cid, st, pol, reason)
         card_ctx = {"pr": pr, "runs": runs or [], "statuses": statuses, "found": found}
         if not self.is_owner_approved(gh, repo, n, sha, labels, statuses, st=st, pr=pr):
             if repo.lower() == os.environ.get("GITHUB_REPOSITORY", "").lower():
@@ -1652,9 +1655,6 @@ class Coordinator:
                         f"modifies .github/workflows beyond pure SHA pin updates ({wf_reason}); owner approval needed",
                         wf_files[:5], context=card_ctx,
                     )
-        if not self.dual_review(comments, sha, pol["_review_hours"]) and not self.low_risk_docs(gh, repo, n, pr, pol, statuses):
-            reason = self.review_wait_reason(comments, sha, "two complete independent reviews for this head")
-            return self.waiting(gh, repo, n, labels, cid, st, pol, reason)
         if pol["_private_gate"]:
             return self.gate_merge(gh, repo, n, pr, labels, cid, st, pol, context=card_ctx)
         risk = statuses.get("risk-gate")

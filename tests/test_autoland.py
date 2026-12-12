@@ -214,6 +214,11 @@ class AutolandTests(unittest.TestCase):
         self.assertEqual(run(routes(dep("Bump x"), [ok_run], [risk_ok], comments=[]), cfg)[2], "wait")
         routes = base_routes
 
+    def test_deployment_waits_for_both_votes_before_asking_owner(self):
+        _, _, result = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[vote()],
+                                  policy={"autoland": {"merge_deploys": True}}))
+        self.assertEqual(result, "wait")
+
     def test_ai_review_status_alone_is_not_review_evidence(self):
         # A workflow can post any status as github-actions[bot]; only reviewer receipts count.
         self.assertEqual(run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[]))[2], "wait")

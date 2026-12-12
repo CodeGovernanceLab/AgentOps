@@ -214,7 +214,9 @@ test("telegramAlert: workflow_run failures and Autoland decision cards only", ()
   assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "someone", type: "User" }, body: card } }), OWNERS), null);
   assert.equal(telegramAlert("issue_comment", ev({ action: "edited" }), OWNERS), null);
   const behind = card.replace("changes owner paths: .github/CODEOWNERS.", "branch is behind base while owner-approved; update branch manually to avoid silently invalidating approval.");
-  assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: behind } }), OWNERS), null);
+  const manual = ev({ comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: behind } });
+  assert.match(telegramAlert("issue_comment", manual, OWNERS), /手动更新分支/);
+  assert.equal(renderAlert("issue_comment", manual, OWNERS, undefined, { TELEGRAM_MODE: "decisions" }), null);
   assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: "**Autoland:** merged" } }), OWNERS), null);
 });
 

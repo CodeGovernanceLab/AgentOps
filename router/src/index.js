@@ -11,8 +11,6 @@ const DISPATCH_SUITE_CONCLUSIONS = new Set(["success", "failure", "cancelled", "
 const ALERT_WORKFLOW_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure"]);
 // PR runs and Dependabot update jobs ("dynamic") already show up on their pull requests.
 const IGNORED_ALERT_WORKFLOW_EVENTS = new Set(["pull_request", "pull_request_target", "dynamic"]);
-// Re-approval cards caused only by a stale base: an agent updates the branch, and the fresh head raises its own card if approval is still needed.
-const SILENT_DECISION_REASONS = [/branch is behind base/i];
 const DEFAULT_MAX_STALE_MINUTES = 150;
 const DEFAULT_ALERT_LOOKBACK_MINUTES = 130;
 
@@ -226,6 +224,7 @@ export async function checkAutolandWatchdog(env, fetchImpl = fetch, nowMs = Date
 
 // Owner-facing summary of an Autoland escalation, in plain Chinese: what, why, and what to tap.
 const REASON_ZH = [
+  [/branch is behind base/i, "分支已落后，需手动更新分支并重新检查评审和批准状态"],
   [/changes the coordinator itself/i, "改动了 Autoland 自身（治理核心）"],
   [/merging this repository deploys/i, "合并后会触发部署"],
   [/changes owner paths/i, "改动了受保护路径（治理规则 / CODEOWNERS 等）"],
@@ -264,7 +263,6 @@ export function decisionCardAlert(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGI
   const head = body.match(/^@\S+ needs a human: (.+?)\.?\s*$/m);
   if (!head) return null;
   const reason = head[1];
-  if (SILENT_DECISION_REASONS.some((re) => re.test(reason))) return null;
   const revision = cardField(body, "Revision");
   const decision = cardField(body, "Decision");
   const validHead = /^[a-f0-9]{40}$/.test(revision);
