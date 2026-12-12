@@ -9,7 +9,10 @@ const enc = new TextEncoder();
 const DISPATCH_STATUS_CONTEXTS = new Set(["risk-gate", "ai-review", "clearing-label"]);
 const DISPATCH_SUITE_CONCLUSIONS = new Set(["success", "failure", "cancelled", "timed_out"]);
 const ALERT_WORKFLOW_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure"]);
-const IGNORED_ALERT_WORKFLOW_EVENTS = new Set(["pull_request", "pull_request_target"]);
+// PR runs and Dependabot update jobs ("dynamic") already show up on their pull requests.
+const IGNORED_ALERT_WORKFLOW_EVENTS = new Set(["pull_request", "pull_request_target", "dynamic"]);
+// Re-approval cards caused only by a stale base: an agent updates the branch, and the fresh head raises its own card if approval is still needed.
+const SILENT_DECISION_REASONS = [/branch is behind base/i];
 const DEFAULT_MAX_STALE_MINUTES = 150;
 const DEFAULT_ALERT_LOOKBACK_MINUTES = 130;
 
@@ -261,6 +264,7 @@ export function decisionCardAlert(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGI
   const head = body.match(/^@\S+ needs a human: (.+?)\.?\s*$/m);
   if (!head) return null;
   const reason = head[1];
+  if (SILENT_DECISION_REASONS.some((re) => re.test(reason))) return null;
   const revision = cardField(body, "Revision");
   const decision = cardField(body, "Decision");
   const validHead = /^[a-f0-9]{40}$/.test(revision);
@@ -340,6 +344,9 @@ export function telegramAlert(event, p, allowedOwners = "", coordinatorLogin = D
     if (p.action !== "completed" || !run) return null;
     if (!ALERT_WORKFLOW_CONCLUSIONS.has(run.conclusion || "")) return null;
     if (IGNORED_ALERT_WORKFLOW_EVENTS.has(run.event || "")) return null;
+    // Only the default branch reports state the owner relies on; feature-branch failures surface on their PRs.
+    const defaultBranch = p.repository?.default_branch;
+    if (defaultBranch && run.head_branch && run.head_branch !== defaultBranch) return null;
     if (!zh) return [`Actions failure · ${repo}`, `${run.name || "unknown"} · ${run.conclusion}`, run.html_url].filter(Boolean).join("\n");
     const lines = [
       `⚠️ Actions 失败 · ${repo}`,
@@ -351,6 +358,34 @@ export function telegramAlert(event, p, allowedOwners = "", coordinatorLogin = D
     return lines.join("\n");
   }
   return null;
+}
+
+// Cache a delivered alert until the same workflow and branch recover.
+// The cache is local to each data center, so duplicates remain possible.
+const FAILING_TTL_SECONDS = 14 * 24 * 3600;
+
+function failingKey(p) {
+  const run = p.workflow_run || {};
+  const id = run.workflow_id ?? run.path ?? run.name ?? "unknown";
+  return `https://agentops-router.invalid/failing/${encodeURIComponent(p.repository?.full_name || "")}/${encodeURIComponent(String(id))}/${encodeURIComponent(run.head_branch || "")}`;
+}
+
+export async function deliverWorkflowAlert(p, cache, send) {
+  const key = failingKey(p);
+  const recovered = p.workflow_run.conclusion === "success";
+  try {
+    if (recovered) await cache?.delete(key);
+    else if (await cache?.match(key)) return false;
+  } catch {
+    console.error("Workflow alert cache unavailable");
+  }
+  if (recovered || !(await send())) return false;
+  try {
+    await cache?.put(key, new Response("1", { headers: { "cache-control": `max-age=${FAILING_TTL_SECONDS}` } }));
+  } catch {
+    console.error("Workflow alert could not be cached");
+  }
+  return true;
 }
 
 export async function sendTelegramAlert(env, text, fetchImpl = fetch, decision = false) {
@@ -382,13 +417,16 @@ export default {
     let payload;
     try { payload = JSON.parse(body); } catch { return new Response("bad json\n", { status: 400 }); }
     const alertText = telegramAlert(event, payload, env.ALLOWED_OWNERS || "", env.COORDINATOR_LOGIN || undefined, env);
+    const send = () => sendTelegramAlert(env, alertText, fetch, event === "issue_comment");
     let alerted = false;
-    if (alertText) {
-      try {
-        alerted = await sendTelegramAlert(env, alertText, fetch, event === "issue_comment");
-      } catch (err) {
-        console.error("telegram alert failed:", String(err));
+    try {
+      if (event === "workflow_run" && (alertText || (payload.action === "completed" && payload.workflow_run?.conclusion === "success"))) {
+        alerted = await deliverWorkflowAlert(payload, globalThis.caches?.default, send);
+      } else if (alertText) {
+        alerted = await send();
       }
+    } catch {
+      console.error("Telegram alert delivery failed");
     }
     const seen = new Set();
     const reviewerLogins = env.REVIEWER_LOGINS || env.AGENTOPS_REVIEWER_LOGINS || "";
