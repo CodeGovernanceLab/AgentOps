@@ -188,13 +188,13 @@ test("telegramAlert: workflow_run failures and Autoland decision cards only", ()
   assert.match(m, /需要你处理 · o\/r#12/);
   assert.match(m, /原因: 改动了受保护路径/);
   assert.match(m, /规模: 23 file\(s\)/);
-  assert.match(m, /AI 审查: clean/);
-  assert.match(m, /你要做: 打开链接 → Labels 勾选 owner-approved/);
+  assert.match(m, /AI 审查　未发现阻塞问题/);
+  assert.match(m, /缺少当前版本的审批依据/);
   assert.match(m, /https:\/\/github.com\/o\/r\/pull\/12$/);
   const stuck = telegramAlert("issue_comment", ev({ comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" },
     body: "@boss needs a human: no progress (same failure on 3 consecutive pushes).\n\n- **Action / rollback**: Review blockers below and push fix or comment guidance." } }), OWNERS);
   assert.match(stuck, /AI 多轮修复没有进展/);
-  assert.match(stuck, /回复一句指导，或者直接 Close/);
+  assert.match(stuck, /先处理阻塞/);
   // Other commenters, edits and non-escalation comments are ignored.
   assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "someone", type: "User" }, body: card } }), OWNERS), null);
   assert.equal(telegramAlert("issue_comment", ev({ action: "edited" }), OWNERS), null);
@@ -209,9 +209,12 @@ test("telegramAlert: parses the card Autoland generates, honors login and owner 
   const m = telegramAlert("issue_comment", ev(), OWNERS);
   assert.match(m, /原因: 改动了受保护路径/);
   assert.match(m, /规模: 4 file\(s\) \(\+82\/-15\)/);
-  assert.match(m, /CI: 1 passed, 0 failed/);
-  assert.match(m, /AI 审查: clean/);
-  assert.match(m, /你要做: 打开链接 → Labels 勾选 owner-approved/);
+  assert.match(m, /检查　1 项通过，0 项失败/);
+  assert.match(m, /AI 审查　未发现阻塞问题/);
+  assert.match(m, /批准后.*合并/);
+  assert.match(m, /暂不批准.*等待/);
+  assert.match(m, /核对版本 aaaaaaaaaaaa/);
+  assert.doesNotMatch(m, /勾选.*自动合并/);
   assert.ok(m.split("\n").every((line) => line.length <= 220));
   // Logins compare case-insensitively; a custom login replaces the default.
   assert.ok(telegramAlert("issue_comment", ev("CGL-Agent-Coordinator[bot]"), OWNERS));
@@ -432,4 +435,27 @@ test("checkAutolandWatchdog and scheduled: sends Telegram alert on startup_failu
   tgMessages.length = 0;
   await assert.rejects(() => worker.scheduled({ cron: "23 */2 * * *" }, env), /502/);
   assert.ok(tgMessages.some((m) => m.includes("Reconcile 定时触发失败")));
+});
+
+test("decision cards keep automation failures out of the approval queue", () => {
+  const card = readFileSync(new URL("./fixtures/decision-card.md", import.meta.url), "utf8");
+  const render = body => telegramAlert("issue_comment", {
+    action: "created", repository: repo, issue: { number: 3, title: "Change settings", pull_request: {} },
+    comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body },
+  }, OWNERS);
+  const hold = render(card.replace("Decision**: owner", "Decision**: hold"));
+  assert.match(hold, /先处理阻塞/);
+  assert.doesNotMatch(hold, /批准后|勾选/);
+  const deploy = render(card.replace("changes owner paths: .github/CODEOWNERS", "merging this repository deploys"));
+  assert.match(deploy, /合并.*部署/);
+  assert.doesNotMatch(deploy, /单次回滚/);
+});
+
+test("repository events are informational and scoped to a known owner and ID", () => {
+  const event = { action: "renamed", repository: { ...repo, id: 5 } };
+  assert.match(telegramAlert("repository", event, OWNERS), /仓库改名/);
+  assert.equal(telegramAlert("repository", event, "other"), null);
+  assert.equal(telegramAlert("repository", { ...event, repository: repo }, OWNERS), null);
+  assert.equal(telegramAlert("repository", { ...event, action: "edited" }, OWNERS), null);
+  assert.deepEqual(targets("repository", event, BUILDER, OWNERS), []);
 });

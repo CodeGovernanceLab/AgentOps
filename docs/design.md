@@ -199,9 +199,12 @@ With `dependabot[bot]` in `AGENTOPS_AUTHORS`:
   (`AGENTOPS_REVIEWER_LOGINS`; empty means nothing counts). Commit statuses such
   as `ai-review` are not evidence for Autoland, because any workflow can post
   them as `github-actions[bot]`. Unresolved findings that cannot be parsed block.
-- A PR without review evidence waits and escalates after `stuck.max_hours`; it is
-  never treated as reviewed, and only the owner overrides can drop the review
-  requirement.
+- Unknown mergeability, unfinished checks, pending statuses and missing review
+  evidence share a timer for the current head. The first evaluation that detects
+  a wait starts it. A new head starts a fresh timer. On the first evaluation
+  past `stuck.max_hours`, Autoland flags `needs-human` and alerts the configured
+  owner once while the flag remains. A timeout never satisfies a review.
+  Only owner overrides can drop the review requirement.
 - Changes to governance files (`.github/governance/`, `governance/policy.json`,
   `governance/merge_gate.py`, `CODEOWNERS`) always go to the owner.
 - State comments count only from the Coordinator bot account. Claims are posted
@@ -222,3 +225,16 @@ webhook and events; approve the router deployment; remove the
 conversation-resolution requirement from repository rules; uninstall the Codex
 App and delete the retired Gemini reviewer Workers. One scripted instruction
 covers all of them.
+
+## Operator triage
+
+Cards distinguish a decision on a specific revision from a manual merge
+or a stalled check. The Telegram message links back to the pull request.
+Only GitHub records an approval. An alert, a visit to the link or a timeout
+cannot approve a change. Confirm the head and deployment effects before acting.
+
+The pin audit groups identical source versions for comparison. Each consumer
+still needs its own review and passing checks. Repository lifecycle alerts
+require the existing Coordinator webhook to receive repository events.
+Reconcile the immutable repository ID and branch rules before changing grants.
+No lifecycle event changes permissions in the router.

@@ -279,6 +279,45 @@ class AutolandTests(unittest.TestCase):
         self.assertEqual(run(routes(pr(), [pending], [ai_ok]))[2], "wait")
         self.assertEqual(run(routes(pr(), [ok_run], [dict(ai_ok, state="pending")]))[2], "wait")
 
+    def test_pending_uses_existing_wait_budget_and_alerts_once(self):
+        pending_review = dict(ai_ok, state="pending")
+        running = dict(ok_run, status="in_progress", conclusion=None)
+        for pull, checks, statuses in [
+            (pr(), [ok_run], [pending_review]),
+            (pr(), [running], [ai_ok]),
+            (pr(), [ok_run], [dict(risk_ok, state="pending")]),
+            (pr(mergeable_state="unknown"), [ok_run], [ai_ok]),
+        ]:
+            with self.subTest(merge=pull["mergeable_state"], checks=checks, statuses=statuses):
+                data = routes(pull, checks, statuses)
+                _, fake, result = run(data)
+                self.assertEqual(result, "wait")
+                self.assertEqual(len(fake.writes), 1)
+                method, path, body = fake.writes[0]
+                self.assertEqual((method, path), ("POST", f"/repos/{REPO}/issues/1/comments"))
+                self.assertIn('"waiting_head": "' + SHA + '"', body["body"])
+                st = {"waiting_head": SHA, "waiting_since": "2000-01-01T00:00:00Z"}
+                state = {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                         "body": f"{al.STATE_MARK}{json.dumps(st)} -->"}
+                data[f"/repos/{REPO}/issues/1/comments"] = [state]
+                _, fake, result = run(data)
+                self.assertIn("waiting too long", result)
+                self.assertIn(("POST", f"/repos/{REPO}/issues/1/labels", {"labels": ["needs-human"]}), fake.writes)
+                self.assertFalse(any(path.endswith("/merge") for _, path, _ in fake.writes))
+                state.update(next(body for method, _, body in fake.writes if method == "PATCH"))
+                pull["labels"] = [{"name": "needs-human"}]
+                self.assertEqual(run(data)[1].writes, [])
+
+    def test_new_head_resets_pending_timeout(self):
+        old = {"waiting_head": "f" * 40, "waiting_since": "2000-01-01T00:00:00Z"}
+        state = {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                 "body": f"{al.STATE_MARK}{json.dumps(old)} -->"}
+        _, fake, result = run(routes(pr(), [ok_run], [dict(ai_ok, state="pending")], comments=[state]))
+        self.assertEqual(result, "wait")
+        self.assertEqual(len(fake.writes), 1)
+        self.assertIn('"waiting_head": "' + SHA + '"', fake.writes[0][2]["body"])
+        self.assertNotIn(old["waiting_since"], fake.writes[0][2]["body"])
+
     def test_failure_asks_author_then_escalates_without_progress(self):
         c, fake, res = run(routes(pr(), [bad_run], [ai_ok]))
         self.assertIn("needs fix", res)
@@ -652,13 +691,36 @@ class AutolandTests(unittest.TestCase):
             "boss", "modifies .github/workflows beyond pure SHA pin updates (x); owner approval needed",
             context={"pr": rich_pr, "runs": [ok_run], "statuses": {}, "found": []},
         )
-        self.assertIn("Add `owner-approved` to approve; Autoland then merges", card_wf_ok)
+        self.assertIn("Add `owner-approved` only after checking this head", card_wf_ok)
         self.assertNotIn("must merge manually", card_wf_ok)
 
         # Non-contextual escalations stay concise without stub placeholder rows.
         plain = al.Coordinator.format_decision_card("boss", "private gate missing")
         self.assertNotIn("Owner Decision Card", plain)
         self.assertEqual(plain, "@boss needs a human: private gate missing.")
+
+    def test_no_approval_prompt_for_unready_or_unverified_changes(self):
+        for pr_info, statuses, findings in [
+            (pr(draft=True), {}, []), (pr(mergeable_state="behind"), {}, []),
+            (pr(), {"ai-review": {"state": "pending"}}, []),
+            (pr(), {"pr-template": {"state": "failure"}}, []),
+            (pr(), {"risk-gate": {"state": "failure", "description": "R2: base-outdated"}}, []),
+            (pr(), {}, None), (pr(), {}, ["unresolved"]),
+        ]:
+            with self.subTest(statuses=statuses):
+                card = al.Coordinator.format_decision_card(
+                    "boss", "changes owner paths: policy", context={
+                        "pr": pr_info, "runs": [ok_run], "statuses": statuses, "found": findings})
+                self.assertNotIn("Add `owner-approved`", card)
+                self.assertIn("Decision**: hold", card)
+        ready = al.Coordinator.format_decision_card(
+            "boss", "risk-gate: R2: needs owner-approved",
+            context={"pr": pr(), "runs": [ok_run], "statuses": {"risk-gate": {
+                "state": "failure", "description": "R2: needs owner-approved"}}, "found": []})
+        self.assertIn("Decision**: owner", ready)
+        self.assertIn("1 passed, 0 failed", ready)
+        self.assertIn(SHA, ready)
+        self.assertNotIn("single `git revert`", ready)
 
     def test_decision_card_matches_router_fixture(self):
         # The router parses this card for Telegram alerts (router/test/fixtures/decision-card.md).

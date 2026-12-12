@@ -225,18 +225,12 @@ const REASON_ZH = [
   [/merging this repository deploys/i, "合并后会触发部署"],
   [/changes owner paths/i, "改动了受保护路径（治理规则 / CODEOWNERS 等）"],
   [/GitHub refused the merge with 403|must merge manually/i, "GitHub 拒绝了自动合并"],
-  [/\.github\/workflows/i, "改动了有权限的 workflow（密钥 / 环境 / 写权限 / 云凭据）"],
+  [/\.github\/workflows/i, "修改了自动化任务，需要检查权限、运行环境和部署影响"],
   [/risk-gate/i, "风险门禁要求你批准"],
   [/no progress/i, "AI 多轮修复没有进展，需要你看一眼"],
   [/waiting too long/i, "等待超时"],
   [/Dependabot/i, "Dependabot 更新需要你决定"],
 ];
-const ACTION_ZH = [
-  [/must merge manually/i, "勾选 owner-approved 后，点 Merge pull request"],
-  [/Add `owner-approved`/i, "打开链接 → Labels 勾选 owner-approved → 自动合并（不同意就不勾）"],
-  [/Review blockers/i, "看 PR 里列出的问题：回复一句指导，或者直接 Close"],
-];
-
 function pick(table, text, fallback) {
   for (const [re, zh] of table) if (re.test(text)) return zh;
   return fallback;
@@ -264,21 +258,36 @@ export function decisionCardAlert(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGI
   const head = body.match(/^@\S+ needs a human: (.+?)\.?\s*$/m);
   if (!head) return null;
   const reason = head[1];
-  const action = cardField(body, "Action / rollback");
-  const kind = issue.pull_request ? "PR" : "Issue";
+  const revision = cardField(body, "Revision");
+  const decision = cardField(body, "Decision");
+  const validHead = /^[a-f0-9]{40}$/.test(revision);
+  const approval = issue.pull_request && decision === "owner" && validHead;
+  const title = clip(String(issue.title || "未提供标题").replace(/\s+/g, " "));
   const lines = [
-    `🔴 需要你处理 · ${p.repository.full_name}#${issue.number}`,
-    `${kind}: ${clip(issue.title || "-")}`,
-    `原因: ${pick(REASON_ZH, reason, "需要你决定")}`,
-    `  (${clip(reason, 160)})`,
+    `${approval ? "🟠 待你决定" : "🟡 需要你处理"} · ${p.repository.full_name}#${issue.number}`,
+    `改动标题　${title}`,
+    `原因: ${pick(REASON_ZH, reason, "需要人工检查")}`,
   ];
   const scope = cardField(body, "Diff scope");
   const ci = cardField(body, "CI checks");
   const ai = cardField(body, "AI review");
   if (scope) lines.push(`规模: ${scope}`);
-  if (ci) lines.push(`CI: ${ci}`);
-  if (ai) lines.push(`AI 审查: ${ai}`);
-  lines.push(`你要做: ${pick(ACTION_ZH, action, "打开链接看 Autoland 的说明")}`);
+  if (ci) lines.push(`检查　${ci.replace(/^(\d+) passed, (\d+) failed$/, "$1 项通过，$2 项失败")}`);
+  if (ai) lines.push(`AI 审查　${ai.startsWith("clean") ? "未发现阻塞问题，正式回执以 GitHub 为准" :
+    ai === "exempt / pending" ? "待核对或获豁免" : ai.replace(" blocking finding(s)", " 个阻塞问题")}`);
+  if (validHead) lines.push(`核对版本 ${revision.slice(0, 12)}，版本变化后重新检查。`);
+  if (approval) {
+    lines.push(/merging this repository deploys/i.test(reason)
+      ? "批准后，其他检查通过时可能自动合并并触发部署。先确认环境和回退方案。"
+      : "批准后，其他条件满足时可能自动合并。请另行确认是否触发部署。");
+    lines.push("暂不批准，改动继续等待。已经运行的任务不会撤销。");
+    lines.push("先看改动和完整评审。接受风险后由你在 GitHub 添加 owner-approved，有疑问请退回修改。");
+    if (issue.html_url) lines.push(`查看差异 ${issue.html_url}/files`);
+  } else if (decision === "manual") {
+    lines.push("自动合并遇到权限限制。请核对保护规则和评审结果，勿跳过检查。");
+  } else {
+    lines.push("先处理阻塞，暂不审批。", validHead ? "完成检查后再看最新版本。" : "缺少当前版本的审批依据。");
+  }
   if (issue.html_url) lines.push(issue.html_url);
   return lines.join("\n");
 }
@@ -288,6 +297,15 @@ export function telegramAlert(event, p, allowedOwners = "", coordinatorLogin = D
   if (!repo) return null;
   const owners = allowedOwners.split(/[\s,]+/).filter(Boolean).map((o) => o.toLowerCase());
   if (!owners.includes(repo.split("/")[0].toLowerCase())) return null;
+  if (event === "repository") {
+    const actions = new Map([
+      ["created", "新建"], ["deleted", "删除"], ["archived", "归档"], ["unarchived", "恢复"],
+      ["renamed", "改名"], ["transferred", "转移"], ["privatized", "改为私有"], ["publicized", "改为公开"],
+    ]);
+    if (!actions.has(p.action) || !Number.isSafeInteger(p.repository.id) || p.repository.id < 1) return null;
+    return [`仓库${actions.get(p.action)} · ${repo}`,
+      "请核对登记和保护状态。本事件不会自动签发写权限或恢复旧授权。"].join("\n");
+  }
   if (event === "workflow_run") {
     const run = p.workflow_run;
     if (p.action !== "completed" || !run) return null;

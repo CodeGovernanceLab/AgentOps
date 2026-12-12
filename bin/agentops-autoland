@@ -752,13 +752,18 @@ class Coordinator:
     def waiting(self, gh, repo, n, labels, cid, st, pol, what):
         """Waiting is fine, but not forever: past stuck.max_hours it becomes needs-human."""
         sha = st.get("_head", "")
+        alerted = st.get("escalated", "").startswith("waiting too long:")
         if st.get("waiting_head") != sha:
+            if alerted:
+                st.pop("escalated")
             st["waiting_head"], st["waiting_since"] = sha, iso(now())
             self.save_state(gh, repo, n, cid, st, f"waiting: {what}")
             self.say(repo, n, f"waiting: {what}")
             return "wait"
         limit = timedelta(hours=float(pol["stuck"].get("max_hours", 72)))
         if now() - parse_iso(st["waiting_since"]) > limit:
+            if alerted and NEEDS_HUMAN in labels:
+                return self.say(repo, n, f"needs human: {st['escalated']}")
             return self.escalate(gh, repo, n, labels, cid, st, f"waiting too long: {what}")
         self.say(repo, n, f"waiting: {what}")
         return "wait"
@@ -794,16 +799,18 @@ class Coordinator:
             if name.startswith(RUN_LABEL):
                 self.agent_run(gh, repo, n, pr, labels, pol, name)
         sha, ms = pr["head"]["sha"], pr.get("mergeable_state", "unknown")
-        if ms == "unknown":
-            return "wait"
         comments = gh.pages(f"/repos/{repo}/issues/{n}/comments")
         cid, st = self.state(gh, repo, n, comments=comments)
         st["_head"] = sha
 
+        if ms == "unknown":
+            return self.waiting(gh, repo, n, labels, cid, st, pol, "GitHub mergeability")
         runs, statuses = self.checks(gh, repo, sha)
+        if statuses.get("ai-review", {}).get("state") == "pending":
+            return self.waiting(gh, repo, n, labels, cid, st, pol, "AI review evidence for this head")
         if any(r.get("status") != "completed" for r in runs) or any(
                 s["state"] == "pending" for s in statuses.values()):
-            return "wait"
+            return self.waiting(gh, repo, n, labels, cid, st, pol, "checks or commit statuses")
 
         failed = [r for r in runs if r.get("conclusion") in FAILED and r["name"] not in GOVERNANCE_RUNS]
         failed_ctx = [s for c, s in statuses.items() if s["state"] in ("failure", "error") and c not in GOVERNANCE_CONTEXTS]
@@ -1222,7 +1229,14 @@ class Coordinator:
         ok_runs = sum(1 for r in runs if r.get("conclusion") == "success")
         bad_runs = sum(1 for r in runs if r.get("conclusion") in FAILED)
         ok_st = sum(1 for c, s in statuses.items() if s.get("state") == "success" and c not in GOVERNANCE_CONTEXTS)
-        bad_st = sum(1 for c, s in statuses.items() if s.get("state") in ("failure", "error"))
+        risk = statuses.get("risk-gate") or {}
+        description = risk.get("description") or ""
+        owner_only = (risk.get("state") == "failure" and "needs owner-approved" in description
+                      and "or agent-approved" not in description)
+        # The missing human decision is distinct from a broken test.
+        outstanding = [v for k, v in statuses.items()
+                       if not (k == "risk-gate" and owner_only) and v.get("state") != "success"]
+        bad_st = sum(1 for s in outstanding if s.get("state") in ("failure", "error"))
         ci_str = f"{ok_runs + ok_st} passed, {bad_runs + bad_st} failed" if (runs or statuses) else "no CI summary attached"
         if found == []:
             ai_str = "clean (0 blocking findings)"
@@ -1231,16 +1245,31 @@ class Coordinator:
         else:
             ai_str = "exempt / pending"
         lower_reason = reason.lower()
+        head = (pr_obj.get("head") or {}).get("sha") or ""
+        owner_request = (lower_reason.startswith(("changes owner paths:", "changes the coordinator itself",
+                                                  "merging this repository deploys", "modifies .github/workflows"))
+                         or (lower_reason.startswith("risk-gate:") and owner_only)
+                         or (lower_reason.startswith("gate:") and "requires owner-approved" in lower_reason
+                             and ";" not in lower_reason))
+        ready = (re.fullmatch(r"[0-9a-f]{40}", head) and not pr_obj.get("draft")
+                 and pr_obj.get("mergeable_state") in ("blocked", "clean", "has_hooks")
+                 and found == [] and not outstanding and not bad_runs and (ok_runs or ok_st)
+                 and all(r.get("status") == "completed" for r in runs))
+        decision = "hold"
         if "must merge manually" in lower_reason:
-            action_str = "Owner must merge manually (GitHub refused the Coordinator's merge with 403); rollback via single `git revert` of squash commit."
-        elif "owner" in lower_reason or "risk-gate" in lower_reason:
-            action_str = "Add `owner-approved` to approve; Autoland then merges. Rollback via single `git revert` of squash commit."
+            decision = "manual"
+            action_str = "Owner must merge manually if still appropriate after checking the latest revision and protections."
+        elif ready and owner_request:
+            decision = "owner"
+            action_str = "Add `owner-approved` only after checking this head and its effects. All other checks remain required."
         else:
-            action_str = "Review blockers below and push fix or comment guidance."
+            action_str = "Review blockers below and resolve outstanding checks before deciding."
         lines = [
             header,
             "",
             "**Owner Decision Card**",
+            f"- **Decision**: {decision}",
+            f"- **Revision**: {head or 'unknown'}",
             f"- **Diff scope**: {scope_str}",
             f"- **CI checks**: {ci_str}",
             f"- **AI review**: {ai_str}",
