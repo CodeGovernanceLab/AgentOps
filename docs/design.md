@@ -238,3 +238,15 @@ still needs its own review and passing checks. Repository lifecycle alerts
 require the existing Coordinator webhook to receive repository events.
 Reconcile the immutable repository ID and branch rules before changing grants.
 No lifecycle event changes permissions in the router.
+
+When the reviewer reports no available channel, the coordinator keeps the
+existing wait budget for this commit. A status from an untrusted author or for
+a different commit has no effect. A service outage needs neither a code change
+nor an approval. Restore the service and obtain fresh evidence for this head.
+
+After a confirmed direct merge the coordinator checks for dependent open PRs
+and re-reads the source branch. It retains protected, changed and unverified
+branches. A failed cleanup does not trigger another merge. GitHub's REST
+deletion has no expected SHA parameter, so avoid reusing merged topic names.
+Private gate and queue merges have separate completion paths. This step never
+deletes local branches.

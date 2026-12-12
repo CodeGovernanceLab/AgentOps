@@ -228,6 +228,7 @@ const REASON_ZH = [
   [/\.github\/workflows/i, "修改了自动化任务，需要检查权限、运行环境和部署影响"],
   [/risk-gate/i, "风险门禁要求你批准"],
   [/no progress/i, "AI 多轮修复没有进展，需要你看一眼"],
+  [/review service unavailable/i, "评审服务暂时不可用，先恢复服务，再重新评审当前版本。无需改代码或批准"],
   [/waiting too long/i, "等待超时"],
   [/Dependabot/i, "Dependabot 更新需要你决定"],
 ];

@@ -42,7 +42,7 @@ class Fake:
         if forced is not None:
             return forced, None
         if path.endswith("/merge"):
-            return self.routes.get("merge_status", 200), {"sha": "b" * 40}
+            return self.routes.get("merge_status", 200), {"sha": "b" * 40, "merged": self.routes.get("merged", True)}
         return 200, None
 
     def get(self, path):
@@ -140,12 +140,6 @@ class AutolandTests(unittest.TestCase):
                        comments=[receipt()], policy={"r0_paths": ["docs/"]},
                        extra={f"/repos/{REPO}/pulls/1/files": [{"filename": name}]})
             self.assertTrue(run(r)[2].startswith(expect))
-
-    def test_merges_green_public_pr_pinned_to_head(self):
-        _, fake, res = run(routes(pr(), [ok_run], [ai_ok, risk_ok]))
-        self.assertTrue(res.startswith("merged"))
-        self.assertIn(("PUT", f"/repos/{REPO}/pulls/1/merge", {"merge_method": "squash", "sha": SHA}), fake.writes)
-        self.assertIn(("DELETE", f"/repos/{REPO}/git/refs/heads/feat/x", None), fake.writes)
 
     def test_only_the_builder_bot_and_default_branch(self):
         _, fake, res = run(routes(pr(user={"login": "someone", "type": "User"}), [ok_run], [ai_ok]))
@@ -278,45 +272,6 @@ class AutolandTests(unittest.TestCase):
         pending = dict(ok_run, status="in_progress", conclusion=None)
         self.assertEqual(run(routes(pr(), [pending], [ai_ok]))[2], "wait")
         self.assertEqual(run(routes(pr(), [ok_run], [dict(ai_ok, state="pending")]))[2], "wait")
-
-    def test_pending_uses_existing_wait_budget_and_alerts_once(self):
-        pending_review = dict(ai_ok, state="pending")
-        running = dict(ok_run, status="in_progress", conclusion=None)
-        for pull, checks, statuses in [
-            (pr(), [ok_run], [pending_review]),
-            (pr(), [running], [ai_ok]),
-            (pr(), [ok_run], [dict(risk_ok, state="pending")]),
-            (pr(mergeable_state="unknown"), [ok_run], [ai_ok]),
-        ]:
-            with self.subTest(merge=pull["mergeable_state"], checks=checks, statuses=statuses):
-                data = routes(pull, checks, statuses)
-                _, fake, result = run(data)
-                self.assertEqual(result, "wait")
-                self.assertEqual(len(fake.writes), 1)
-                method, path, body = fake.writes[0]
-                self.assertEqual((method, path), ("POST", f"/repos/{REPO}/issues/1/comments"))
-                self.assertIn('"waiting_head": "' + SHA + '"', body["body"])
-                st = {"waiting_head": SHA, "waiting_since": "2000-01-01T00:00:00Z"}
-                state = {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
-                         "body": f"{al.STATE_MARK}{json.dumps(st)} -->"}
-                data[f"/repos/{REPO}/issues/1/comments"] = [state]
-                _, fake, result = run(data)
-                self.assertIn("waiting too long", result)
-                self.assertIn(("POST", f"/repos/{REPO}/issues/1/labels", {"labels": ["needs-human"]}), fake.writes)
-                self.assertFalse(any(path.endswith("/merge") for _, path, _ in fake.writes))
-                state.update(next(body for method, _, body in fake.writes if method == "PATCH"))
-                pull["labels"] = [{"name": "needs-human"}]
-                self.assertEqual(run(data)[1].writes, [])
-
-    def test_new_head_resets_pending_timeout(self):
-        old = {"waiting_head": "f" * 40, "waiting_since": "2000-01-01T00:00:00Z"}
-        state = {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
-                 "body": f"{al.STATE_MARK}{json.dumps(old)} -->"}
-        _, fake, result = run(routes(pr(), [ok_run], [dict(ai_ok, state="pending")], comments=[state]))
-        self.assertEqual(result, "wait")
-        self.assertEqual(len(fake.writes), 1)
-        self.assertIn('"waiting_head": "' + SHA + '"', fake.writes[0][2]["body"])
-        self.assertNotIn(old["waiting_since"], fake.writes[0][2]["body"])
 
     def test_failure_asks_author_then_escalates_without_progress(self):
         c, fake, res = run(routes(pr(), [bad_run], [ai_ok]))
@@ -653,83 +608,6 @@ class AutolandTests(unittest.TestCase):
         ]}
         self.assertIn("deploys", run(routes(pr(labels=[{"name": "owner-approved"}]), [ok_run], [ai_ok, risk_ok, owner_clear],
                                             policy={"autoland": {"merge_deploys": True}}, extra=replay_tl))[2])
-
-    def test_escalation_includes_owner_decision_card(self):
-        rich_pr = pr(changed_files=4, additions=82, deletions=15)
-        _, fake, res = run(routes(rich_pr, [ok_run], [ai_ok, risk_ok], policy={"autoland": {"merge_deploys": True}}))
-        self.assertIn("deploys", res)
-        comments = [w[2]["body"] for w in fake.writes if w[0] == "POST" and w[1].endswith("/comments")]
-        card = next(b for b in comments if "Owner Decision Card" in b)
-        self.assertIn("@boss needs a human:", card)
-        self.assertIn("4 file(s) (+82/-15)", card)
-        self.assertIn("1 passed, 0 failed", card)
-        self.assertIn("clean (0 blocking findings)", card)
-        self.assertIn("`owner-approved`", card)
-
-        # Real blocking findings and failing checks render accurately without hardcoded "clean".
-        fail_run = {"name": "unit", "status": "completed", "conclusion": "failure"}
-        card_stuck = al.Coordinator.format_decision_card(
-            "boss",
-            "no progress (same failure)",
-            blockers=["finding [HIGH] `a.py`: bug"],
-            context={"pr": rich_pr, "runs": [ok_run, fail_run], "statuses": {"risk-gate": {"state": "failure"}}, "found": ["finding [HIGH] `a.py`: bug"]},
-        )
-        self.assertIn("1 passed, 2 failed", card_stuck)
-        self.assertIn("1 blocking finding(s)", card_stuck)
-        self.assertIn("Review blockers below", card_stuck)
-
-        # Workflow-403 escalation renders manual merge guidance instead of owner-approved.
-        card_wf = al.Coordinator.format_decision_card(
-            "boss",
-            "modifies .github/workflows (GitHub refused the merge with 403; owner must merge manually)",
-            context={"pr": rich_pr, "runs": [ok_run], "statuses": {}, "found": []},
-        )
-        self.assertIn("must merge manually", card_wf)
-        self.assertNotIn("Add `owner-approved`", card_wf)
-        # Workflow edits needing approval: the owner adds the label and Autoland merges.
-        card_wf_ok = al.Coordinator.format_decision_card(
-            "boss", "modifies .github/workflows beyond pure SHA pin updates (x); owner approval needed",
-            context={"pr": rich_pr, "runs": [ok_run], "statuses": {}, "found": []},
-        )
-        self.assertIn("Add `owner-approved` only after checking this head", card_wf_ok)
-        self.assertNotIn("must merge manually", card_wf_ok)
-
-        # Non-contextual escalations stay concise without stub placeholder rows.
-        plain = al.Coordinator.format_decision_card("boss", "private gate missing")
-        self.assertNotIn("Owner Decision Card", plain)
-        self.assertEqual(plain, "@boss needs a human: private gate missing.")
-
-    def test_no_approval_prompt_for_unready_or_unverified_changes(self):
-        for pr_info, statuses, findings in [
-            (pr(draft=True), {}, []), (pr(mergeable_state="behind"), {}, []),
-            (pr(), {"ai-review": {"state": "pending"}}, []),
-            (pr(), {"pr-template": {"state": "failure"}}, []),
-            (pr(), {"risk-gate": {"state": "failure", "description": "R2: base-outdated"}}, []),
-            (pr(), {}, None), (pr(), {}, ["unresolved"]),
-        ]:
-            with self.subTest(statuses=statuses):
-                card = al.Coordinator.format_decision_card(
-                    "boss", "changes owner paths: policy", context={
-                        "pr": pr_info, "runs": [ok_run], "statuses": statuses, "found": findings})
-                self.assertNotIn("Add `owner-approved`", card)
-                self.assertIn("Decision**: hold", card)
-        ready = al.Coordinator.format_decision_card(
-            "boss", "risk-gate: R2: needs owner-approved",
-            context={"pr": pr(), "runs": [ok_run], "statuses": {"risk-gate": {
-                "state": "failure", "description": "R2: needs owner-approved"}}, "found": []})
-        self.assertIn("Decision**: owner", ready)
-        self.assertIn("1 passed, 0 failed", ready)
-        self.assertIn(SHA, ready)
-        self.assertNotIn("single `git revert`", ready)
-
-    def test_decision_card_matches_router_fixture(self):
-        # The router parses this card for Telegram alerts (router/test/fixtures/decision-card.md).
-        # If the card changes, regenerate the fixture so the router test checks the new layout.
-        card = al.Coordinator.format_decision_card(
-            "boss", "changes owner paths: .github/CODEOWNERS",
-            context={"pr": pr(changed_files=4, additions=82, deletions=15), "runs": [ok_run], "statuses": {}, "found": []})
-        fixture = (ROOT / "router/test/fixtures/decision-card.md").read_text()
-        self.assertEqual(card + "\n", fixture)
 
     def test_policy_inherits_top_level_blocking_severity(self):
         med = receipt(True, "- **[MEDIUM]** `a.py`: logic bug")

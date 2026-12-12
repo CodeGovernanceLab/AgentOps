@@ -195,6 +195,12 @@ test("telegramAlert: workflow_run failures and Autoland decision cards only", ()
     body: "@boss needs a human: no progress (same failure on 3 consecutive pushes).\n\n- **Action / rollback**: Review blockers below and push fix or comment guidance." } }), OWNERS);
   assert.match(stuck, /AI 多轮修复没有进展/);
   assert.match(stuck, /先处理阻塞/);
+  const unavailable = telegramAlert("issue_comment", ev({ comment: {
+    user: { login: "cgl-agent-coordinator[bot]", type: "Bot" },
+    body: "@boss needs a human: waiting too long: review service unavailable for this head.",
+  } }), OWNERS);
+  assert.match(unavailable, /先恢复服务/);
+  assert.doesNotMatch(unavailable, /owner-approved|待你决定/);
   // Other commenters, edits and non-escalation comments are ignored.
   assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "someone", type: "User" }, body: card } }), OWNERS), null);
   assert.equal(telegramAlert("issue_comment", ev({ action: "edited" }), OWNERS), null);
