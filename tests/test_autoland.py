@@ -266,11 +266,48 @@ class AutolandTests(unittest.TestCase):
         cfg = al.DEFAULTS["stuck"]
         st = {"first_fix": "2099-01-01T00:00:00Z"}
         mk = lambda fps, counts=None: [{"fp": f, "count": (counts or [1] * len(fps))[i]} for i, f in enumerate(fps)]
-        self.assertEqual(al.Coordinator.stuck(mk(["a", "b", "c"]), st, cfg), "")
+        self.assertEqual(al.Coordinator.stuck(mk(["a", "b"]), st, cfg), "")
+        self.assertIn("2 fix rounds", al.Coordinator.stuck(mk(["a", "b", "c"]), st, cfg))
+        self.assertEqual(al.Coordinator.stuck(mk(["a", "b", "c"]), st, {**cfg, "max_fix_rounds": 0}), "")
         self.assertIn("same failure", al.Coordinator.stuck(mk(["a", "a", "a"]), st, cfg))
         self.assertIn("oscillating", al.Coordinator.stuck(mk(["a", "b", "a", "b"]), st, cfg))
         self.assertIn("growing", al.Coordinator.stuck(mk(["a", "b", "c"], [1, 2, 3]), st, cfg))
         self.assertIn("hours", al.Coordinator.stuck(mk(["a"]), {"first_fix": "2000-01-01T00:00:00Z"}, cfg))
+
+    def test_review_threshold_mirrors_the_gate(self):
+        pol = {"blocking_severity": "P2", "_blocking_severity_by_tier": None}
+        self.assertEqual(al.review_threshold(pol, "R1"), "P1")
+        self.assertEqual(al.review_threshold(pol, "R0"), "P1")
+        self.assertEqual(al.review_threshold(pol, "R2"), "P2")
+        self.assertEqual(al.review_threshold(pol, None), "P2")
+        self.assertEqual(al.review_threshold({**pol, "blocking_severity": "P0"}, "R1"), "P0")
+        self.assertEqual(al.review_threshold({**pol, "blocking_severity": "p0"}, "R1"), "P0")
+        tiers = {**pol, "_blocking_severity_by_tier": {"R1": "P2"}}
+        self.assertEqual(al.review_threshold(tiers, "R1"), "P2")
+
+    def test_owner_label_accepts_only_earlier_receipts(self):
+        body = ('<!-- ai-review-receipt:v1 {"review":{"commit_sha":"%s","status":"completed","unresolved_findings":true}} -->\n'
+                "- **[HIGH]** `a.py`: real bug\n- **[MEDIUM]** `m.py`: disputed\n") % SHA
+        c, _, _ = run(routes(pr(), [ok_run], [ai_ok]))
+        g = Fake({f"/repos/{REPO}/issues/1/comments": [
+            {"id": 1, "user": REVIEWER, "body": body, "updated_at": "2026-01-01T10:00:00Z"}]})
+        self.assertEqual(len(c.findings(g, REPO, 1, SHA, "P2")), 2)
+        self.assertEqual(len(c.findings(g, REPO, 1, SHA, "P2", owner_accepted_at="2026-01-01T11:00:00Z")), 1)
+        self.assertEqual(len(c.findings(g, REPO, 1, SHA, "P2", owner_accepted_at="2026-01-01T09:00:00Z")), 2)
+
+    def test_review_limit_reads_tier_and_owner_label(self):
+        c, _, _ = run(routes(pr(), [ok_run], [ai_ok]))
+        pol = {"blocking_severity": "P2", "_blocking_severity_by_tier": None}
+        r1 = {"risk-gate": {"description": "R1: review verified"}}
+        self.assertEqual(c.review_limit(Fake({}), REPO, 1, SHA, [], r1, pol),
+                         {"threshold": "P1", "owner_accepted_at": None})
+        r2 = {"risk-gate": {"description": "R2: needs owner-approved"}}
+        self.assertEqual(c.review_limit(Fake({}), REPO, 1, SHA, [], r2, pol)["threshold"], "P2")
+        c.is_owner_approved = lambda *a, **k: True
+        g = Fake({f"/repos/{REPO}/issues/1/timeline": [
+            {"event": "labeled", "label": {"name": al.OWNER_OK}, "created_at": "2026-01-01T11:00:00Z"}]})
+        self.assertEqual(c.review_limit(g, REPO, 1, SHA, [al.OWNER_OK], r2, pol),
+                         {"threshold": "P2", "owner_accepted_at": "2026-01-01T11:00:00Z"})
 
     def test_flake_is_rerun_with_ci_identity(self):
         flaky = dict(bad_run, output={})

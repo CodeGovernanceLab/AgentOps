@@ -67,5 +67,5 @@ GitHub: CI checks + AI review (per-account reviewer Apps)
 | `do-not-merge/hold` | a person paused it | the person who set it |
 
 Infrastructure flakes are rerun and branches behind the base are updated
-automatically. There is no fixed number of fix rounds; see
-[design.md](design.md#progress-instead-of-round-limits).
+automatically. A PR still blocked after two fix rounds goes to the owner; see
+[design.md](design.md#progress-and-round-limits).
