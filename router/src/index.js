@@ -278,6 +278,14 @@ export function decisionCardAlert(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGI
   if (scope) lines.push(`规模: ${scope}`);
   if (ci) lines.push(`CI: ${ci}`);
   if (ai) lines.push(`AI 审查: ${ai}`);
+  if (body.includes("**风险卡**")) {
+    const risk = cardField(body, "风险（PR 作者填写）");
+    const paths = cardField(body, "受保护路径");
+    const rollback = cardField(body, "建议回滚");
+    if (risk) lines.push(`风险（PR 作者填写）: ${risk}`);
+    if (paths) lines.push(`受保护路径: ${paths}`);
+    if (rollback) lines.push(`建议回滚: ${rollback}`);
+  }
   lines.push(`你要做: ${pick(ACTION_ZH, action, "打开链接看 Autoland 的说明")}`);
   if (issue.html_url) lines.push(issue.html_url);
   return lines.join("\n");

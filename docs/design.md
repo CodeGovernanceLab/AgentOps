@@ -48,7 +48,7 @@ opened ──> checks + review ──> green ───────────�
   excerpt, blocking findings) and labels the PR. The author agent fixes on the
   same branch with new commits.
 - `needs-human`: the PR is assigned to the owner and the owner is mentioned in
-  a comment, so GitHub notifies them. Nothing else notifies.
+  a comment. The router also forwards decision cards when Telegram is configured.
 - `do-not-merge/hold`: set by a person; the Coordinator never merges a held PR.
 - Autoland acts for the authors in `AGENTOPS_AUTHORS` (default: the Builder
   App). Adding a user account covers pull requests agents opened under it before
@@ -188,6 +188,14 @@ With `dependabot[bot]` in `AGENTOPS_AUTHORS`:
 | workflow edits that stay unprivileged (read-only `permissions`, no secrets, environment, OIDC, privileged triggers or self-hosted runners, all `uses:` SHA-pinned), action pins to default-branch or tagged commits | workflow edits touching secrets, environments, OIDC, write permissions, privileged triggers or self-hosted runners; deleted or renamed workflows |
 | conflicts, branch behind base | authority grants, governance and policy changes |
 | dependency updates | merges in `merge_deploys` repositories, `owner_paths` |
+
+Use a Markdown heading named `Risk`, `Risk and compatibility`,
+`Risk and documentation` or `风险` to explain the impact in plain language.
+The decision card quotes up to 600 characters and flags missing explanations.
+Before deploying, use `bin/agentops-deploy-card <owner>/<repo> "<workflow>"`
+to list merged PRs since the last successful default-branch run. Use a workflow
+that deploys its run commit. Risk and approval labels reflect the current PR
+state and serve only as context for the owner.
 
 ## Trust boundaries
 

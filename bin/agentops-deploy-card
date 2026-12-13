@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Preview PRs since the last successful deployment, optionally notifying Telegram."""
+
+import argparse
+import json
+import os
+import re
+import runpy
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import quote
+
+
+def gh(*args):
+    result = subprocess.run(["gh", *args], capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError("GitHub 查询失败，请检查仓库、部署 workflow 名称及读取权限。")
+    return json.loads(result.stdout)
+
+
+def deployment_range(repo, workflow):
+    branch = gh("api", f"repos/{repo}")["default_branch"]
+    try:
+        runs = gh("run", "list", "--repo", repo, "--workflow", workflow, "--branch", branch,
+                  "--status", "success", "--limit", "1", "--json", "headSha")
+    except RuntimeError as exc:
+        raise RuntimeError(f"无法确定上次部署，{exc}") from exc
+    if not runs or not runs[0].get("headSha"):
+        raise RuntimeError(f"无法确定上次部署，{branch} 上没有可用的成功运行记录。")
+    base = runs[0]["headSha"]
+    head = gh("api", f"repos/{repo}/branches/{quote(branch, safe='')}")["commit"]["sha"]
+    return branch, base, head
+
+
+def merged_prs(repo, branch, base, head):
+    if base == head:
+        return []
+    pages = gh("api", f"repos/{repo}/compare/{base}...{head}?per_page=100", "--paginate", "--slurp")
+    if not pages or pages[0]["status"] != "ahead":
+        raise RuntimeError("无法确定上次部署范围，部署提交不在当前默认分支历史中。")
+    commits = [c["sha"] for page in pages for c in page["commits"]]
+    if len(commits) != pages[0]["total_commits"]:
+        raise RuntimeError("提交列表不完整，无法生成部署风险卡。")
+    prs = {}
+    for sha in commits:
+        pages = gh("api", f"repos/{repo}/commits/{sha}/pulls?per_page=100", "--paginate", "--slurp")
+        for page in pages:
+            for pr in page:
+                if (pr.get("merged_at") and pr["base"]["ref"] == branch
+                        and pr["base"]["repo"]["full_name"].lower() == repo.lower()):
+                    prs[pr["number"]] = pr
+    return list(prs.values())
+
+
+def format_pr(pr):
+    labels = [label["name"] for label in pr["labels"]]
+    risk = "、".join(name for name in labels if re.match(r"^(?:R\d+\b|risk[:/ -]+\S)", name, re.I))
+    approval = "、".join(name for name in ("owner-approved", "agent-approved") if name in labels)
+    title = " ".join(pr["title"].split())
+    return (f"#{pr['number']} {title}\n风险等级：{risk or '未标注'} · 放行：{approval or '其他'}\n"
+            f"{pr['html_url']}")
+
+
+def cards(repo, workflow):
+    branch, base, head = deployment_range(repo, workflow)
+    prs = merged_prs(repo, branch, base, head)
+    header = (f"部署风险卡 · {repo} · {workflow}\n"
+              f"上次成功部署 {base[:12]} → {branch} {head[:12]}\n"
+              f"共合并 {len(prs)} 个 PR（按当前标签显示）")
+    message = header
+    for pr in prs:
+        entry = format_pr(pr)
+        if len((message + "\n\n" + entry).encode("utf-16-le")) > 4096 * 2:
+            yield message
+            message = header
+        message += "\n\n" + entry
+    yield message
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("repo", metavar="OWNER/REPO")
+    parser.add_argument("workflow", help="deployment workflow name or filename")
+    parser.add_argument("--send", action="store_true", help="also send to Telegram")
+    args = parser.parse_args(argv)
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", args.repo):
+        parser.error("仓库格式应为 OWNER/REPO")
+    try:
+        if args.send:
+            token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+            chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+            if not token or not chat:
+                raise RuntimeError("发送需要 TELEGRAM_BOT_TOKEN 和 TELEGRAM_CHAT_ID。")
+            send = runpy.run_path(str(Path(__file__).resolve().with_name("agentops-pin-sync")))["send_telegram_alert"]
+        for message in cards(args.repo, args.workflow):
+            print(message)
+            if args.send and not send(token, chat, message):
+                raise RuntimeError("Telegram 发送失败，请先核对已收到的消息。")
+    except RuntimeError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    except (OSError, ValueError, KeyError, TypeError):
+        print("生成或发送部署风险卡失败，请检查 gh 和服务响应。", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

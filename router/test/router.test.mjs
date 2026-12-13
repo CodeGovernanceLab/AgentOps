@@ -212,6 +212,14 @@ test("telegramAlert: parses the card Autoland generates, honors login and owner 
   assert.match(m, /CI: 1 passed, 0 failed/);
   assert.match(m, /AI 审查: clean/);
   assert.match(m, /你要做: 打开链接 → Labels 勾选 owner-approved/);
+  assert.match(m, /风险（PR 作者填写）: 可能改变评审人。/);
+  assert.match(m, /受保护路径: \.github\/CODEOWNERS/);
+  assert.match(m, /建议回滚: 合并后/);
+  const long = ev();
+  long.comment.body = card.replace("可能改变评审人。", "长".repeat(600));
+  const clipped = telegramAlert("issue_comment", long, OWNERS);
+  assert.match(clipped, /长{197}\.\.\./);
+  assert.ok(clipped.endsWith(long.issue.html_url));
   assert.ok(m.split("\n").every((line) => line.length <= 220));
   // Logins compare case-insensitively; a custom login replaces the default.
   assert.ok(telegramAlert("issue_comment", ev("CGL-Agent-Coordinator[bot]"), OWNERS));

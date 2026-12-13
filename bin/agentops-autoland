@@ -1174,6 +1174,20 @@ class Coordinator:
         return ""
 
     @staticmethod
+    def risk_summary(body):
+        body = re.sub(r"<!--.*?-->", "", body or "", flags=re.S)
+        section = re.search(
+            r"^ {0,3}#{1,6}[ \t]+(?:Risk(?: and (?:compatibility|documentation))?|风险)[ \t]*#*[ \t]*\r?$",
+            body, re.I | re.M,
+        )
+        if section:
+            content = re.split(r"^ {0,3}#{1,6}[ \t]+", body[section.end():], maxsplit=1, flags=re.M)[0]
+            summary = " ".join(content.split())
+            if summary.strip("-* "):
+                return summary[:599] + "…" if len(summary) > 600 else summary
+        return "PR 描述缺少风险说明，建议先补再批准"
+
+    @staticmethod
     def format_decision_card(owner_login: str, reason: str, blockers=(), context: dict | None = None) -> str:
         header = f"@{owner_login} needs a human: {reason}."
         if not context:
@@ -1210,6 +1224,10 @@ class Coordinator:
             action_str = "Add `owner-approved` to approve; Autoland then merges. Rollback via single `git revert` of squash commit."
         else:
             action_str = "Review blockers below and push fix or comment guidance."
+        paths = context.get("owner_paths") or []
+        path_summary = "、".join(" ".join(path.split()) for path in paths[:5]) or "当前信息未列出"
+        if len(paths) > 5:
+            path_summary += f"（共 {len(paths)} 项）"
         lines = [
             header,
             "",
@@ -1218,6 +1236,11 @@ class Coordinator:
             f"- **CI checks**: {ci_str}",
             f"- **AI review**: {ai_str}",
             f"- **Action / rollback**: {action_str}",
+            "",
+            "**风险卡**",
+            f"- **风险（PR 作者填写）**: {Coordinator.risk_summary(pr_obj.get('body'))}",
+            f"- **受保护路径**: {path_summary}",
+            "- **建议回滚**: 合并后如有问题，提交撤销该 PR 的变更；已部署时先确认能否恢复上一版本。",
         ]
         if blockers:
             lines.append("")
@@ -1533,9 +1556,11 @@ class Coordinator:
                 return self.escalate(gh, repo, n, labels, cid, st, "merging this repository deploys; owner approval needed", context=card_ctx)
             custom_hit = self.owner_paths_hit(gh, repo, n, list(pol.get("owner_paths", [])))
             if custom_hit:
+                card_ctx["owner_paths"] = custom_hit
                 return self.escalate(gh, repo, n, labels, cid, st, "changes owner paths: " + ", ".join(custom_hit[:5]), context=card_ctx)
             hit = self.owner_paths_hit(gh, repo, n, GOVERNANCE_PATHS)
             if hit:
+                card_ctx["owner_paths"] = hit
                 gate_sync_ok, _ = self.verify_allowlisted_gate_sync_pr(
                     gh, repo, n, sha, hit, expected_count=pr.get("changed_files")
                 )
@@ -1543,6 +1568,7 @@ class Coordinator:
                     return self.escalate(gh, repo, n, labels, cid, st, "changes owner paths: " + ", ".join(hit[:5]), context=card_ctx)
             wf_files = self.owner_paths_hit(gh, repo, n, [".github/workflows"])
             if wf_files:
+                card_ctx["owner_paths"] = hit + wf_files
                 pure_ok, wf_reason = self.verify_pure_workflow_sha_pr(gh, repo, n, sha)
                 if not pure_ok:
                     pure_ok, low_reason = self.verify_unprivileged_workflow_pr(gh, repo, n, sha)
@@ -1590,6 +1616,7 @@ class Coordinator:
         if status == 403:
             workflow_files = self.owner_paths_hit(gh, repo, n, [".github/workflows"])
             if workflow_files:
+                card_ctx["owner_paths"] = workflow_files
                 st["escalated_head"] = sha
                 return self.escalate(gh, repo, n, labels, cid, st, workflow_reason, workflow_files[:5], context=card_ctx)
         refusals = st.setdefault("refusals", {})

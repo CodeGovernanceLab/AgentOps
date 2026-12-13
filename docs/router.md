@@ -48,3 +48,13 @@ agentops-router Cron Trigger (hourly)
   own runs do not trigger more runs.
 - Autoland runs evaluate once and exit; concurrent events for the same pull
   request queue behind each other.
+
+## Risk cards
+
+Autoland's Owner Decision Card includes the PR author's risk summary, known
+protected paths and rollback advice. Telegram keeps each field to 200 characters
+and links to the PR. To preview a deployment, run
+`bin/agentops-deploy-card <owner>/<repo> "<workflow name or filename>"`
+with read access through `gh`. Add `--send` to notify the existing
+`TELEGRAM_CHAT_ID` using `TELEGRAM_BOT_TOKEN`. Neither card grants approval
+or starts a deployment.

@@ -365,7 +365,10 @@ class AutolandTests(unittest.TestCase):
         res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], policy={"autoland": {"merge_deploys": True}}))[2]
         self.assertIn("deploys", res)
         files = {f"/repos/{REPO}/pulls/1/files": [{"filename": "infra/prod.tf"}]}
-        res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], policy={"autoland": {"owner_paths": ["infra"]}}, extra=files))[2]
+        _, fake, res = run(routes(pr(), [ok_run], [ai_ok, risk_ok],
+                                  policy={"autoland": {"owner_paths": ["infra"]}}, extra=files))
+        self.assertTrue(any("**受保护路径**: infra/prod.tf" in data.get("body", "")
+                            for method, path, data in fake.writes if path.endswith("/comments")))
         self.assertIn("owner paths", res)
         # Unverified owner-approved label (no clearing-label status or owner timeline event) must NOT bypass.
         unverified = run(routes(pr(labels=[{"name": "owner-approved"}]), [ok_run], [ai_ok, risk_ok],
@@ -666,12 +669,21 @@ class AutolandTests(unittest.TestCase):
         self.assertNotIn("Owner Decision Card", plain)
         self.assertEqual(plain, "@boss needs a human: private gate missing.")
 
+    def test_risk_summary(self):
+        for heading in ("Risk", "Risk and compatibility", "Risk and documentation", "风险"):
+            body = f"## Summary\r\nignore\r\n### {heading}\r\n第一行\r\n第二行\r\n## Tests\r\nignore"
+            self.assertEqual(al.Coordinator.risk_summary(body), "第一行 第二行")
+        for body in (None, "## Risk management\nother", "## Risk\n-\n## Tests\nother", "## 风险\n<!-- hint -->"):
+            self.assertEqual(al.Coordinator.risk_summary(body), "PR 描述缺少风险说明，建议先补再批准")
+        self.assertEqual(al.Coordinator.risk_summary("## Risk\n" + "长" * 601), "长" * 599 + "…")
+
     def test_decision_card_matches_router_fixture(self):
         # The router parses this card for Telegram alerts (router/test/fixtures/decision-card.md).
         # If the card changes, regenerate the fixture so the router test checks the new layout.
         card = al.Coordinator.format_decision_card(
             "boss", "changes owner paths: .github/CODEOWNERS",
-            context={"pr": pr(changed_files=4, additions=82, deletions=15), "runs": [ok_run], "statuses": {}, "found": []})
+            context={"pr": pr(changed_files=4, additions=82, deletions=15, body="## 风险\n可能改变评审人。"),
+                     "owner_paths": [".github/CODEOWNERS"], "runs": [ok_run], "statuses": {}, "found": []})
         fixture = (ROOT / "router/test/fixtures/decision-card.md").read_text()
         self.assertEqual(card + "\n", fixture)
 
