@@ -29,9 +29,6 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-sys.path[:0] = [str(ROOT)] if str(ROOT) not in sys.path else []
-from gates.dependabot_guard import find_dependabot_rebase_rejection
-from gates.private_gate import load_private_gate
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 STATE_MARK = "<!-- agentops-state "
 HOLD, NEEDS_FIX, NEEDS_HUMAN, CLEAR, OWNER_OK = (
@@ -346,7 +343,6 @@ class Coordinator:
         self.authors = (cfg.get("AGENTOPS_AUTHORS") or "").split() or [f"{self.builder}[bot]"]
         allow = json.loads((ROOT / "gates/allowlist.json").read_text())
         self.gate_hashes = set(allow.get("merge_gate_sha256", []))
-        self.canonical_gate = allow.get("canonical_gate")
         self.gh: dict[str, GitHub] = {}
         # Owner-managed overrides (repository variable), highest precedence: {"owner/repo": {...}}
         raw = cfg.get("AGENTOPS_POLICY_OVERRIDES", "") or "{}"
@@ -913,9 +909,40 @@ class Coordinator:
             dependabot_commits = gh.pages(f"/repos/{repo}/pulls/{n}/commits")
             polluted = self.has_coordinator_merge_pollution(dependabot_commits)
             if ms == "behind" or polluted:
-                return self._handle_dependabot_rebase(
-                    gh, repo, n, pr, labels, cid, st, pol, runs, statuses, comments, sha, polluted
-                )
+                # Never call update-branch on Dependabot PRs: a coordinator merge commit breaks
+                # PrGovernance's verified-Dependabot commit check and dependabot_template_exemption.
+                # Also auto-heal historical polluted Dependabot PRs via @dependabot rebase.
+                if NEEDS_HUMAN in labels:
+                    return self.say(repo, n, "needs human (behind/polluted; skipped dependabot rebase)")
+                if OWNER_OK in labels:
+                    return self.escalate(
+                        gh, repo, n, labels, cid, st,
+                        "Dependabot branch is behind/polluted while owner-approved; rebase manually to avoid silently invalidating approval",
+                        context={"pr": pr, "runs": runs, "statuses": statuses, "found": None},
+                    )
+                if NEEDS_FIX in labels:
+                    self.label(gh, repo, n, labels, remove=[NEEDS_FIX])
+                    labels.discard(NEEDS_FIX)
+                if st.get("dependabot_rebase_head") == sha:
+                    # waiting() escalates to needs-human after stuck.max_hours if Dependabot ignores rebase.
+                    return self.waiting(gh, repo, n, labels, cid, st, pol, "Dependabot rebase for this head")
+                status, data = self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": "@dependabot rebase"})
+                if status < 300:
+                    st["dependabot_rebase_head"] = sha
+                    reason_tag = "polluted history" if polluted else "behind base"
+                    self.save_state(gh, repo, n, cid, st, f"requested `@dependabot rebase` ({reason_tag}) for `{sha[:7]}`")
+                    return self.say(repo, n, "requested dependabot rebase")
+                err_msg = (data or {}).get("message") if isinstance(data, dict) else ""
+                detail = f"{status} ({err_msg})" if err_msg else str(status)
+                fails = st.setdefault("rebase_failures", {})
+                fails[sha] = fails.get(sha, 0) + 1
+                if fails[sha] >= 3:
+                    return self.escalate(
+                        gh, repo, n, labels, cid, st,
+                        f"failed to request Dependabot rebase {fails[sha]} times ({detail})",
+                        context={"pr": pr, "runs": runs, "statuses": statuses, "found": None},
+                    )
+                return self.waiting(gh, repo, n, labels, cid, st, pol, f"Dependabot rebase comment failed ({detail})")
 
         if dependabot and not blockers:
             kind = self.dependabot_update_type(gh, repo, n, commits=dependabot_commits)
@@ -1265,13 +1292,7 @@ class Coordinator:
             text,
         )
 
-    def generate_independent_brief(
-        self,
-        repo: str,
-        n: int,
-        reason: str,
-        pr_files: list[dict],
-    ) -> str:
+    def generate_independent_brief(self, repo: str, n: int, reason: str, pr_files: list[dict], ci_summary: str = "") -> str:
         """Ask an independent read-only model to summarize the actual git diff (fail-open)."""
         if self.dry:
             return ""
@@ -1297,17 +1318,16 @@ class Coordinator:
             return ""
         zh = self.telegram_locale.startswith("zh")
         sys_prompt = (
-            "你是一名独立、中立的代码变更审计员，正在向不看 PR 原文的仓库负责人汇报。"
-            "只依据下面的真实 git diff 和触发原因，不要迎合或劝说批准。"
-            "请用简体中文输出单行精炼解读（总长不超过 260 字，用分号分隔 3 点）："
-            "1) 实际改了什么行为；2) 触碰了哪块敏感边界及潜在风险；3) 测试覆盖或回滚注意点。"
+            "你是向不看代码的负责人汇报的助手。只依据真实改动、原因和 CI 状态，用极简大白话输出 3 点，用中文分号；分隔（每点不超过40字，总长不超过140字）。"
+            "严禁出现代码符号、函数名、反引号或具体文件名，直接翻译成业务或规则影响："
+            "1) 干了什么（通俗说明目的）；2) 最大风险（最坏后果及能否一键回滚）；3) 建议（结合 CI 与风险，中立给出“可以批准/先暂缓/建议关闭”及一句话理由）。"
             if zh
-            else "You are an independent, neutral change auditor briefing a repo owner who does not read raw PR diffs. "
-            "Rely ONLY on the git diff below and escalation reason; never coax approval. "
-            "Reply with one concise line (max 280 chars, semicolon-separated 3 points): "
-            "1) actual behavior change; 2) sensitive boundary touched and potential risk; 3) test coverage or rollback note."
+            else "Brief a non-reading owner in plain language (no filenames, code symbols, or backticks). "
+            "Rely ONLY on the diff, reason, and CI status. Reply with 3 short semicolon-separated points (<= 220 chars total): "
+            "1) What it does in plain words; 2) Biggest risk and rollback ease; 3) Neutral recommendation (approve / hold / close + short reason)."
         )
-        user_prompt = f"Repo: {repo}#{n}\nEscalation reason: {reason}\n\nDiff excerpt:\n{diff_excerpt}"
+        ci_line = f"\nCI status: {ci_summary}" if ci_summary else ""
+        user_prompt = f"Repo: {repo}#{n}\nEscalation reason: {reason}{ci_line}\n\nDiff excerpt:\n{diff_excerpt}"
         try:
             if self.brief_fn is not None:
                 raw_text = str(self.brief_fn(sys_prompt, user_prompt) or "").strip()
@@ -1336,7 +1356,7 @@ class Coordinator:
                     data = json.loads(resp.read().decode("utf-8", "replace"))
                 raw_text = str((((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or "").strip()
             cleaned = re.sub(r"\s+", " ", raw_text).strip()
-            return cleaned[:297] + "..." if len(cleaned) > 300 else cleaned
+            return cleaned[:357] + "..." if len(cleaned) > 360 else cleaned
         except Exception:
             return ""
 
@@ -1350,6 +1370,14 @@ class Coordinator:
         if not picked:
             picked = [f.get("filename") for f in (pr_files or []) if f.get("filename")]
         return picked[:5]
+
+    @staticmethod
+    def _ci_brief_summary(runs: list[dict], statuses: dict) -> str:
+        if not (runs or statuses):
+            return "no CI summary attached"
+        ok = sum(1 for r in runs if r.get("conclusion") == "success") + sum(1 for c, s in statuses.items() if s.get("state") == "success" and c not in GOVERNANCE_CONTEXTS)
+        bad = sum(1 for r in runs if r.get("conclusion") in FAILED) + sum(1 for s in statuses.values() if s.get("state") in ("failure", "error"))
+        return f"{ok} passed, {bad} failed"
 
     @staticmethod
     def format_decision_card(owner_login: str, reason: str, blockers=(), context: dict | None = None) -> str:
@@ -1370,11 +1398,7 @@ class Coordinator:
             if all(isinstance(v, int) for v in (changed_files, additions, deletions))
             else "see PR Files tab"
         )
-        ok_runs = sum(1 for r in runs if r.get("conclusion") == "success")
-        bad_runs = sum(1 for r in runs if r.get("conclusion") in FAILED)
-        ok_st = sum(1 for c, s in statuses.items() if s.get("state") == "success" and c not in GOVERNANCE_CONTEXTS)
-        bad_st = sum(1 for c, s in statuses.items() if s.get("state") in ("failure", "error"))
-        ci_str = f"{ok_runs + ok_st} passed, {bad_runs + bad_st} failed" if (runs or statuses) else "no CI summary attached"
+        ci_str = Coordinator._ci_brief_summary(runs, statuses)
         if context.get("ai_summary"):
             ai_str = context["ai_summary"]
         elif found == []:
@@ -1444,7 +1468,8 @@ class Coordinator:
                 sens = self._pick_sensitive_files(pr_files, blockers)
                 if sens:
                     card_ctx["sensitive_files"] = sens
-                brief = self.generate_independent_brief(repo, n, reason, pr_files)
+                ci_txt = self._ci_brief_summary(card_ctx.get("runs") or [], card_ctx.get("statuses") or {})
+                brief = self.generate_independent_brief(repo, n, reason, pr_files, ci_summary=ci_txt)
                 if brief:
                     card_ctx["independent_brief"] = brief
             body = self.format_decision_card(self.owner_login, reason, blockers, context=card_ctx)
@@ -1841,36 +1866,13 @@ class Coordinator:
             return self.waiting(gh, repo, n, labels, cid, st, pol, f"already in merge queue ({sha[:7]})")
         return self.waiting(gh, repo, n, labels, cid, st, pol, f"merge queue enqueue pending ({detail[:120]})")
 
-    def _handle_dependabot_rebase(self, gh, repo, n, pr, labels, cid, st, pol, runs, statuses, comments, sha, polluted):
-        ctx = {"pr": pr, "runs": runs, "statuses": statuses, "found": None}
-        if NEEDS_HUMAN in labels:
-            return self.say(repo, n, "needs human (behind/polluted; skipped dependabot rebase)")
-        if OWNER_OK in labels:
-            return self.escalate(gh, repo, n, labels, cid, st, "Dependabot branch is behind/polluted while owner-approved; rebase manually to avoid silently invalidating approval", context=ctx)
-        if NEEDS_FIX in labels:
-            self.label(gh, repo, n, labels, remove=[NEEDS_FIX]); labels.discard(NEEDS_FIX)
-        if st.get("dependabot_rebase_head") == sha:
-            rej = find_dependabot_rebase_rejection(comments, since=str(st.get("dependabot_rebase_at") or ""))
-            if rej:
-                return self.escalate(gh, repo, n, labels, cid, st, rej, context=ctx)
-            return self.waiting(gh, repo, n, labels, cid, st, pol, "Dependabot rebase for this head")
-        status, data = self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": "@dependabot rebase"})
-        if status < 300:
-            st["dependabot_rebase_head"], st["dependabot_rebase_at"] = sha, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            reason_tag = "polluted history" if polluted else "behind base"
-            self.save_state(gh, repo, n, cid, st, f"requested `@dependabot rebase` ({reason_tag}) for `{sha[:7]}`")
-            return self.say(repo, n, "requested dependabot rebase")
-        err_msg = (data or {}).get("message") if isinstance(data, dict) else ""
-        detail = f"{status} ({err_msg})" if err_msg else str(status)
-        fails = st.setdefault("rebase_failures", {})
-        fails[sha] = fails.get(sha, 0) + 1
-        if fails[sha] >= 3:
-            return self.escalate(gh, repo, n, labels, cid, st, f"failed to request Dependabot rebase {fails[sha]} times ({detail})", context=ctx)
-        return self.waiting(gh, repo, n, labels, cid, st, pol, f"Dependabot rebase comment failed ({detail})")
-
     def gate_merge(self, gh, repo, n, pr, labels, cid, st, pol, context=None):
-        code, err = load_private_gate(gh=gh, repo=repo, gate_hashes=self.gate_hashes, canonical_gate=self.canonical_gate, api_for_owner=self.api)
-        if code is None: return self.escalate(gh, repo, n, labels, cid, st, err, context=context)
+        data = gh.get(f"/repos/{repo}/contents/governance/merge_gate.py")
+        if not data or "content" not in data:
+            return self.escalate(gh, repo, n, labels, cid, st, "private gate missing", context=context)
+        code = base64.b64decode(data["content"])
+        if hashlib.sha256(code).hexdigest() not in self.gate_hashes:
+            return self.escalate(gh, repo, n, labels, cid, st, "merge gate version is not on the reviewed allowlist", context=context)
         with tempfile.TemporaryDirectory() as tmp:
             gate = Path(tmp) / "merge_gate.py"
             gate.write_bytes(code)
