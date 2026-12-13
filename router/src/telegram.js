@@ -298,6 +298,31 @@ async function tgApi(fetchImpl, token, method, body) {
   return res.json();
 }
 
+export function resolveOwnerPat(env, repo) {
+  const owner = String(repo || "").split("/")[0].trim().toLowerCase();
+  const rawMap = String(env?.OWNER_APPROVAL_PATS || "").trim();
+  if (owner && rawMap) {
+    try {
+      const parsed = JSON.parse(rawMap);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (k.trim().toLowerCase() === owner && typeof v === "string" && v.trim()) {
+            return v.trim();
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed JSON map and fall through to per-owner / default PAT.
+    }
+  }
+  if (owner) {
+    const envKey = `OWNER_APPROVAL_PAT_${owner.replace(/[^a-z0-9]/g, "_").toUpperCase()}`;
+    const direct = String(env?.[envKey] || "").trim();
+    if (direct) return direct;
+  }
+  return String(env?.OWNER_APPROVAL_PAT || "").trim();
+}
+
 async function ghPat(fetchImpl, method, path, pat, body) {
   const res = await fetchImpl(API + path, {
     method,
@@ -418,7 +443,7 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
   }
 
   // Execute action (h = immediate hold; A = confirmed approve; C = confirmed close).
-  const pat = String(env.OWNER_APPROVAL_PAT || "").trim();
+  const pat = resolveOwnerPat(env, repo);
   if (!pat) {
     await answer(t.errNoPat, true);
     return new Response("ok\n", { status: 200 });
