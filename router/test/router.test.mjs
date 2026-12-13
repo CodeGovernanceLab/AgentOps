@@ -213,6 +213,20 @@ test("telegramAlert: parses the card Autoland generates, honors login and owner 
   assert.match(m, /CI: 1 passed, 0 failed/);
   assert.match(m, /AI 审查: clean/);
   assert.match(m, /你要做: 打开链接 → Labels 勾选 owner-approved/);
+  assert.match(
+    telegramAlert("issue_comment", ev("agentops-coordinator[bot]"), OWNERS, "agentops-coordinator"),
+    /需要你处理 · o\/r#7/,
+    "COORDINATOR_LOGIN without [bot] matches GitHub bot login",
+  );
+  assert.match(
+    telegramAlert("issue_comment", ev("agentops-coordinator[bot]"), OWNERS, "agentops-coordinator[bot]"),
+    /需要你处理 · o\/r#7/,
+    "COORDINATOR_LOGIN with [bot] matches GitHub bot login",
+  );
+  assert.equal(
+    telegramAlert("issue_comment", ev("other-bot[bot]"), OWNERS, "agentops-coordinator"),
+    null,
+  );
   assert.ok(m.split("\n").every((line) => line.length <= 220));
   // Logins compare case-insensitively; a custom login replaces the default.
   assert.ok(telegramAlert("issue_comment", ev("CGL-Agent-Coordinator[bot]"), OWNERS));
