@@ -228,7 +228,7 @@ function formatStatusLine(ci, scope, ai, locale) {
   return `${locale === "zh" ? "状态" : "Status"}: ${bits.join(" · ")}`;
 }
 
-export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGIN, localeRaw = "en") {
+export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGIN, localeRaw = "en", interactive = false) {
   const c = p.comment;
   const issue = p.issue;
   if (p.action !== "created" || !c || !issue) return null;
@@ -262,7 +262,7 @@ export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINAT
   }
   if (statusLine) lines.push(statusLine);
   if (sensitive) lines.push(`${t.sensitive}: ${sensitive}`);
-  if (!canApprove || !meta) {
+  if (!interactive || !canApprove || !meta) {
     lines.push(`${t.nextStep}: ${pick(ACTION_MAP, action, locale, t.fallbackAction)}`);
   }
   if (issue.html_url) lines.push(issue.html_url);
