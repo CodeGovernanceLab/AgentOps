@@ -336,9 +336,9 @@ class AutolandTests(unittest.TestCase):
         cfg = al.DEFAULTS["stuck"]
         st = {"first_fix": "2099-01-01T00:00:00Z"}
         mk = lambda fps, counts=None: [{"fp": f, "count": (counts or [1] * len(fps))[i]} for i, f in enumerate(fps)]
-        self.assertEqual(al.Coordinator.stuck(mk(["a", "b"]), st, cfg), "")
-        self.assertIn("2 fix rounds", al.Coordinator.stuck(mk(["a", "b", "c"]), st, cfg))
-        self.assertEqual(al.Coordinator.stuck(mk(["a", "b", "c"]), st, {**cfg, "max_fix_rounds": 0}), "")
+        self.assertEqual(al.Coordinator.stuck(mk(["a", "b", "c", "d", "e"]), st, cfg), "")
+        self.assertIn("5 fix rounds", al.Coordinator.stuck(mk(["a", "b", "c", "d", "e", "f"]), st, cfg))
+        self.assertEqual(al.Coordinator.stuck(mk(["a", "b", "c", "d", "e", "f"]), st, {**cfg, "max_fix_rounds": 0}), "")
         self.assertIn("same failure", al.Coordinator.stuck(mk(["a", "a", "a"]), st, cfg))
         self.assertIn("oscillating", al.Coordinator.stuck(mk(["a", "b", "a", "b"]), st, cfg))
         self.assertIn("growing", al.Coordinator.stuck(mk(["a", "b", "c"], [1, 2, 3]), st, cfg))
@@ -730,6 +730,20 @@ class AutolandTests(unittest.TestCase):
         )
         self.assertIn("Add `owner-approved` to approve; Autoland then merges", card_wf_ok)
         self.assertNotIn("must merge manually", card_wf_ok)
+
+        # PR body Owner Decision summary flows into the decision card for Telegram alerts.
+        dec_pr = pr(
+            changed_files=2,
+            additions=10,
+            deletions=2,
+            body="## What changed\n- adjust guard\n\n## Owner Decision\n- 仅调整部署路由过滤规则，建议直接批准\n",
+        )
+        card_dec = al.Coordinator.format_decision_card(
+            "boss",
+            "changes owner paths: .github/CODEOWNERS",
+            context={"pr": dec_pr, "runs": [ok_run], "statuses": {}, "found": []},
+        )
+        self.assertIn("- **Decision summary**: 仅调整部署路由过滤规则，建议直接批准", card_dec)
 
         # Non-contextual escalations stay concise without stub placeholder rows.
         plain = al.Coordinator.format_decision_card("boss", "private gate missing")
@@ -1349,7 +1363,8 @@ class AutolandTests(unittest.TestCase):
         r_base_chg = dict(r2, **{f"/repos/{REPO}/issues/1/timeline": base_changed_timeline})
         self.assertIn("needs human", run(r_base_chg)[2])
 
-        # Negative 3: Repo with require_owner_approval_on_r2=True refuses to auto-update owner-approved behind PR.
+        # Repo with require_owner_approval_on_r2=True ALSO carries forward when risk-gate is already green on approved head,
+        # but refuses when risk-gate itself is still failing with needs owner-approved.
         r_strict = routes(
             behind_pr,
             [ok_run],
@@ -1361,8 +1376,42 @@ class AutolandTests(unittest.TestCase):
             },
         )
         _, fake_strict, res_strict = run(r_strict)
-        self.assertIn("needs human", res_strict)
-        self.assertFalse(any(m == "PUT" and p.endswith("/update-branch") for m, p, _ in fake_strict.writes))
+        self.assertEqual(res_strict, "updated owner-approved branch with base")
+        self.assertTrue(any(m == "PUT" and p.endswith("/update-branch") for m, p, _ in fake_strict.writes))
+
+        risk_unapproved = {"context": "risk-gate", "state": "failure", "description": "R2: needs owner-approved", "creator": {"login": "github-actions[bot]"}}
+        r_unapproved = routes(
+            behind_pr,
+            [ok_run],
+            [ai_ok, risk_unapproved],
+            policy={"autoland": {"merge_deploys": True}, "require_owner_approval_on_r2": True},
+            extra={
+                f"/repos/{REPO}/issues/1/timeline": owner_timeline_before,
+                f"/repos/{REPO}/pulls/1/files": pr_files,
+            },
+        )
+        _, fake_unapproved, res_unapproved = run(r_unapproved)
+        self.assertIn("needs human", res_unapproved)
+        self.assertFalse(any(m == "PUT" and p.endswith("/update-branch") for m, p, _ in fake_unapproved.writes))
+
+    def test_stale_needs_fix_label_removed_when_new_head_pushed_while_waiting(self):
+        old_sha = "1" * 40
+        state_comment = {
+            "id": 9,
+            "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+            "body": f'{al.STATE_MARK}{json.dumps({"last_head": old_sha})} -->\nneeds fix',
+        }
+        pending_run = dict(ok_run, status="in_progress", conclusion=None)
+        _, fake, res = run(
+            routes(
+                pr(labels=[{"name": "agent:needs-fix"}]),
+                [pending_run],
+                [ai_ok],
+                comments=[state_comment],
+            )
+        )
+        self.assertEqual(res, "wait")
+        self.assertIn(("DELETE", f"/repos/{REPO}/issues/1/labels/agent%3Aneeds-fix", None), fake.writes)
 
     def test_needs_fix_callback_sends_signed_payload_once_per_head_and_fp(self):
         import hmac as _hmac

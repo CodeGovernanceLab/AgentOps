@@ -12,6 +12,17 @@ const DISPATCH_STATUS_CONTEXTS = new Set(["risk-gate", "ai-review", "clearing-la
 const DISPATCH_SUITE_CONCLUSIONS = new Set(["success", "failure", "cancelled", "timed_out"]);
 const ALERT_WORKFLOW_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure"]);
 const IGNORED_ALERT_WORKFLOW_EVENTS = new Set(["pull_request", "pull_request_target"]);
+// Background best-effort workers and routine hygiene runs never page the owner directly;
+// unresolved PRs escalate through Autoland's Owner Decision Card instead.
+const IGNORED_ALERT_WORKFLOW_NAMES = new Set([
+  "builder autofix",
+  "daily digest",
+  "repository hygiene",
+  "pr risk gate",
+  "pr review signal",
+  "governance pin audit",
+]);
+const CRITICAL_ALERT_WORKFLOW_RE = /\b(deploy(?:ment)?|release|rollback|live|trad(?:e|ing)|prod(?:uction)?|publish|autoland|router)\b/i;
 const DEFAULT_MAX_STALE_MINUTES = 150;
 const DEFAULT_ALERT_LOOKBACK_MINUTES = 130;
 
@@ -297,9 +308,11 @@ export function decisionCardAlert(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGI
     `原因: ${pick(REASON_ZH, reason, "需要你决定")}`,
     `  (${clip(reason, 160)})`,
   ];
+  const summary = cardField(body, "Decision summary");
   const scope = cardField(body, "Diff scope");
   const ci = cardField(body, "CI checks");
   const ai = cardField(body, "AI review");
+  if (summary) lines.push(`摘要: ${summary}`);
   if (scope) lines.push(`规模: ${scope}`);
   if (ci) lines.push(`CI: ${ci}`);
   if (ai) lines.push(`AI 审查: ${ai}`);
@@ -308,21 +321,33 @@ export function decisionCardAlert(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGI
   return lines.join("\n");
 }
 
-export function telegramAlert(event, p, allowedOwners = "", coordinatorLogin = DEFAULT_COORDINATOR_LOGIN) {
+export function shouldAlertWorkflowRun(run, alertWorkflows = "") {
+  if (!run || !ALERT_WORKFLOW_CONCLUSIONS.has(run.conclusion || "")) return false;
+  if (IGNORED_ALERT_WORKFLOW_EVENTS.has(run.event || "")) return false;
+  const name = String(run.name || "").trim();
+  const lowered = name.toLowerCase();
+  if (!lowered || IGNORED_ALERT_WORKFLOW_NAMES.has(lowered)) return false;
+  const custom = String(alertWorkflows || "")
+    .split(/[\n,]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (custom.length) return custom.includes(lowered);
+  return CRITICAL_ALERT_WORKFLOW_RE.test(name);
+}
+
+export function telegramAlert(event, p, allowedOwners = "", coordinatorLogin = DEFAULT_COORDINATOR_LOGIN, alertWorkflows = "") {
   const repo = p.repository?.full_name;
   if (!repo) return null;
   const owners = allowedOwners.split(/[\s,]+/).filter(Boolean).map((o) => o.toLowerCase());
   if (!owners.includes(repo.split("/")[0].toLowerCase())) return null;
   if (event === "workflow_run") {
     const run = p.workflow_run;
-    if (p.action !== "completed" || !run) return null;
-    if (!ALERT_WORKFLOW_CONCLUSIONS.has(run.conclusion || "")) return null;
-    if (IGNORED_ALERT_WORKFLOW_EVENTS.has(run.event || "")) return null;
+    if (p.action !== "completed" || !shouldAlertWorkflowRun(run, alertWorkflows)) return null;
     const lines = [
-      `⚠️ Actions 失败 · ${repo}`,
+      `⚠️ 关键 Actions 失败 · ${repo}`,
       `Workflow: ${run.name || "unknown"}（触发: ${run.event || "unknown"}，分支: ${run.head_branch || "-"}）`,
       `结论: ${run.conclusion}`,
-      "你要做: 一般不用处理，只是告知；涉及部署、实盘或连续失败时打开日志看看",
+      "你要做: 涉及部署、实盘或治理核心，请打开日志确认是否需要介入或回滚",
     ];
     if (run.html_url) lines.push(run.html_url);
     return lines.join("\n");
@@ -359,7 +384,13 @@ export default {
     const event = request.headers.get("x-github-event") || "";
     let payload;
     try { payload = JSON.parse(body); } catch { return new Response("bad json\n", { status: 400 }); }
-    const alertText = telegramAlert(event, payload, env.ALLOWED_OWNERS || "", env.COORDINATOR_LOGIN || undefined);
+    const alertText = telegramAlert(
+      event,
+      payload,
+      env.ALLOWED_OWNERS || "",
+      env.COORDINATOR_LOGIN || undefined,
+      env.ALERT_WORKFLOWS || "",
+    );
     let alerted = false;
     if (alertText) {
       try {
