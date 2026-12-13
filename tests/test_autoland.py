@@ -54,7 +54,7 @@ class Fake:
 
 
 def pr(**kw):
-    base = {"state": "open", "draft": False, "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+    base = {"state": "open", "draft": False, "user": {"login": "agentops-builder[bot]", "type": "Bot"},
             "labels": [], "base": {"ref": "main", "repo": {"default_branch": "main"}}, "mergeable_state": "blocked",
             "head": {"sha": SHA, "ref": "feat/x", "repo": {"full_name": REPO}}}
     base.update(kw)
@@ -115,13 +115,13 @@ class AutolandTests(unittest.TestCase):
         self.assertEqual(res, "skip")
         self.assertEqual(fake.writes, [])
         # A human account named like the App is not the App.
-        self.assertEqual(run(routes(pr(user={"login": "cgl-agent-builder[bot]", "type": "User"}), [ok_run], [ai_ok]))[2], "skip")
+        self.assertEqual(run(routes(pr(user={"login": "agentops-builder[bot]", "type": "User"}), [ok_run], [ai_ok]))[2], "skip")
         self.assertEqual(run(routes(pr(base={"ref": "release", "repo": {"default_branch": "main"}}), [ok_run], [ai_ok]))[2], "skip")
 
     def test_configured_user_author_is_handled(self):
         user_pr = pr(user={"login": "boss", "type": "User"})
         self.assertEqual(run(routes(user_pr, [ok_run], [risk_ok]))[2], "skip")
-        cfg = {"AGENTOPS_AUTHORS": "cgl-agent-builder[bot] boss"}
+        cfg = {"AGENTOPS_AUTHORS": "agentops-builder[bot] boss"}
         self.assertTrue(run(routes(user_pr, [ok_run], [risk_ok]), cfg)[2].startswith("merged"))
         bot_named_boss = pr(user={"login": "boss", "type": "Bot"})
         self.assertEqual(run(routes(bot_named_boss, [ok_run], [risk_ok]), cfg)[2], "skip")
@@ -150,7 +150,7 @@ class AutolandTests(unittest.TestCase):
         self.assertEqual(t("Bump x from 1.0.0 to 1.0.1"), "unknown")
 
     def test_dependabot_minor_merges_without_review_major_escalates(self):
-        cfg = {"AGENTOPS_AUTHORS": "cgl-agent-builder[bot] dependabot[bot]"}
+        cfg = {"AGENTOPS_AUTHORS": "agentops-builder[bot] dependabot[bot]"}
         def dep_commit(subject, semver, verified=True, author="dependabot[bot]"):
             body = f"{subject}\n\n---\nupdated-dependencies:\n- dependency-name: x\n  update-type: version-update:{semver}\n"
             return [{"author": {"login": author}, "commit": {"message": body, "verification": {"verified": verified}}}]
@@ -193,7 +193,7 @@ class AutolandTests(unittest.TestCase):
 
         def check(minutes, head=SHA, policy=None, runs=None):
             state.update(ai_head=head, ai_since=al.iso(al.now() - al.timedelta(minutes=minutes)))
-            comment = {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+            comment = {"id": 9, "user": {"login": "agentops-coordinator[bot]", "type": "Bot"},
                        "body": f"{al.STATE_MARK}{json.dumps(state)} -->"}
             return run(routes(pr(), runs or [ok_run], [risk_ok], comments=[comment], policy=policy))[2]
 
@@ -227,7 +227,7 @@ class AutolandTests(unittest.TestCase):
         _, fake, result = run(routes(pr(), [ok_run], [risk_ok], comments=[]))
         self.assertEqual(result, "wait")
         body = next(data["body"] for _, path, data in fake.writes if path.endswith("/comments"))
-        state = {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}, "body": body}
+        state = {"id": 9, "user": {"login": "agentops-coordinator[bot]", "type": "Bot"}, "body": body}
         policy = {"autoland": {"merge_deploys": True}}
         _, fake, result = run(routes(pr(), [ok_run], [risk_ok], policy=policy,
                                      comments=[state, receipt(True, "- **[HIGH]** issue")]))
@@ -262,7 +262,7 @@ class AutolandTests(unittest.TestCase):
 
     def test_forged_state_comment_is_ignored(self):
         st = {"waiting_head": SHA, "waiting_since": "2000-01-01T00:00:00Z"}
-        forged = {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "User"},
+        forged = {"id": 9, "user": {"login": "agentops-coordinator[bot]", "type": "User"},
                   "body": f"{al.STATE_MARK}{json.dumps(st)} -->\nx"}
         self.assertEqual(run(routes(pr(), [ok_run], [risk_ok], comments=[forged]))[2], "wait")
 
@@ -287,7 +287,7 @@ class AutolandTests(unittest.TestCase):
 
     def test_receipt_from_non_reviewer_is_ignored_and_review_is_required(self):
         body = '<!-- ai-review-receipt:v1 {"review":{"commit_sha":"%s","status":"completed","unresolved_findings":false}} -->' % SHA
-        fake_receipt = receipt(user={"login": "cgl-agent-builder[bot]", "type": "Bot"})
+        fake_receipt = receipt(user={"login": "agentops-builder[bot]", "type": "Bot"})
         self.assertEqual(run(routes(pr(), [ok_run], [risk_ok], comments=[fake_receipt]))[2], "wait")
         squatter = receipt(user={"login": "evil-reviewer[bot]", "type": "Bot"})
         self.assertEqual(run(routes(pr(), [ok_run], [risk_ok], comments=[squatter]))[2], "wait")
@@ -295,7 +295,7 @@ class AutolandTests(unittest.TestCase):
 
     def test_waiting_escalates_after_max_hours(self):
         st = {"waiting_head": SHA, "waiting_since": "2000-01-01T00:00:00Z"}
-        comment = {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+        comment = {"id": 9, "user": {"login": "agentops-coordinator[bot]", "type": "Bot"},
                    "body": f"{al.STATE_MARK}{json.dumps(st)} -->\nx"}
         res = run(routes(pr(), [ok_run], [risk_ok], comments=[comment], policy={"ai_review": "required"}))[2]
         self.assertIn("waiting too long", res)
@@ -325,7 +325,7 @@ class AutolandTests(unittest.TestCase):
         fp = probe["history"][-1]["fp"]
         for h in hist:
             h["fp"] = fp
-        state_comment = {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+        state_comment = {"id": 9, "user": {"login": "agentops-coordinator[bot]", "type": "Bot"},
                          "body": f"{al.STATE_MARK}{json.dumps(st)} -->\nx"}
         _, fake3, res3 = run(routes(pr(), [bad_run], [ai_ok], comments=[state_comment]))
         self.assertIn("needs human", res3)
@@ -469,7 +469,7 @@ class AutolandTests(unittest.TestCase):
 
     def _ops(self, labels, policy, user=None, ci=True, fresh=None, statuses=None, body=""):
         issue = {"number": 5, "state": "open", "labels": [{"name": x} for x in labels], "body": body,
-                 "user": user or {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+                 "user": user or {"login": "agentops-builder[bot]", "type": "Bot"},
                  "repository_url": f"https://api.github.com/repos/{REPO}"}
         fake = Fake({f"/repos/{REPO}": {"default_branch": "main"},
                      f"/repos/{REPO}/contents/.github/governance/policy.json": b64(policy),
@@ -513,7 +513,7 @@ class AutolandTests(unittest.TestCase):
 
     def test_ops_request_rechecks_the_live_issue(self):
         pol = {"autoland": {"ops_dispatch": ["guard.yml"]}}
-        live = {"number": 5, "state": "open", "labels": [], "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"}}
+        live = {"number": 5, "state": "open", "labels": [], "user": {"login": "agentops-builder[bot]", "type": "Bot"}}
         _res, fake, ci = self._ops(["agentops:run/guard.yml"], pol, fresh=live)
         self.assertEqual((ci.writes, [w for w in fake.writes if w[0] != "GET"]), ([], []))
         _res, fake, ci = self._ops(["agentops:run/guard.yml"], pol, fresh={**live, "state": "closed"})
@@ -536,7 +536,7 @@ class AutolandTests(unittest.TestCase):
 
     def test_ops_request_ignores_other_authors_and_missing_ci(self):
         pol = {"autoland": {"ops_dispatch": ["guard.yml"]}}
-        res, fake, ci = self._ops(["agentops:run/guard.yml"], pol, user={"login": "cgl-agent-builder[bot]", "type": "User"})
+        res, fake, ci = self._ops(["agentops:run/guard.yml"], pol, user={"login": "agentops-builder[bot]", "type": "User"})
         self.assertEqual((res[-1], fake.writes, ci.writes), ("skip", [], []))
         res, fake, _ = self._ops(["agentops:run/guard.yml"], pol, ci=False)
         self.assertNotIn(("PATCH", f"/repos/{REPO}/issues/5", {"state": "closed", "state_reason": "completed"}), fake.writes)
@@ -602,7 +602,7 @@ class AutolandTests(unittest.TestCase):
 
     def test_empty_coordinator_login_env_falls_back_to_default(self):
         st = {"waiting_head": SHA, "waiting_since": "2000-01-01T00:00:00Z"}
-        comment = {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+        comment = {"id": 9, "user": {"login": "agentops-coordinator[bot]", "type": "Bot"},
                    "body": f"{al.STATE_MARK}{json.dumps(st)} -->\nx"}
         res = run(routes(pr(), [ok_run], [risk_ok], comments=[comment], policy={"ai_review": "required"}),
                   {"AGENTOPS_COORDINATOR_LOGIN": ""})[2]
@@ -629,7 +629,7 @@ class AutolandTests(unittest.TestCase):
     def test_owner_approved_timeline_verification_rejects_bots_and_stale_commits(self):
         bot_tl = {f"/repos/{REPO}/issues/1/timeline": [
             {"event": "committed", "sha": SHA},
-            {"event": "labeled", "label": {"name": "owner-approved"}, "actor": {"login": "cgl-agent-builder[bot]", "type": "Bot"}},
+            {"event": "labeled", "label": {"name": "owner-approved"}, "actor": {"login": "agentops-builder[bot]", "type": "Bot"}},
         ]}
         self.assertIn("deploys", run(routes(pr(labels=[{"name": "owner-approved"}]), [ok_run], [ai_ok, risk_ok],
                                             policy={"autoland": {"merge_deploys": True}}, extra=bot_tl))[2])
@@ -686,7 +686,7 @@ class AutolandTests(unittest.TestCase):
         replay_tl = {f"/repos/{REPO}/issues/1/timeline": [
             {"id": 10, "event": "labeled", "label": {"name": "owner-approved"}, "actor": {"login": "boss", "type": "User"}},
             {"id": 11, "event": "unlabeled", "label": {"name": "owner-approved"}, "actor": {"login": "boss", "type": "User"}},
-            {"id": 12, "event": "labeled", "label": {"name": "owner-approved"}, "actor": {"login": "cgl-agent-builder[bot]", "type": "Bot"}},
+            {"id": 12, "event": "labeled", "label": {"name": "owner-approved"}, "actor": {"login": "agentops-builder[bot]", "type": "Bot"}},
         ]}
         self.assertIn("deploys", run(routes(pr(labels=[{"name": "owner-approved"}]), [ok_run], [ai_ok, risk_ok, owner_clear],
                                             policy={"autoland": {"merge_deploys": True}}, extra=replay_tl))[2])
@@ -993,7 +993,7 @@ class AutolandTests(unittest.TestCase):
         ci2 = Fake({})
         hygiene_fail_2 = dict(hygiene_fail, id=56)
         r2 = routes(pr(), [ok_run, hygiene_fail, hygiene_fail_2], [ai_ok, risk_ok],
-                    comments=[receipt(), {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}, "body": state_body}])
+                    comments=[receipt(), {"id": 9, "user": {"login": "agentops-coordinator[bot]", "type": "Bot"}, "body": state_body}])
         fake2 = Fake(r2)
         fake2.call = (lambda orig: lambda m, p, body=None, accept=None: (200, "AssertionError: hygiene check failed")
                       if p.endswith("/logs") else orig(m, p, body, accept))(fake2.call)
@@ -1023,7 +1023,7 @@ class AutolandTests(unittest.TestCase):
         self.assertIn(("POST", f"/repos/{REPO}/actions/jobs/77777/rerun", None), ci3.writes)
 
     def test_behind_dependabot_requests_rebase_once_instead_of_update_branch(self):
-        cfg = {"AGENTOPS_AUTHORS": "cgl-agent-builder[bot] dependabot[bot]"}
+        cfg = {"AGENTOPS_AUTHORS": "agentops-builder[bot] dependabot[bot]"}
         dep_pr = pr(
             user={"login": "dependabot[bot]", "type": "Bot"},
             mergeable_state="behind",
@@ -1042,7 +1042,7 @@ class AutolandTests(unittest.TestCase):
         _, fake2, res2 = run(
             routes(
                 dep_pr, [ok_run], [risk_ok],
-                comments=[{"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}, "body": state_body}],
+                comments=[{"id": 9, "user": {"login": "agentops-coordinator[bot]", "type": "Bot"}, "body": state_body}],
             ),
             cfg,
         )
@@ -1093,7 +1093,7 @@ class AutolandTests(unittest.TestCase):
         self.assertEqual(fake_human.writes, [])
 
     def test_blocked_polluted_dependabot_pr_auto_requests_rebase_and_clears_needs_fix(self):
-        cfg = {"AGENTOPS_AUTHORS": "cgl-agent-builder[bot] dependabot[bot]"}
+        cfg = {"AGENTOPS_AUTHORS": "agentops-builder[bot] dependabot[bot]"}
         dep_pr = pr(
             user={"login": "dependabot[bot]", "type": "Bot"},
             mergeable_state="blocked",
@@ -1102,7 +1102,7 @@ class AutolandTests(unittest.TestCase):
         )
         polluted_commits = [
             {"author": {"login": "dependabot[bot]"}, "commit": {"message": "chore: bump vite", "verification": {"verified": True}}},
-            {"author": {"login": "cgl-agent-coordinator[bot]"}, "commit": {"message": "Merge branch 'main' into dependabot/npm/vite", "verification": {"verified": True}}},
+            {"author": {"login": "agentops-coordinator[bot]"}, "commit": {"message": "Merge branch 'main' into dependabot/npm/vite", "verification": {"verified": True}}},
         ]
         r = routes(dep_pr, [ok_run], [risk_ok], comments=[], extra={f"/repos/{REPO}/pulls/1/commits": polluted_commits})
         _, fake, res = run(r, cfg)
@@ -1119,7 +1119,7 @@ class AutolandTests(unittest.TestCase):
         self.assertFalse(any(w[2] == {"body": "@dependabot rebase"} for w in fake_owner.writes))
 
     def test_dependabot_needs_fix_never_applies_agent_needs_fix_label(self):
-        cfg = {"AGENTOPS_AUTHORS": "cgl-agent-builder[bot] dependabot[bot]"}
+        cfg = {"AGENTOPS_AUTHORS": "agentops-builder[bot] dependabot[bot]"}
         dep_pr = pr(
             user={"login": "dependabot[bot]", "type": "Bot"},
             mergeable_state="blocked",
@@ -1306,7 +1306,7 @@ class AutolandTests(unittest.TestCase):
             head={"sha": merge_sha, "ref": "feat/x", "repo": {"full_name": REPO}},
             labels=[{"name": "owner-approved"}],
         )
-        carry_comment = {"id": 500, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}, "body": state_comments[0]}
+        carry_comment = {"id": 500, "user": {"login": "agentops-coordinator[bot]", "type": "Bot"}, "body": state_comments[0]}
         merge_receipt = {
             "id": 78, "user": REVIEWER,
             "body": f'<!-- ai-review-receipt:v1 {{"review":{{"commit_sha":"{merge_sha}","status":"completed","unresolved_findings":false}}}} -->\ncarry-forward',
@@ -1337,7 +1337,7 @@ class AutolandTests(unittest.TestCase):
         self.assertIn("needs human", run(r_drift)[2])
 
         # Negative 2: If an unverified/non-web-flow commit or extra commit was pushed, fail closed.
-        bad_commit = dict(clean_merge_commit, committer={"login": "cgl-agent-builder[bot]"})
+        bad_commit = dict(clean_merge_commit, committer={"login": "agentops-builder[bot]"})
         r_committer = dict(r2, **{f"/repos/{REPO}/commits/{merge_sha}": bad_commit})
         self.assertIn("needs human", run(r_committer)[2])
 
@@ -1516,7 +1516,7 @@ class AutolandTests(unittest.TestCase):
         self.assertEqual(len(sent), 1)
         self.assertNotIn("X-AgentOps-Signature-256", sent[0])
         saved_body = next(b["body"] for m, p, b in gh.writes if m == "POST" and p.endswith("/comments"))
-        comment = {"id": 99, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}, "body": saved_body}
+        comment = {"id": 99, "user": {"login": "agentops-coordinator[bot]", "type": "Bot"}, "body": saved_body}
         cid, loaded_st = c_unsigned.state(gh, REPO, 1, comments=[comment])
         self.assertEqual(cid, 99)
         self.assertEqual(loaded_st["notified_fix"]["head"], SHA[:12])

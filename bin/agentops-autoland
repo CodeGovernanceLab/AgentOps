@@ -314,7 +314,12 @@ class GitHub:
 
 def mint(role: str, owner: str) -> str | None:
     p = subprocess.run([str(HERE / "agentops-token"), role, owner], capture_output=True, text=True)
-    return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else None
+    if p.returncode == 0 and p.stdout.strip():
+        return p.stdout.strip()
+    err = (p.stderr or "").strip().splitlines()
+    if err:
+        print(f"mint({role}, {owner}) failed (rc={p.returncode}): {err[0][:200]}", file=sys.stderr)
+    return None
 
 
 class Coordinator:
@@ -328,8 +333,8 @@ class Coordinator:
         except ValueError:
             self.fix_callback_timeout = 5.0
         self.owners = cfg.get("AGENTOPS_OWNERS", "").split()
-        self.builder = norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN") or "cgl-agent-builder")
-        self.coordinator = norm_login(cfg.get("AGENTOPS_COORDINATOR_LOGIN") or "cgl-agent-coordinator")
+        self.builder = norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN") or "agentops-builder")
+        self.coordinator = norm_login(cfg.get("AGENTOPS_COORDINATOR_LOGIN") or "agentops-coordinator")
         self.owner_login = (cfg.get("AGENTOPS_OWNER_LOGIN") or "").strip()
         # PR authors Autoland acts for: "<app>[bot]" entries must be App bots, others user accounts.
         self.authors = (cfg.get("AGENTOPS_AUTHORS") or "").split() or [f"{self.builder}[bot]"]

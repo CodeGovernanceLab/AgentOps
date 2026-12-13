@@ -81,8 +81,8 @@ def main(argv):
     cfg = al.load_config()
     me = cfg.get("AGENTOPS_AGENT", "")
     owners = cfg.get("AGENTOPS_OWNERS", "").split()
-    builder = al.norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN", "cgl-agent-builder"))
-    coordinator = al.norm_login(cfg.get("AGENTOPS_COORDINATOR_LOGIN", "cgl-agent-coordinator"))
+    builder = al.norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN", "agentops-builder"))
+    coordinator = al.norm_login(cfg.get("AGENTOPS_COORDINATOR_LOGIN", "agentops-coordinator"))
     if not me:
         raise SystemExit("set AGENTOPS_AGENT (for example cursor@laptop) in the config")
 

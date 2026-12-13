@@ -217,8 +217,8 @@ class FixWorker:
         self.run_cmd = run_cmd
         self.me = (cfg.get("AGENTOPS_AGENT") or "").strip()
         self.owners = (cfg.get("AGENTOPS_OWNERS") or "").split()
-        self.builder = al.norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN") or "cgl-agent-builder")
-        self.coordinator = al.norm_login(cfg.get("AGENTOPS_COORDINATOR_LOGIN") or "cgl-agent-coordinator")
+        self.builder = al.norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN") or "agentops-builder")
+        self.coordinator = al.norm_login(cfg.get("AGENTOPS_COORDINATOR_LOGIN") or "agentops-coordinator")
         self.authors = (cfg.get("AGENTOPS_AUTHORS") or "").split() or [f"{self.builder}[bot]"]
         self.reviewers = {al.norm_login(r) for r in (cfg.get("AGENTOPS_REVIEWER_LOGINS") or "").split() if r.strip()}
         self.runner = (cfg.get("AGENTOPS_FIX_RUNNER") or "").strip()

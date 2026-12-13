@@ -19,16 +19,16 @@ def comment(login, body):
 
 
 def state(lease):
-    return comment("cgl-agent-coordinator[bot]", f"{al.STATE_MARK}{json.dumps({'lease_until': lease})} -->\nx")
+    return comment("agentops-coordinator[bot]", f"{al.STATE_MARK}{json.dumps({'lease_until': lease})} -->\nx")
 
 
 def claim(agent, until):
-    return comment("cgl-agent-builder[bot]", f"{tasks.CLAIM_MARK}{json.dumps({'agent': agent, 'until': until})} -->\nx")
+    return comment("agentops-builder[bot]", f"{tasks.CLAIM_MARK}{json.dumps({'agent': agent, 'until': until})} -->\nx")
 
 
 FUTURE = al.iso(al.now() + timedelta(hours=2))
 PAST = al.iso(al.now() - timedelta(hours=2))
-B, C = "cgl-agent-builder", "cgl-agent-coordinator"
+B, C = "agentops-builder", "agentops-coordinator"
 
 
 class TaskTests(unittest.TestCase):
@@ -48,7 +48,7 @@ class TaskTests(unittest.TestCase):
 
     def test_claims_by_non_builder_accounts_are_ignored(self):
         item = {"body": "Agent: cursor@laptop"}
-        fake = {"user": {"login": "cgl-agent-builder[bot]", "type": "User"},
+        fake = {"user": {"login": "agentops-builder[bot]", "type": "User"},
                 "body": f"{tasks.CLAIM_MARK}{json.dumps({'agent': 'evil@x', 'until': FUTURE})} -->"}
         self.assertEqual(tasks.classify("dsh@mini", item, [state(PAST), fake], B, C)[0], "claimable")
 

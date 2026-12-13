@@ -47,7 +47,7 @@ class FakeGitHub:
             if self.claim_status == 201:
                 self.extra_comments.append({
                     "id": self.claim_id,
-                    "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+                    "user": {"login": "agentops-builder[bot]", "type": "Bot"},
                     "body": body["body"],
                 })
                 return 201, {"id": self.claim_id}
@@ -116,18 +116,18 @@ class FixWorkerTests(unittest.TestCase):
             "body": f'<!-- ai-review-receipt:v1 {{"review":{{"commit_sha":"{SHA1}"}}}} -->\n- [MEDIUM] bug in parser',
         }
         autoland = {
-            "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+            "user": {"login": "agentops-coordinator[bot]", "type": "Bot"},
             "body": '<!-- agentops-state {"last_head":"aaa"} -->\n**Autoland:** needs fix',
         }
         # Empty reviewer list must fail closed (never trust spoofed comments).
-        al_c, rev_c = fw.extract_review_context([spoofed, autoland], "cgl-agent-coordinator", set(), head_sha=SHA1)
+        al_c, rev_c = fw.extract_review_context([spoofed, autoland], "agentops-coordinator", set(), head_sha=SHA1)
         self.assertIn("needs fix", al_c)
         self.assertEqual(rev_c, "")
 
         # Configured reviewer list ignores spoofed user and mismatched commit SHA, accepts matching trusted bot.
         al_c2, rev_c2 = fw.extract_review_context(
             [trusted, trusted_wrong_sha, spoofed, autoland],
-            "cgl-agent-coordinator",
+            "agentops-coordinator",
             {"cgl-ai-reviewer[bot]"},
             head_sha=SHA1,
         )
@@ -140,7 +140,7 @@ class FixWorkerTests(unittest.TestCase):
         # Same-head earlier claim beats our claim and our losing comment is deleted.
         earlier_same_head = {
             "id": 100,
-            "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+            "user": {"login": "agentops-builder[bot]", "type": "Bot"},
             "body": f'<!-- agentops-claim {{"agent":"other@host","until":"{future}","head":"{SHA1[:12]}"}} -->',
         }
         gh = FakeGitHub(
@@ -167,7 +167,7 @@ class FixWorkerTests(unittest.TestCase):
             self.assertIn("lost claim race", reason)
             self.assertTrue(any(m == "DELETE" and p.endswith("/issues/comments/200") for m, p, _ in gh.writes))
             # Deleted losing claim must not count toward head_claim_attempts.
-            count, _ = fw.head_claim_attempts(gh.pages(f"/repos/{REPO}/issues/7/comments"), "cgl-agent-builder", SHA1)
+            count, _ = fw.head_claim_attempts(gh.pages(f"/repos/{REPO}/issues/7/comments"), "agentops-builder", SHA1)
             self.assertEqual(count, 1)
 
             # Active claim on an OLD head (SHA1) must NOT make a NEW head (SHA2) lose the claim race.
@@ -222,7 +222,7 @@ class FixWorkerTests(unittest.TestCase):
         prior_claims = [
             {
                 "id": 10 + i,
-                "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+                "user": {"login": "agentops-builder[bot]", "type": "Bot"},
                 "body": f'<!-- agentops-claim {{"agent":"actions-autofix@github","until":"{expired}","head":"{SHA1[:12]}"}} -->',
             }
             for i in range(2)
@@ -289,7 +289,7 @@ class FixWorkerTests(unittest.TestCase):
 
     def test_discover_candidates_run_once_max_prs_and_runner_failure(self):
         gh = FakeGitHub({
-            f"/search/issues?q=is%3Apr%20is%3Aopen%20user%3Aacme%20author%3Aapp/cgl-agent-builder%20label%3A%22agent%3Aneeds-fix%22": {
+            f"/search/issues?q=is%3Apr%20is%3Aopen%20user%3Aacme%20author%3Aapp/agentops-builder%20label%3A%22agent%3Aneeds-fix%22": {
                 "items": [
                     {"repository_url": f"https://api.github.com/repos/{REPO}", "number": 7},
                     {"repository_url": f"https://api.github.com/repos/{REPO}", "number": 8},
