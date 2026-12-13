@@ -48,6 +48,7 @@ test("buildDecisionCardPayload keeps next-step guidance when interactive buttons
   };
   const nonInteractive = buildDecisionCardPayload(payload, "cgl-agent-coordinator", "zh", false);
   const interactive = buildDecisionCardPayload(payload, "cgl-agent-coordinator", "zh", true);
-  assert.match(nonInteractive.text, /操作说明:/);
-  assert.doesNotMatch(interactive.text, /操作说明:/);
+  assert.match(nonInteractive.text, /👉 操作：/);
+  assert.doesNotMatch(interactive.text, /👉 操作：/);
+  assert.doesNotMatch(interactive.text, /^Head:/m);
 });

@@ -1296,13 +1296,7 @@ class Coordinator:
             text,
         )
 
-    def generate_independent_brief(
-        self,
-        repo: str,
-        n: int,
-        reason: str,
-        pr_files: list[dict],
-    ) -> str:
+    def generate_independent_brief(self, repo: str, n: int, reason: str, pr_files: list[dict], ci_summary: str = "") -> str:
         """Ask an independent read-only model to summarize the actual git diff (fail-open)."""
         if self.dry:
             return ""
@@ -1328,16 +1322,16 @@ class Coordinator:
             return ""
         zh = self.telegram_locale.startswith("zh")
         sys_prompt = (
-            "你是中立代码审计员，向不看 PR 的负责人做3秒速览。只依据真实 git diff 和触发原因，不要劝说批准。"
-            "请用简体中文输出3条极短要点，用中文分号；分隔（每条不超过45字，总长不超过150字）："
-            "改动：改了什么行为；风险：触碰的敏感边界或隐患；注意：测试覆盖或回滚要点。"
+            "你是向不看代码的负责人汇报的助手。只依据真实改动、原因和 CI 状态，用极简大白话输出 3 点，用中文分号；分隔（每点不超过40字，总长不超过140字）。"
+            "严禁出现代码符号、函数名、反引号或具体文件名，直接翻译成业务或规则影响："
+            "1) 干了什么（通俗说明目的）；2) 最大风险（最坏后果及能否一键回滚）；3) 建议（结合 CI 与风险，中立给出“可以批准/先暂缓/建议关闭”及一句话理由）。"
             if zh
-            else "You are a neutral change auditor giving a 3-second brief to an owner who does not read raw diffs. "
-            "Rely ONLY on the diff and reason; never coax approval. "
-            "Reply with 3 ultra-short semicolon-separated points (<= 220 chars total): "
-            "Change: actual behavior; Risk: sensitive boundary; Note: test or rollback."
+            else "Brief a non-reading owner in plain language (no filenames, code symbols, or backticks). "
+            "Rely ONLY on the diff, reason, and CI status. Reply with 3 short semicolon-separated points (<= 220 chars total): "
+            "1) What it does in plain words; 2) Biggest risk and rollback ease; 3) Neutral recommendation (approve / hold / close + short reason)."
         )
-        user_prompt = f"Repo: {repo}#{n}\nEscalation reason: {reason}\n\nDiff excerpt:\n{diff_excerpt}"
+        ci_line = f"\nCI status: {ci_summary}" if ci_summary else ""
+        user_prompt = f"Repo: {repo}#{n}\nEscalation reason: {reason}{ci_line}\n\nDiff excerpt:\n{diff_excerpt}"
         try:
             if self.brief_fn is not None:
                 raw_text = str(self.brief_fn(sys_prompt, user_prompt) or "").strip()
@@ -1382,6 +1376,14 @@ class Coordinator:
         return picked[:5]
 
     @staticmethod
+    def _ci_brief_summary(runs: list[dict], statuses: dict) -> str:
+        if not (runs or statuses):
+            return "no CI summary attached"
+        ok = sum(1 for r in runs if r.get("conclusion") == "success") + sum(1 for c, s in statuses.items() if s.get("state") == "success" and c not in GOVERNANCE_CONTEXTS)
+        bad = sum(1 for r in runs if r.get("conclusion") in FAILED) + sum(1 for s in statuses.values() if s.get("state") in ("failure", "error"))
+        return f"{ok} passed, {bad} failed"
+
+    @staticmethod
     def format_decision_card(owner_login: str, reason: str, blockers=(), context: dict | None = None) -> str:
         header = f"@{owner_login} needs a human: {reason}."
         if not context:
@@ -1400,11 +1402,7 @@ class Coordinator:
             if all(isinstance(v, int) for v in (changed_files, additions, deletions))
             else "see PR Files tab"
         )
-        ok_runs = sum(1 for r in runs if r.get("conclusion") == "success")
-        bad_runs = sum(1 for r in runs if r.get("conclusion") in FAILED)
-        ok_st = sum(1 for c, s in statuses.items() if s.get("state") == "success" and c not in GOVERNANCE_CONTEXTS)
-        bad_st = sum(1 for c, s in statuses.items() if s.get("state") in ("failure", "error"))
-        ci_str = f"{ok_runs + ok_st} passed, {bad_runs + bad_st} failed" if (runs or statuses) else "no CI summary attached"
+        ci_str = Coordinator._ci_brief_summary(runs, statuses)
         if context.get("ai_summary"):
             ai_str = context["ai_summary"]
         elif found == []:
@@ -1474,7 +1472,8 @@ class Coordinator:
                 sens = self._pick_sensitive_files(pr_files, blockers)
                 if sens:
                     card_ctx["sensitive_files"] = sens
-                brief = self.generate_independent_brief(repo, n, reason, pr_files)
+                ci_txt = self._ci_brief_summary(card_ctx.get("runs") or [], card_ctx.get("statuses") or {})
+                brief = self.generate_independent_brief(repo, n, reason, pr_files, ci_summary=ci_txt)
                 if brief:
                     card_ctx["independent_brief"] = brief
             body = self.format_decision_card(self.owner_login, reason, blockers, context=card_ctx)

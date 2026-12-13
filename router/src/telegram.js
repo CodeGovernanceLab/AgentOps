@@ -167,65 +167,76 @@ export function parseDecisionMeta(body) {
 }
 
 export async function signCallback(secret, op, repo, pr, headSha, expSec) {
+  const head12 = String(headSha || "").slice(0, 12).toLowerCase();
   const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const msg = `${op}|${repo}|${pr}|${headSha}|${expSec}`;
+  const msg = `a2|${op}|${repo}|${pr}|${head12}|${expSec}`;
   const mac = hex(await crypto.subtle.sign("HMAC", key, enc.encode(msg))).slice(0, 16);
-  return `a1:${op}:${Number(expSec).toString(36)}:${mac}`;
+  return `a2:${op}:${Number(expSec).toString(36)}:${head12}:${mac}`;
 }
 
 export async function verifyCallback(secret, token, repo, pr, headSha, nowSec = Math.floor(Date.now() / 1000)) {
   const parts = String(token || "").split(":");
-  if (parts.length !== 4 || parts[0] !== "a1") return { ok: false, error: "bad_token" };
-  const [, op, exp36, mac] = parts;
-  if (!/^[aAcChx]$/.test(op) || !/^[0-9a-z]+$/.test(exp36) || !/^[0-9a-f]{16}$/.test(mac)) {
-    return { ok: false, error: "bad_token" };
+  if (parts[0] === "a2" && parts.length === 5) {
+    const [, op, exp36, head12, mac] = parts;
+    if (!/^[aAcChx]$/.test(op) || !/^[0-9a-z]+$/.test(exp36) || !/^[0-9a-f]{12}$/.test(head12) || !/^[0-9a-f]{16}$/.test(mac)) {
+      return { ok: false, error: "bad_token" };
+    }
+    const expSec = parseInt(exp36, 36);
+    if (!Number.isSafeInteger(expSec)) return { ok: false, error: "bad_token" };
+    const expected = await signCallback(secret, op, repo, pr, head12, expSec);
+    if (!constantTimeEqual(token, expected)) return { ok: false, error: "bad_token" };
+    if (nowSec > expSec) return { ok: false, error: "expired", op };
+    return { ok: true, op, expSec, headRef: head12 };
   }
-  const expSec = parseInt(exp36, 36);
-  if (!Number.isSafeInteger(expSec)) return { ok: false, error: "bad_token" };
-  const expected = await signCallback(secret, op, repo, pr, headSha, expSec);
-  if (!constantTimeEqual(token, expected)) return { ok: false, error: "bad_token" };
-  if (nowSec > expSec) return { ok: false, error: "expired", op };
-  return { ok: true, op, expSec };
+  if (parts[0] === "a1" && parts.length === 4 && /^[0-9a-f]{40}$/.test(String(headSha || ""))) {
+    const [, op, exp36, mac] = parts;
+    if (!/^[aAcChx]$/.test(op) || !/^[0-9a-z]+$/.test(exp36) || !/^[0-9a-f]{16}$/.test(mac)) {
+      return { ok: false, error: "bad_token" };
+    }
+    const expSec = parseInt(exp36, 36);
+    if (!Number.isSafeInteger(expSec)) return { ok: false, error: "bad_token" };
+    const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const legacyMac = hex(await crypto.subtle.sign("HMAC", key, enc.encode(`${op}|${repo}|${pr}|${headSha}|${expSec}`))).slice(0, 16);
+    if (!constantTimeEqual(mac, legacyMac)) return { ok: false, error: "bad_token" };
+    if (nowSec > expSec) return { ok: false, error: "expired", op };
+    return { ok: true, op, expSec, headRef: headSha };
+  }
+  return { ok: false, error: "bad_token" };
 }
 
-function formatBriefLines(brief, label) {
-  const parts = String(brief || "").split(/[;；]+/).map((s) => s.trim()).filter(Boolean);
-  if (parts.length >= 2) return parts.slice(0, 3).map((p) => `• ${clip(p, 120)}`);
-  return [`${label}: ${clip(brief, 220)}`];
+function cleanBriefPart(text) {
+  return String(text || "")
+    .replace(/`/g, "")
+    .replace(/^(?:\d+[)）.、]\s*)?(?:干了什么|行为变更|改动|主要改动|最大风险|敏感边界|风险|建议|建议操作|测试\/回滚|注意|What it does|Change|Biggest risk|Risk|Recommendation|Note)\s*[:：]\s*/i, "")
+    .trim();
 }
 
-function formatSensitiveFiles(raw, locale) {
-  const items = String(raw || "").replace(/`/g, "").split(",").map((s) => s.trim()).filter(Boolean);
-  if (!items.length) return "";
-  if (items.length <= 2) return items.join(locale === "zh" ? "、" : ", ");
-  return locale === "zh"
-    ? `${items.slice(0, 2).join("、")} 等 ${items.length} 个`
-    : `${items.slice(0, 2).join(", ")} (+${items.length - 2} more)`;
+function formatBriefSections(brief, locale) {
+  const parts = String(brief || "").split(/[;；]+/).map(cleanBriefPart).filter(Boolean);
+  const headers = locale === "zh"
+    ? ["📌 干了什么", "⚠️ 最大风险", "💡 建议"]
+    : ["📌 What it does", "⚠️ Biggest risk", "💡 Recommendation"];
+  if (parts.length >= 2) {
+    return parts.slice(0, 3).map((p, i) => `${headers[i]}\n${clip(p, 140)}`);
+  }
+  return [`${headers[0]}\n${clip(cleanBriefPart(brief), 220)}`];
 }
 
-function formatStatusLine(ci, scope, ai, locale) {
+function formatCheckupLine(ci, scope, locale) {
   const bits = [];
   if (ci) {
     if (locale === "zh") {
       const m = ci.match(/(\d+)\s*passed,\s*(\d+)\s*failed/i);
-      bits.push(m ? (Number(m[2]) > 0 ? `CI ${m[1]}过/${m[2]}挂` : `CI ${m[1]}过`) : `CI ${ci}`);
+      bits.push(m ? (Number(m[2]) > 0 ? `CI ${m[1]}过/${m[2]}挂` : `CI ${m[1]}过`) : /no CI/i.test(ci) ? "无 CI 记录" : `CI ${ci}`);
     } else {
       bits.push(`CI ${ci}`);
     }
   }
   if (scope) {
-    bits.push(locale === "zh" ? scope.replace(/\s*file\(s\)/i, "文件") : scope);
-  }
-  if (ai) {
-    if (locale === "zh") {
-      const shortAi = /^clean/i.test(ai) ? "AI审查通过" : /等待回执|waiting/i.test(ai) ? "AI待回执" : /无回执|none/i.test(ai) ? "AI无回执" : clip(ai, 24);
-      bits.push(shortAi);
-    } else {
-      bits.push(`AI ${clip(ai, 32)}`);
-    }
+    bits.push(locale === "zh" ? `改 ${scope.replace(/\s*file\(s\)/i, " 个文件")}` : scope);
   }
   if (!bits.length) return "";
-  return `${locale === "zh" ? "状态" : "Status"}: ${bits.join(" · ")}`;
+  return `${locale === "zh" ? "📎 体检：" : "📎 Checks: "}${bits.join(" · ")}`;
 }
 
 export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGIN, localeRaw = "en", interactive = false) {
@@ -242,33 +253,34 @@ export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINAT
   const reason = head[1];
   const mappedReason = pick(REASON_MAP, reason, locale, t.fallbackReason);
   const action = cardField(body, "Action / rollback");
-  const kind = issue.pull_request ? "PR" : "Issue";
   const repo = p.repository.full_name;
+  const shortRepo = repo.split("/").pop() || repo;
   const meta = parseDecisionMeta(body);
   const canApprove = /Add `owner-approved`/i.test(action);
-  const lines = [
-    `🔴 ${t.needOwner} · ${repo}#${issue.number}`,
-    `${kind}: ${clip(issue.title || "-", 120)}`,
-    `${t.reason}: ${mappedReason}${mappedReason === t.fallbackReason ? ` (${clip(reason, 120)})` : ""}`,
-  ];
   const indepBrief = cardField(body, "Independent diff brief");
   const authorNote = cardField(body, "Author note") || cardField(body, "Decision summary");
-  const sensitive = formatSensitiveFiles(cardField(body, "Sensitive files"), locale);
-  const statusLine = formatStatusLine(cardField(body, "CI checks"), cardField(body, "Diff scope"), cardField(body, "AI review"), locale);
+  const checkup = formatCheckupLine(cardField(body, "CI checks"), cardField(body, "Diff scope"), locale);
+  const blocks = [
+    [
+      `🔴 ${t.needOwner} · ${shortRepo} #${issue.number}`,
+      `${locale === "zh" ? "原因：" : "Why: "}${mappedReason}${mappedReason === t.fallbackReason ? ` (${clip(reason, 120)})` : ""}`,
+    ].join("\n"),
+  ];
   if (indepBrief) {
-    lines.push(...formatBriefLines(indepBrief, t.brief));
-  } else if (authorNote) {
-    lines.push(`${t.authorNote}: ${clip(authorNote, 180)}`);
+    blocks.push(...formatBriefSections(indepBrief, locale));
+  } else {
+    const summary = authorNote ? cleanBriefPart(authorNote) : clip(issue.title || "-", 120);
+    blocks.push(`${locale === "zh" ? "📌 干了什么" : "📌 Summary"}\n${clip(summary, 180)}`);
   }
-  if (statusLine) lines.push(statusLine);
-  if (sensitive) lines.push(`${t.sensitive}: ${sensitive}`);
+  const footer = [];
+  if (checkup) footer.push(checkup);
   if (!interactive || !canApprove || !meta) {
-    lines.push(`${t.nextStep}: ${pick(ACTION_MAP, action, locale, t.fallbackAction)}`);
+    footer.push(`${locale === "zh" ? "👉 操作：" : "👉 Next: "}${pick(ACTION_MAP, action, locale, t.fallbackAction)}`);
   }
-  if (issue.html_url) lines.push(issue.html_url);
-  if (meta?.head_sha) lines.push(`${t.head}: ${meta.head_sha}`);
+  if (issue.html_url) footer.push(`🔗 ${issue.html_url}`);
+  if (footer.length) blocks.push(footer.join("\n"));
   return {
-    text: lines.join("\n"),
+    text: blocks.join("\n\n"),
     meta: meta || null,
     url: issue.html_url || "",
     canApprove,
@@ -310,24 +322,28 @@ export function formatWorkflowAlert(repo, run, localeRaw = "en") {
 
 function parseMessageTarget(text) {
   const raw = String(text || "");
+  const urlPr = raw.match(/https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)/);
   const ref = raw.match(/·\s*([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)/);
+  const repo = urlPr ? urlPr[1] : ref?.[1];
+  const pr = urlPr ? Number(urlPr[2]) : ref ? Number(ref[2]) : 0;
+  if (!repo || !pr) return null;
   const head = raw.match(/^Head:\s*([0-9a-f]{40})$/m);
-  if (!ref || !head) return null;
   const urlMatch = raw.match(/https:\/\/github\.com\/[^\s]+/);
   const deploy = /deploy|部署|治理核心|coordinator/i.test(raw);
   return {
-    repo: ref[1],
-    pr: Number(ref[2]),
-    headSha: head[1],
-    url: urlMatch ? urlMatch[0] : `https://github.com/${ref[1]}/pull/${ref[2]}`,
+    repo,
+    pr,
+    headSha: head ? head[1] : "",
+    url: urlMatch ? urlMatch[0] : `https://github.com/${repo}/pull/${pr}`,
     deploy,
-    canApprove: !/must merge manually|手工合并/i.test(raw),
+    canApprove: !/must merge manually|手工合并|多轮修复没有进展|no progress|阻塞原因|Review blockers/i.test(raw),
   };
 }
 
 function stripConfirmBanner(text) {
-  const idx = String(text || "").indexOf("\n\n⚠️ ");
-  return idx >= 0 ? text.slice(0, idx) : String(text || "");
+  const raw = String(text || "");
+  const m = raw.match(/\n\n⚠️ (?:请二次确认|Confirm )/);
+  return m ? raw.slice(0, m.index) : raw;
 }
 
 async function tgApi(fetchImpl, token, method, body) {
@@ -439,8 +455,13 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
     return new Response("ok\n", { status: 200 });
   }
 
-  const { repo, pr, headSha, url, deploy } = target;
-  const shortSha = headSha.slice(0, 7);
+  const { repo, pr, url, deploy } = target;
+  const headRef = verified.headRef || target.headSha;
+  if (!headRef) {
+    await answer(t.errBadToken, true);
+    return new Response("ok\n", { status: 200 });
+  }
+  const shortSha = headRef.slice(0, 7);
   const ref = `${repo}#${pr}`;
 
   // Step 1 -> Step 2 confirmation view (原地刷新，5 分钟过期，强绑定 head_sha).
@@ -460,9 +481,9 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
         [
           {
             text: isApprove ? t.btnConfirmApprove(shortSha) : t.btnConfirmClose(shortSha),
-            callback_data: await signCallback(secret, confirmOp, repo, pr, headSha, confirmExp),
+            callback_data: await signCallback(secret, confirmOp, repo, pr, headRef, confirmExp),
           },
-          { text: t.btnCancel, callback_data: await signCallback(secret, "x", repo, pr, headSha, confirmExp) },
+          { text: t.btnCancel, callback_data: await signCallback(secret, "x", repo, pr, headRef, confirmExp) },
         ],
         ...(url ? [[{ text: t.btnDiff, url: `${url}/files` }]] : []),
       ],
@@ -475,7 +496,7 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
   // Cancel confirmation -> restore initial card and buttons.
   if (verified.op === "x") {
     const kb = await buildInitialKeyboard(
-      { isPr: true, meta: { repo, pr, head_sha: headSha }, url, canApprove: target.canApprove, locale },
+      { isPr: true, meta: { repo, pr, head_sha: headRef }, url, canApprove: target.canApprove, locale },
       secret,
       nowSec,
     );
@@ -501,8 +522,9 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
     await answer(t.errNotOpen(live.data.state), true);
     return new Response("ok\n", { status: 200 });
   }
-  const liveHead = String(live.data.head?.sha || "");
-  if (liveHead !== headSha) {
+  const liveHead = String(live.data.head?.sha || "").toLowerCase();
+  const matchesHead = headRef.length === 40 ? liveHead === headRef.toLowerCase() : liveHead.startsWith(headRef.toLowerCase());
+  if (!matchesHead) {
     const errText = t.errHeadChanged(liveHead.slice(0, 7) || "unknown");
     await edit(`${baseText}\n\n⚠️ ${errText}`, { inline_keyboard: [] });
     await answer(errText, true);
