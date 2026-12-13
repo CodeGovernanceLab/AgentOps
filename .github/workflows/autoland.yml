@@ -22,7 +22,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: autoland-${{ github.event.client_payload.repo || inputs.repo || 'reconcile' }}
+  group: autoland-${{ github.event.client_payload.repo || inputs.repo || 'reconcile' }}-${{ github.event.client_payload.ref || inputs.ref || 'all' }}
   cancel-in-progress: false
 
 jobs:

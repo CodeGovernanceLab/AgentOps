@@ -1,5 +1,11 @@
 {
   "description": "sha256 of reviewed governance/merge_gate.py versions the Coordinator may execute. Add a hash only for a version merged through review in CodeGovernanceLab/PrGovernance or by the owner, and record where it came from in provenance.",
+  "canonical_gate": {
+    "repo": "CodeGovernanceLab/PrGovernance",
+    "path": "local/merge_gate.py",
+    "ref": "a91167d933b57e7de8dd4d5093ccecb957f4cbda",
+    "sha256": "5f1125c30bc1bbbefd73b85f9a88fb864ce182624a5a0878a064f8fbfef7a960"
+  },
   "provenance": {
     "03b27b0ee4d0859467dc153e76dbcf52619061f5012ce3da9931e7d2e25d93ed": "PrGovernance local/merge_gate.py at 40dd7ce6 (PR #62, reviewed); also two private copies",
     "59d77f7c8cbb7df93b62cff7c0782d31624c85425f42395e663e3b1ad02c62cf": "PrGovernance local/merge_gate.py at 87a17098 (PR #86, unified multi-provider AI reviewer support)",
