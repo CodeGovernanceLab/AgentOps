@@ -52,3 +52,34 @@ test("buildDecisionCardPayload keeps next-step guidance when interactive buttons
   assert.doesNotMatch(interactive.text, /👉 操作：/);
   assert.doesNotMatch(interactive.text, /^Head:/m);
 });
+
+test("buildDecisionCardPayload translates private gate missing, strips numbering, and simplifies CI wording", () => {
+  const headSha = "c".repeat(40);
+  const payload = {
+    action: "created",
+    repository: { full_name: "OrgAlpha/RepoOne" },
+    issue: { number: 9, title: "ci: scope", pull_request: {}, html_url: "https://github.com/OrgAlpha/RepoOne/pull/9" },
+    comment: {
+      user: { login: "cgl-agent-coordinator[bot]", type: "Bot" },
+      body: [
+        "@boss needs a human: private gate missing.",
+        "",
+        "- **Independent diff brief**: 1) 给仓库加一条防呆检查；2) 正常混合提交可能被误拦；3) 无法直接批准，建议关闭",
+        "- **Diff scope**: 2 file(s) (+180/-0)",
+        "- **CI checks**: 429 passed, 0 failed",
+        "- **Action / rollback**: Review blockers below and push fix or comment guidance.",
+        "",
+        `<!-- agentops-decision {"deploy":false,"head_sha":"${headSha}","pr":9,"repo":"OrgAlpha/RepoOne"} -->`,
+      ].join("\n"),
+    },
+  };
+  const card = buildDecisionCardPayload(payload, "cgl-agent-coordinator", "zh", true);
+  assert.match(card.text, /原因：该仓库缺少私有自动检查配置/);
+  assert.doesNotMatch(card.text, /private gate missing/);
+  assert.match(card.text, /📌 干了什么\n给仓库加一条防呆检查/);
+  assert.match(card.text, /⚠️ 最大风险\n正常混合提交可能被误拦/);
+  assert.match(card.text, /💡 建议\n无法直接批准，建议关闭/);
+  assert.match(card.text, /📎 体检：检查全过 · 改 2 个文件/);
+  assert.doesNotMatch(card.text, /429/);
+  assert.doesNotMatch(card.text, /👉 操作：/);
+});

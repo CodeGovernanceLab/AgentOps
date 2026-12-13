@@ -215,7 +215,7 @@ test("telegramAlert: critical workflow_run failures and Autoland decision cards 
   assert.doesNotMatch(m, /\(changes owner paths/);
   assert.doesNotMatch(m, /^Head:/m);
   assert.match(m, /📌 干了什么\nTightens live risk threshold/);
-  assert.match(m, /📎 体检：CI 8过 · 改 23 个文件 \(\+10\/-6691\)/);
+  assert.match(m, /📎 体检：检查全过 · 改 23 个文件/);
   assert.match(m, /🔗 https:\/\/github.com\/o\/r\/pull\/12$/);
   const stuck = telegramAlert("issue_comment", ev({ comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" },
     body: "@boss needs a human: no progress (same failure on 3 consecutive pushes).\n\n- **Action / rollback**: Review blockers below and push fix or comment guidance." } }), OWNERS, undefined, "", "zh");
@@ -234,7 +234,7 @@ test("telegramAlert: parses the card Autoland generates, honors login and owner 
     comment: { user: { login, type: "Bot" }, body: card } });
   const m = telegramAlert("issue_comment", ev(), OWNERS, undefined, "", "zh");
   assert.match(m, /原因：改动了受保护路径/);
-  assert.match(m, /📎 体检：CI 1过 · 改 4 个文件 \(\+82\/-15\)/);
+  assert.match(m, /📎 体检：检查全过 · 改 4 个文件/);
   assert.match(m, /👉 操作：点下方按钮（二步确认）/);
   assert.match(
     telegramAlert("issue_comment", ev("agentops-coordinator[bot]"), OWNERS, "agentops-coordinator", "", "zh"),

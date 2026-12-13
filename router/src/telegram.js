@@ -20,6 +20,7 @@ const REASON_MAP = [
   [/risk-gate/i, { en: "Risk gate requires explicit owner approval", zh: "风险门禁要求你明确批准" }],
   [/no progress/i, { en: "Agent fix loop made no progress", zh: "AI 多轮修复没有进展，需要你介入" }],
   [/waiting too long/i, { en: "Timed out waiting for required checks or review", zh: "等待超时" }],
+  [/private gate missing/i, { en: "Repository is missing its private check config; cannot auto-merge", zh: "该仓库缺少私有自动检查配置，系统无法自动放行" }],
   [/Dependabot/i, { en: "Dependabot update requires owner decision", zh: "Dependabot 更新需要你决定" }],
 ];
 
@@ -207,7 +208,8 @@ export async function verifyCallback(secret, token, repo, pr, headSha, nowSec = 
 function cleanBriefPart(text) {
   return String(text || "")
     .replace(/`/g, "")
-    .replace(/^(?:\d+[)）.、]\s*)?(?:干了什么|行为变更|改动|主要改动|最大风险|敏感边界|风险|建议|建议操作|测试\/回滚|注意|What it does|Change|Biggest risk|Risk|Recommendation|Note)\s*[:：]\s*/i, "")
+    .replace(/^\d+\s*[)）.、.]\s*/, "")
+    .replace(/^(?:干了什么|行为变更|改动|主要改动|最大风险|敏感边界|风险|建议|建议操作|测试\/回滚|注意|What it does|Change|Biggest risk|Risk|Recommendation|Note)\s*[:：]\s*/i, "")
     .trim();
 }
 
@@ -227,13 +229,15 @@ function formatCheckupLine(ci, scope, locale) {
   if (ci) {
     if (locale === "zh") {
       const m = ci.match(/(\d+)\s*passed,\s*(\d+)\s*failed/i);
-      bits.push(m ? (Number(m[2]) > 0 ? `CI ${m[1]}过/${m[2]}挂` : `CI ${m[1]}过`) : /no CI/i.test(ci) ? "无 CI 记录" : `CI ${ci}`);
+      bits.push(m ? (Number(m[2]) > 0 ? `检查有 ${m[2]} 项未过` : Number(m[1]) > 0 ? "检查全过" : "暂无检查记录") : /no CI/i.test(ci) ? "暂无检查记录" : `检查：${ci}`);
     } else {
-      bits.push(`CI ${ci}`);
+      const m = ci.match(/(\d+)\s*passed,\s*(\d+)\s*failed/i);
+      bits.push(m ? (Number(m[2]) > 0 ? `${m[2]} check(s) failed` : Number(m[1]) > 0 ? "All checks passed" : "No CI checks") : ci);
     }
   }
   if (scope) {
-    bits.push(locale === "zh" ? `改 ${scope.replace(/\s*file\(s\)/i, " 个文件")}` : scope);
+    const f = scope.match(/^(\d+)\s*file\(s\)/i);
+    bits.push(locale === "zh" ? (f ? `改 ${f[1]} 个文件` : scope) : scope);
   }
   if (!bits.length) return "";
   return `${locale === "zh" ? "📎 体检：" : "📎 Checks: "}${bits.join(" · ")}`;
@@ -274,7 +278,7 @@ export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINAT
   }
   const footer = [];
   if (checkup) footer.push(checkup);
-  if (!interactive || !canApprove || !meta) {
+  if (!interactive || !meta || /must merge manually/i.test(action)) {
     footer.push(`${locale === "zh" ? "👉 操作：" : "👉 Next: "}${pick(ACTION_MAP, action, locale, t.fallbackAction)}`);
   }
   if (issue.html_url) footer.push(`🔗 ${issue.html_url}`);
@@ -336,7 +340,7 @@ function parseMessageTarget(text) {
     headSha: head ? head[1] : "",
     url: urlMatch ? urlMatch[0] : `https://github.com/${repo}/pull/${pr}`,
     deploy,
-    canApprove: !/must merge manually|手工合并|多轮修复没有进展|no progress|阻塞原因|Review blockers/i.test(raw),
+    canApprove: !/must merge manually|手工合并|多轮修复没有进展|no progress|private gate missing|缺少私有自动检查|阻塞原因|Review blockers/i.test(raw),
   };
 }
 
