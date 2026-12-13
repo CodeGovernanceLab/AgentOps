@@ -36,6 +36,7 @@ HOLD, NEEDS_FIX, NEEDS_HUMAN, CLEAR, OWNER_OK = (
 GOVERNANCE_CONTEXTS = {"risk-gate", "clearing-label", "ai-review", "pr-template"}
 GOVERNANCE_RUNS = {"Evaluate PR governance", "Record the head a clearing label was added to"}
 FAILED = {"failure", "timed_out", "startup_failure", "action_required", "cancelled"}
+COMPLETE_COVERAGE = {"complete", "completed", "full", "reported_complete", "all"}
 SEVERITY = {"P0": 0, "CRITICAL": 0, "P1": 1, "HIGH": 1, "P2": 2, "MEDIUM": 2, "P3": 3, "LOW": 3}
 FLAKE_RE = re.compile(
     r"curl: \(\d+\)|SSL_ERROR|ECONNRESET|ETIMEDOUT|Could not resolve host|name resolution|"
@@ -90,7 +91,7 @@ def privileged_workflow_reason(text: str) -> str:
         if not re.fullmatch(r"[^@]+@[0-9a-f]{40}", ref):
             return f"unpinned uses: {ref}"
     return ""
-DEFAULTS = {"enabled": True, "merge_deploys": False, "blocking_severity": "P2", "owner_paths": [],
+DEFAULTS = {"enabled": True, "ai_review_wait_minutes": 30, "merge_deploys": False, "blocking_severity": "P2", "owner_paths": [],
             "dependabot_auto": ["patch", "minor"], "dependabot_major": "review",
             "agent_dispatch": [], "ops_dispatch": [], "ops_toggle": [],
             "flake_rerun_jobs": ["Repository hygiene", "Emulator Smoke Tests", "Gitleaks"],
@@ -392,6 +393,10 @@ class Coordinator:
                     merged[k].update(v)
                 else:
                     merged[k] = v
+        merged["_review_age_hours"] = repo_policy.get("max_evidence_age_hours", 168)
+        merged["ai_review"] = repo_policy.get("ai_review", "advisory")
+        if merged["ai_review"] not in ("advisory", "required"):
+            raise ValueError("invalid ai_review")
         merged["_private_gate"] = private_policy is not None
         merged["_merge_method"] = (private_policy or public_policy or {}).get("merge_method", "squash")
         by_tier = repo_policy.get("blocking_severity_by_tier")
@@ -417,6 +422,8 @@ class Coordinator:
 
     def save_state(self, gh, repo, n, cid, st, summary):
         body = f"{STATE_MARK}{dump_state(st)} -->\n**Autoland:** {summary}"
+        if st.get("ai_summary"):
+            body += f"\nAI 评审：{st['ai_summary']}"
         if cid:
             self.act(gh, "PATCH", f"/repos/{repo}/issues/comments/{cid}", {"body": body})
         else:
@@ -468,11 +475,7 @@ class Coordinator:
             accepted_at = events[-1].get("created_at") if events else None
         return {"threshold": review_threshold(pol, m.group(1) if m else None), "owner_accepted_at": accepted_at}
 
-    def findings(self, gh, repo, n, sha, threshold, comments=None, owner_accepted_at=None):
-        """Blocking findings aggregated across every reviewer bot's newest receipt on this head; None if no receipt yet."""
-        base_limit = SEVERITY.get(str(threshold).upper(), 1)
-        accepted = parse_iso(owner_accepted_at) if owner_accepted_at else None
-        complete_values = {"complete", "completed", "full", "reported_complete", "all"}
+    def review_receipts(self, gh, repo, n, sha, comments):
         latest_by_reviewer: dict[str, tuple[dict, str, str | None]] = {}
         all_comments = comments if comments is not None else gh.pages(f"/repos/{repo}/issues/{n}/comments")
         for c in reversed(all_comments):
@@ -487,18 +490,54 @@ class Coordinator:
             if not m:
                 continue
             try:
-                review = json.loads(m.group(1)).get("review", {})
+                payload = json.loads(m.group(1))
+                review = payload.get("review") if isinstance(payload, dict) else None
             except ValueError:
                 continue
             if not isinstance(review, dict) or review.get("commit_sha") != sha:
                 continue
             latest_by_reviewer[login] = (review, body, c.get("updated_at") or c.get("created_at"))
 
-        on_head = [
+        return [
             (login, review, body, posted)
             for login, (review, body, posted) in latest_by_reviewer.items()
             if review.get("status") == "completed"
         ]
+
+    def advisory_summary(self, gh, repo, n, sha, comments, pol):
+        count, levels = 0, []
+        received = False
+        for _, review, body, posted in self.review_receipts(gh, repo, n, sha, comments):
+            if posted and now() - parse_iso(posted) > timedelta(hours=pol["_review_age_hours"]):
+                continue
+            # Same reading as findings(): a missing or empty field is a clean, complete receipt.
+            coverage = review.get("coverage")
+            if isinstance(coverage, str) and coverage.strip() and coverage.strip().lower() not in COMPLETE_COVERAGE:
+                continue
+            unresolved = review.get("unresolved_findings") or 0
+            if not isinstance(unresolved, int) or unresolved < 0:
+                continue
+            received = True
+            if not unresolved:
+                continue
+            findings = review.get("findings")
+            structured = [f.get("severity") for f in findings if isinstance(f, dict)] if isinstance(findings, list) else []
+            bullets = re.findall(r"^- \*\*\[([A-Z0-9]+)\]\*\*", body, re.M)
+            count += (len(structured) or len(bullets) or 1) if unresolved is True else unresolved
+            for severity in [review.get("max_severity"), *structured, *bullets]:
+                level = SEVERITY.get(str(severity).upper())
+                if level is not None:
+                    levels.append(level)
+        if not received:
+            return None
+        highest = f"P{min(levels)}" if levels else "未知"
+        return f"{count} 条意见，最高 {highest}（建议性，未阻塞）" if count else "0 条意见（建议性）"
+
+    def findings(self, gh, repo, n, sha, threshold, comments=None, owner_accepted_at=None):
+        """Blocking findings aggregated across every reviewer bot's newest receipt on this head; None if no receipt yet."""
+        base_limit = SEVERITY.get(str(threshold).upper(), 1)
+        accepted = parse_iso(owner_accepted_at) if owner_accepted_at else None
+        on_head = self.review_receipts(gh, repo, n, sha, comments)
         if not on_head:
             return None
 
@@ -508,7 +547,7 @@ class Coordinator:
             owner_ok = bool(accepted and posted and parse_iso(posted) < accepted)
             limit = min(base_limit, SEVERITY[OWNER_ACCEPTANCE_CEILING]) if owner_ok else base_limit
             coverage = review.get("coverage")
-            if isinstance(coverage, str) and coverage.strip() and coverage.strip().lower() not in complete_values:
+            if isinstance(coverage, str) and coverage.strip() and coverage.strip().lower() not in COMPLETE_COVERAGE:
                 all_items.append(f"finding ({login}): incomplete review coverage ({coverage.strip()})")
             if not review.get("unresolved_findings"):
                 continue
@@ -717,7 +756,7 @@ class Coordinator:
         login = user.get("login", "")
         if user.get("type") != "Bot" or not login.endswith("[bot]"):
             return False
-        return login in self.reviewers  # empty list: no review is trusted, PRs wait and escalate
+        return login in self.reviewers  # empty list: no review is trusted
 
     def waiting(self, gh, repo, n, labels, cid, st, pol, what):
         """Waiting is fine, but not forever: past stuck.max_hours it becomes needs-human."""
@@ -764,15 +803,34 @@ class Coordinator:
             if name.startswith(RUN_LABEL):
                 self.agent_run(gh, repo, n, pr, labels, pol, name)
         sha, ms = pr["head"]["sha"], pr.get("mergeable_state", "unknown")
-        if ms == "unknown":
+        advisory = pol["ai_review"] == "advisory"
+        if ms == "unknown" and not advisory:
             return "wait"
         comments = gh.pages(f"/repos/{repo}/issues/{n}/comments")
         cid, st = self.state(gh, repo, n, comments=comments)
         st["_head"] = sha
+        previous_summary = st.pop("ai_summary", None)
+        first = advisory and st.get("ai_head") != sha
+        if advisory:
+            if first:
+                st["ai_head"], st["ai_since"] = sha, iso(now())
+            summary = self.advisory_summary(gh, repo, n, sha, comments, pol)
+            elapsed = now() - parse_iso(st["ai_since"])
+            wait_ai = (summary is None and pol.get("require_review", True)
+                       and elapsed < timedelta(minutes=pol["ai_review_wait_minutes"]))
+            st["ai_summary"] = summary or ("等待回执（建议性）" if wait_ai else "无回执（建议性，未阻塞）")
+            if cid and not first and NEEDS_FIX not in labels and previous_summary != st["ai_summary"]:
+                self.save_state(gh, repo, n, cid, st, f"evaluating `{sha[:7]}`")
+        if ms == "unknown":
+            if first:
+                self.save_state(gh, repo, n, cid, st, "waiting for mergeability")
+            return "wait"
 
         runs, statuses = self.checks(gh, repo, sha)
         if any(r.get("status") != "completed" for r in runs) or any(
                 s["state"] == "pending" for s in statuses.values()):
+            if first:
+                self.save_state(gh, repo, n, cid, st, "waiting for checks")
             return "wait"
 
         failed = [r for r in runs if r.get("conclusion") in FAILED and r["name"] not in GOVERNANCE_RUNS]
@@ -881,14 +939,32 @@ class Coordinator:
                     )
                 return self.waiting(gh, repo, n, labels, cid, st, pol, f"Dependabot rebase comment failed ({detail})")
 
+        if dependabot and not blockers:
+            kind = self.dependabot_update_type(gh, repo, n, commits=dependabot_commits)
+            if kind in pol.get("dependabot_auto", []):
+                if advisory and wait_ai:
+                    st["ai_summary"] = "无回执（建议性，未阻塞）"
+                return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses, runs=runs, found=None)
+            if kind is not None and pol.get("dependabot_major") == "owner" and not self.is_owner_approved(gh, repo, n, sha, labels, statuses):
+                return self.escalate(gh, repo, n, labels, cid, st, f"Dependabot {kind} update needs the owner",
+                                     context={"pr": pr, "runs": runs, "statuses": statuses, "found": None})
+            # Otherwise a major/grouped/modified update is ordinary work: AI review and green checks.
+
         found = None
-        found_checked = False
+        if not advisory:
+            found = self.findings(gh, repo, n, sha, comments=comments, **self.review_limit(gh, repo, n, sha, labels, statuses, pol))
+        elif wait_ai and not blockers and not (ms == "behind" and NEEDS_HUMAN in labels and OWNER_OK not in labels):
+            ai_st = statuses.get("ai-review") or {}
+            outdated = (ms == "behind" and OWNER_OK not in labels and ai_st.get("state") == "failure"
+                        and "base-outdated" in (ai_st.get("description") or ""))
+            if not outdated:
+                if first:
+                    self.save_state(gh, repo, n, cid, st, "waiting: AI review evidence for this head")
+                return "wait"
         if ms == "behind" and not dependabot:
             if not blockers:
                 if OWNER_OK in labels:
-                    found = self.findings(gh, repo, n, sha, comments=comments, **self.review_limit(gh, repo, n, sha, labels, statuses, pol))
-                    found_checked = True
-                    if found == [] or (found is None and not pol.get("require_review", True)):
+                    if advisory or found == [] or (found is None and not pol.get("require_review", True)):
                         prev_carry = st.get("owner_approved_carry") or {}
                         already_tried = prev_carry.get("approved_sha") == sha
                         if (
@@ -923,30 +999,17 @@ class Coordinator:
                 elif NEEDS_HUMAN in labels:
                     return self.say(repo, n, "needs human (behind base; skipped automatic branch update)")
                 else:
-                    found = self.findings(gh, repo, n, sha, comments=comments, **self.review_limit(gh, repo, n, sha, labels, statuses, pol))
-                    found_checked = True
                     ai_st = statuses.get("ai-review") or {}
                     base_outdated = ai_st.get("state") == "failure" and "base-outdated" in (ai_st.get("description") or "")
-                    if found == [] or (found is None and (base_outdated or not pol.get("require_review", True))):
+                    if advisory or found == [] or (found is None and (base_outdated or not pol.get("require_review", True))):
                         self.act(gh, "PUT", f"/repos/{repo}/pulls/{n}/update-branch", {"expected_head_sha": sha})
                         return self.say(repo, n, "updated branch with base")
                     if found is None:
                         return self.waiting(gh, repo, n, labels, cid, st, pol, "AI review evidence for this head")
 
-        if dependabot and not blockers:
-            kind = self.dependabot_update_type(gh, repo, n, commits=dependabot_commits)
-            if kind in pol.get("dependabot_auto", []):
-                return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses, runs=runs, found=None)
-            if kind is not None and pol.get("dependabot_major") == "owner" and not self.is_owner_approved(gh, repo, n, sha, labels, statuses):
-                return self.escalate(gh, repo, n, labels, cid, st, f"Dependabot {kind} update needs the owner",
-                                     context={"pr": pr, "runs": runs, "statuses": statuses, "found": None})
-            # Otherwise a major/grouped/modified update is ordinary work: AI review and green checks.
-        if not found_checked:
-            found = self.findings(gh, repo, n, sha, comments=comments, **self.review_limit(gh, repo, n, sha, labels, statuses, pol))
         if found:
             blockers += found
-        review_ok = found == []  # receipts from listed reviewer bots only; statuses can be forged by workflows
-        if not review_ok and pol.get("require_review", True) and not blockers:
+        if not advisory and found is None and pol.get("require_review", True) and not blockers:
             return self.waiting(gh, repo, n, labels, cid, st, pol, "AI review evidence for this head")
 
         if blockers:
@@ -1197,7 +1260,9 @@ class Coordinator:
         ok_st = sum(1 for c, s in statuses.items() if s.get("state") == "success" and c not in GOVERNANCE_CONTEXTS)
         bad_st = sum(1 for c, s in statuses.items() if s.get("state") in ("failure", "error"))
         ci_str = f"{ok_runs + ok_st} passed, {bad_runs + bad_st} failed" if (runs or statuses) else "no CI summary attached"
-        if found == []:
+        if context.get("ai_summary"):
+            ai_str = context["ai_summary"]
+        elif found == []:
             ai_str = "clean (0 blocking findings)"
         elif isinstance(found, list) and found:
             ai_str = f"{len(found)} blocking finding(s)"
@@ -1229,6 +1294,8 @@ class Coordinator:
         self.label(gh, repo, n, labels, add=[NEEDS_HUMAN], remove=[NEEDS_FIX])
         if first and self.owner_login:
             self.act(gh, "POST", f"/repos/{repo}/issues/{n}/assignees", {"assignees": [self.owner_login]})
+            if st.get("ai_summary"):
+                context = {**(context or {}), "ai_summary": st["ai_summary"]}
             body = self.format_decision_card(self.owner_login, reason, blockers, context=context)
             self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": body})
         st["escalated"] = reason

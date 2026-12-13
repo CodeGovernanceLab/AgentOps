@@ -84,8 +84,8 @@ the identifiers of blocking review findings.
 
 Against over-engineering:
 
-- Only findings at or above the blocking threshold enter the fix loop; lower
-  findings are recorded, not required. The threshold mirrors the PrGovernance
+- In required mode, only findings at or above the blocking threshold enter
+  the fix loop. The threshold mirrors the PrGovernance
   gate: the repository's `blocking_severity_by_tier` entry or
   `blocking_severity`, at most `P1` on R0/R1 when the policy has no per-tier
   field. An `owner-approved` label bound to the head accepts the milder
@@ -104,6 +104,7 @@ repository overrides only what differs.
 "autoland": {
   "enabled": true,
   "merge_deploys": false,
+  "ai_review_wait_minutes": 30,
   "blocking_severity": "P2",
   "owner_paths": [],
   "lease_hours": 12,
@@ -173,7 +174,7 @@ With `dependabot[bot]` in `AGENTOPS_AUTHORS`:
   semver from the verified Dependabot commit message; `0.x` minor bumps count as
   major) merge once every check is green, without AI review.
 - Major, grouped or unparsable updates are ordinary work (`dependabot_major:
-  review`, the default): they need an AI review receipt and green checks; failing
+  review`, the default). The usual AI review policy applies. Failing
   checks go to `agent:needs-fix`, so any developer agent adapts the code to the
   new version on the same branch; no progress escalates as usual. A repository
   that wants the owner to decide majors sets `dependabot_major: owner`.
@@ -204,10 +205,19 @@ With `dependabot[bot]` in `AGENTOPS_AUTHORS`:
 - Review evidence is the reviewer receipt comment from a listed reviewer bot
   (`AGENTOPS_REVIEWER_LOGINS`; empty means nothing counts). Commit statuses such
   as `ai-review` are not evidence for Autoland, because any workflow can post
-  them as `github-actions[bot]`. Unresolved findings that cannot be parsed block.
-- A PR without review evidence waits and escalates after `stuck.max_hours`; it is
-  never treated as reviewed, and only the owner overrides can drop the review
-  requirement.
+  them as `github-actions[bot]`.
+- Top-level `ai_review` defaults to `advisory`. The first evaluation of each
+  head starts a 30-minute wait, including time spent running checks. On the
+  next evaluation after a receipt or the deadline, Autoland follows the
+  existing checks, risk gate and approval rules. The Owner Decision Card
+  reports the count and highest severity or flags a missing receipt. AI
+  feedback alone never triggers a fix request in this mode.
+- Set `ai_review_wait_minutes` in organization Autoland defaults or Owner
+  overrides (zero skips the wait). The repository `autoland` block also
+  accepts this setting where the repository policy schema permits it.
+- With `"ai_review": "required"`, the advisory timer has no effect. Missing
+  receipts still escalate after `stuck.max_hours`, and unresolved findings
+  with unknown severity still block. Only Owner overrides can waive that wait.
 - Changes to governance files (`.github/governance/`, `governance/policy.json`,
   `governance/merge_gate.py`, `CODEOWNERS`) always go to the owner.
 - State comments count only from the Coordinator bot account. Claims are posted
