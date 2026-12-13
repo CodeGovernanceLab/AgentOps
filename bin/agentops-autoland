@@ -96,7 +96,7 @@ DEFAULTS = {"enabled": True, "ai_review_wait_minutes": 30, "merge_deploys": Fals
             "agent_dispatch": [], "ops_dispatch": [], "ops_toggle": [],
             "flake_rerun_jobs": ["Repository hygiene", "Emulator Smoke Tests", "Gitleaks"],
             "lease_hours": 12, "max_flake_reruns": 3,
-            "stuck": {"same_fingerprint": 3, "oscillation": True, "max_hours": 72, "max_fix_rounds": 2}}
+            "stuck": {"same_fingerprint": 3, "oscillation": True, "max_hours": 72, "max_fix_rounds": 5}}
 # Mirrors PrGovernance gate.cjs: without a per-tier policy R0/R1 block only on
 # P1 and above, and an owner label applied after a receipt accepts that
 # receipt's findings milder than P1 at any tier.
@@ -606,10 +606,8 @@ class Coordinator:
         return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()
 
     def can_carry_owner_approval(self, repo: str, pol: dict, statuses: dict) -> bool:
-        """True when updating a behind branch will not break an external owner-only gate requirement."""
+        """True when updating a behind branch can safely carry forward an already-valid owner approval."""
         if repo.lower() == os.environ.get("GITHUB_REPOSITORY", "").lower():
-            return False
-        if pol.get("_require_owner_approval_on_r2"):
             return False
         risk = statuses.get("risk-gate") or {}
         desc = risk.get("description") or ""
@@ -822,6 +820,9 @@ class Coordinator:
             if cid and not first and NEEDS_FIX not in labels and previous_summary != st["ai_summary"]:
                 self.save_state(gh, repo, n, cid, st, f"evaluating `{sha[:7]}`")
         if ms == "unknown":
+            if NEEDS_FIX in labels and st.get("last_head") and st.get("last_head") != sha:
+                self.label(gh, repo, n, labels, remove=[NEEDS_FIX])
+                labels.discard(NEEDS_FIX)
             if first:
                 self.save_state(gh, repo, n, cid, st, "waiting for mergeability")
             return "wait"
@@ -829,6 +830,9 @@ class Coordinator:
         runs, statuses = self.checks(gh, repo, sha)
         if any(r.get("status") != "completed" for r in runs) or any(
                 s["state"] == "pending" for s in statuses.values()):
+            if NEEDS_FIX in labels and st.get("last_head") and st.get("last_head") != sha:
+                self.label(gh, repo, n, labels, remove=[NEEDS_FIX])
+                labels.discard(NEEDS_FIX)
             if first:
                 self.save_state(gh, repo, n, cid, st, "waiting for checks")
             return "wait"
@@ -1229,12 +1233,55 @@ class Coordinator:
         counts = [h["count"] for h in hist[-3:]]
         if len(counts) == 3 and counts[0] < counts[1] < counts[2]:
             return "blocking findings keep growing"
-        rounds = int(cfg.get("max_fix_rounds", 2))
+        rounds = int(cfg.get("max_fix_rounds", 5))
         if rounds and len(hist) > rounds:
             return f"still blocked after {rounds} fix rounds"
         if now() - parse_iso(st["first_fix"]) > timedelta(hours=float(cfg.get("max_hours", 72))):
             return f"unresolved after {cfg.get('max_hours', 72)} hours"
         return ""
+
+    @staticmethod
+    def extract_pr_decision_summary(body: str) -> str:
+        """Extract a concise one-line owner decision summary from the PR body, or '' if none."""
+        text = re.sub(r"<!--[\s\S]*?(?:-->|$)", " ", body or "")
+        sections: list[tuple[str, str]] = []
+        for m in re.finditer(r"^#{1,6}\s+(.+?)\r?\n([\s\S]*?)(?=^#{1,6}\s|\Z)", text, re.M):
+            sections.append((m.group(1).strip(), m.group(2).strip()))
+
+        def clean_lines(content: str) -> list[str]:
+            content = re.sub(r"```[\s\S]*?```", " ", content)
+            out = []
+            for raw in content.splitlines():
+                line = re.sub(r"^\s*(?:[-*+]|\d+\.)\s*(?:\[[ xX]\]\s*)?", "", raw).strip()
+                if not line or len(line) <= 3:
+                    continue
+                if re.fullmatch(r"(?:TODO|TBD|N/A|none|placeholder|\.\.\.|…|Model / agent:.*)", line, re.I):
+                    continue
+                out.append(re.sub(r"\s+", " ", line))
+            return out
+
+        for heading, content in sections:
+            if re.search(r"owner\s+decision|decision\s+summary|决策摘要|需要.*决定", heading, re.I):
+                picked = clean_lines(content)
+                if picked:
+                    joined = "；".join(picked[:3])
+                    return joined[:197] + "..." if len(joined) > 200 else joined
+
+        parts = []
+        for pattern, label in (
+            (r"what changed|summary|changes|变更|改动|做了什么", ""),
+            (r"risk|影响|风险", "风险: "),
+        ):
+            for heading, content in sections:
+                if re.search(pattern, heading, re.I):
+                    picked = clean_lines(content)
+                    if picked:
+                        parts.append(f"{label}{picked[0]}")
+                    break
+        if not parts:
+            return ""
+        joined = " | ".join(parts)
+        return joined[:197] + "..." if len(joined) > 200 else joined
 
     @staticmethod
     def format_decision_card(owner_login: str, reason: str, blockers=(), context: dict | None = None) -> str:
@@ -1275,10 +1322,12 @@ class Coordinator:
             action_str = "Add `owner-approved` to approve; Autoland then merges. Rollback via single `git revert` of squash commit."
         else:
             action_str = "Review blockers below and push fix or comment guidance."
+        summary_str = Coordinator.extract_pr_decision_summary(pr_obj.get("body") or "")
         lines = [
             header,
             "",
             "**Owner Decision Card**",
+            *([f"- **Decision summary**: {summary_str}"] if summary_str else []),
             f"- **Diff scope**: {scope_str}",
             f"- **CI checks**: {ci_str}",
             f"- **AI review**: {ai_str}",

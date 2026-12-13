@@ -367,6 +367,37 @@ class FixWorkerTests(unittest.TestCase):
         self.assertEqual(outcome, "skipped")
         self.assertIn("batch cleanup budget exceeded", msg)
 
+    def test_runner_timeout_returns_non_fatal_timeout_outcome(self):
+        from unittest import mock
+
+        gh = FakeGitHub({
+            f"/repos/{REPO}/pulls/7": make_pr(),
+            f"/repos/{REPO}/issues/7/comments": [],
+        })
+        errors: list[str] = []
+
+        def fake_run(*args, **kwargs):
+            raise subprocess.TimeoutExpired(cmd="opencode", timeout=480)
+
+        w = fw.FixWorker(
+            {"AGENTOPS_AGENT": "codex@workstation", "AGENTOPS_FIX_RUNNER": "opencode run", "AGENTOPS_FIX_TIMEOUT": "480"},
+            token_fn=lambda r, o: "tok",
+            client=lambda tok: gh,
+            out=lambda *_: None,
+            err_out=errors.append,
+            run_cmd=fake_run,
+        )
+        with mock.patch.object(fw.FixWorker, "_prepare_worktree", return_value=(Path("/tmp/m"), Path("/tmp/w"))):
+            with mock.patch.object(fw.FixWorker, "_cleanup_worktree"):
+                res = w.run_once(repo=REPO, pr_num=7, max_prs=1)
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0][0], "timeout")
+        self.assertIn("timed out", res[0][1])
+        self.assertTrue(any("timed out" in e for e in errors))
+        with mock.patch.object(fw.al, "load_config", return_value={"AGENTOPS_AGENT": "codex@host"}):
+            with mock.patch.object(fw.FixWorker, "run_once", return_value=res):
+                self.assertEqual(fw.main([]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,7 @@ import worker, {
   verifySignature,
   targets,
   autofixTargets,
+  shouldAlertWorkflowRun,
   telegramAlert,
   sendTelegramAlert,
   appJwt,
@@ -151,18 +152,23 @@ test("dispatchAll and fetch: one repository_dispatch per target, scoped token", 
   assert.equal((await worker.fetch(bad, env)).status, 401);
 });
 
-test("telegramAlert: workflow_run failures and Autoland decision cards only", () => {
+test("telegramAlert: critical workflow_run failures and Autoland decision cards only", () => {
   const wf = (overrides) => ({
     action: "completed",
     repository: repo,
-    workflow_run: { name: "nightly-sync", event: "schedule", conclusion: "failure", head_branch: "main", html_url: "https://github.com/o/r/actions/runs/1", ...overrides },
+    workflow_run: { name: "Deploy production", event: "push", conclusion: "failure", head_branch: "main", html_url: "https://github.com/o/r/actions/runs/1", ...overrides },
   });
   const msg = telegramAlert("workflow_run", wf({}), OWNERS);
-  assert.match(msg, /Actions 失败 · o\/r/);
-  assert.match(msg, /nightly-sync（触发: schedule/);
+  assert.match(msg, /关键 Actions 失败 · o\/r/);
+  assert.match(msg, /Deploy production（触发: push/);
   assert.match(msg, /你要做:/);
   const sfMsg = telegramAlert("workflow_run", wf({ name: "Autoland", event: "repository_dispatch", conclusion: "startup_failure" }), OWNERS);
   assert.match(sfMsg, /结论: startup_failure/);
+  // Background best-effort workers and routine non-critical workflows stay quiet.
+  assert.equal(telegramAlert("workflow_run", wf({ name: "Builder autofix", event: "repository_dispatch" }), OWNERS), null);
+  assert.equal(telegramAlert("workflow_run", wf({ name: "Daily digest", event: "schedule" }), OWNERS), null);
+  assert.equal(telegramAlert("workflow_run", wf({ name: "nightly-sync", event: "schedule" }), OWNERS), null);
+  assert.equal(shouldAlertWorkflowRun({ name: "nightly-sync", event: "schedule", conclusion: "failure" }, "nightly-sync"), true);
   assert.equal(telegramAlert("workflow_run", wf({ conclusion: "success" }), OWNERS), null);
   assert.equal(telegramAlert("workflow_run", wf({ event: "pull_request" }), OWNERS), null);
   assert.equal(telegramAlert("workflow_run", wf({ event: "pull_request_target" }), OWNERS), null);
@@ -177,6 +183,7 @@ test("telegramAlert: workflow_run failures and Autoland decision cards only", ()
     "@boss needs a human: changes owner paths: .github/CODEOWNERS.",
     "",
     "**Owner Decision Card**",
+    "- **Decision summary**: 收紧实盘风控阈值并更新部署清单；风险可控，建议批准",
     "- **Diff scope**: 23 file(s) (+10/-6691)",
     "- **CI checks**: 8 passed, 0 failed",
     "- **AI review**: clean (0 blocking findings)",
@@ -188,6 +195,7 @@ test("telegramAlert: workflow_run failures and Autoland decision cards only", ()
   const m = telegramAlert("issue_comment", ev(), OWNERS);
   assert.match(m, /需要你处理 · o\/r#12/);
   assert.match(m, /原因: 改动了受保护路径/);
+  assert.match(m, /摘要: 收紧实盘风控阈值并更新部署清单/);
   assert.match(m, /规模: 23 file\(s\)/);
   assert.match(m, /AI 审查: clean/);
   assert.match(m, /你要做: 打开链接 → Labels 勾选 owner-approved/);
