@@ -273,11 +273,18 @@ function cardField(body, name) {
   return m ? clip(m[1].trim()) : "";
 }
 
+function normalizeBotLogin(login) {
+  const s = String(login || "").trim().toLowerCase();
+  if (!s) return "";
+  return s.endsWith("[bot]") ? s : `${s}[bot]`;
+}
+
 export function decisionCardAlert(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGIN) {
   const c = p.comment;
   const issue = p.issue;
   if (p.action !== "created" || !c || !issue) return null;
-  if (String(c.user?.login || "").toLowerCase() !== String(coordinatorLogin).toLowerCase() || c.user?.type !== "Bot") return null;
+  const expected = normalizeBotLogin(coordinatorLogin || DEFAULT_COORDINATOR_LOGIN);
+  if (normalizeBotLogin(c.user?.login) !== expected || c.user?.type !== "Bot") return null;
   const body = String(c.body || "");
   const head = body.match(/^@\S+ needs a human: (.+?)\.?\s*$/m);
   if (!head) return null;

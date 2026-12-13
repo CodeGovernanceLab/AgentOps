@@ -38,7 +38,14 @@ doctor_app_role() {
   R=$(echo "$role" | tr '[:lower:]-' '[:upper:]_')
   app=$(eval echo "\${AGENTOPS_${R}_APP_ID:-}")
   key=$(expand "$(eval echo "\${AGENTOPS_${R}_KEY:-}")")
-  if [ -z "$app" ] || [ -z "$key" ]; then bad "$role: APP_ID or KEY missing in config"; return; fi
+  if [ -z "$app" ] || [ -z "$key" ]; then
+    if [ "$role" = "builder" ] && command -v agentops-builder >/dev/null 2>&1 && { [ -d "$HOME/.config/agentops/broker" ] || [ -S /run/agentops-broker/proxy.sock ]; }; then
+      ok "$role: broker mode (agentops-builder)"
+      return
+    fi
+    bad "$role: APP_ID or KEY missing in config"
+    return
+  fi
   if [ ! -r "$key" ]; then bad "$role: key not readable"; return; fi
   [ "$(mode "$key")" = 600 ] && ok "$role: key mode 600" || bad "$role: key mode $(mode "$key"), want 600"
   for owner in ${AGENTOPS_OWNERS:-}; do

@@ -343,9 +343,18 @@ def sync_alert_issue(gh: GitHubClient, repo: str, stale_alerts: list[dict], targ
         f"Recommended `CodeGovernanceLab/PrGovernance` SHA: `{target_sha}` (`{target_sha[:8]}`)\n",
         f"Found {len(stale_alerts)} repository(ies) needing PrGovernance pin upgrades:\n",
     ]
+    private_count = 0
     for item in stale_alerts:
+        if item.get("private"):
+            private_count += 1
+            continue
         pins = ", ".join(f"`{p[:8]}`" for p in item["pins"])
         lines.append(f"- `{item['repo']}`: pinned at {pins} ({item['note']})")
+    if private_count:
+        lines.append(
+            f"- {private_count} private repository(ies): details omitted from public issue "
+            "(see Telegram alert or workflow log)."
+        )
     body = "\n".join(ln for ln in lines if ln != "")
     if existing:
         gh.call("PATCH", f"/repos/{repo}/issues/{existing['number']}", {"body": body})
@@ -427,7 +436,7 @@ def run_audit(
                     note = f"auto-PR failed: {detail}"
             else:
                 note = "read-only audit (no builder token configured)"
-            alert_item = {"repo": full, "pins": all_pins, "note": note}
+            alert_item = {"repo": full, "pins": all_pins, "note": note, "private": bool(r.get("private"))}
             report["alerts"].append(alert_item)
             out(f"{full}: stale ({', '.join(p[:8] for p in all_pins)}) -> alert ({note})")
 

@@ -196,6 +196,51 @@ class PinSyncTests(unittest.TestCase):
         self.assertEqual(len(report["alerts"]), 1)
         self.assertIn("throttled", report["alerts"][0]["note"])
 
+    def test_redacts_private_repo_names_in_public_alert_issue(self):
+        wf_old = f"uses: CodeGovernanceLab/PrGovernance/pr-governance@{OLD_SHA}\n"
+        routes = {
+            "/repos/CodeGovernanceLab/PrGovernance": {"default_branch": "main"},
+            "/repos/CodeGovernanceLab/PrGovernance/commits/main": {"sha": NEW_SHA},
+            "/orgs/ExampleOrg/repos": [
+                {"full_name": "ExampleOrg/PublicRepo", "default_branch": "main", "archived": False, "private": False},
+                {"full_name": "ExampleOrg/SecretInternalRepo", "default_branch": "main", "archived": False, "private": True},
+            ],
+            "/repos/ExampleOrg/PublicRepo/contents/.github/workflows": [
+                {"type": "file", "name": "risk-gate.yml", "path": ".github/workflows/risk-gate.yml"},
+            ],
+            "/repos/ExampleOrg/PublicRepo/contents/.github/workflows/risk-gate.yml": b64_text(wf_old),
+            "/repos/ExampleOrg/PublicRepo/pulls": [],
+            "/repos/ExampleOrg/SecretInternalRepo/contents/.github/workflows": [
+                {"type": "file", "name": "risk-gate.yml", "path": ".github/workflows/risk-gate.yml"},
+            ],
+            "/repos/ExampleOrg/SecretInternalRepo/contents/.github/workflows/risk-gate.yml": b64_text(wf_old),
+            "/repos/ExampleOrg/SecretInternalRepo/pulls": [],
+            "/repos/CodeGovernanceLab/AgentOps/issues": [],
+        }
+        clients = {}
+
+        def make_client(tok):
+            if tok not in clients:
+                clients[tok] = FakeClient(routes, token=tok)
+            return clients[tok]
+
+        report = ps.run_audit(
+            ["ExampleOrg"],
+            token_fn=lambda role, owner: f"{role}:{owner}" if role == "coordinator" else None,
+            client_cls=make_client,
+            alert_repo="CodeGovernanceLab/AgentOps",
+            alert_token="alert-tok",
+            owner_login="boss",
+            out=lambda *_: None,
+        )
+        self.assertEqual(len(report["alerts"]), 2)
+        issue_posts = [w for w in clients["alert-tok"].writes if w[0] == "POST" and w[1] == "/repos/CodeGovernanceLab/AgentOps/issues"]
+        self.assertEqual(len(issue_posts), 1)
+        body = issue_posts[0][2]["body"]
+        self.assertIn("ExampleOrg/PublicRepo", body)
+        self.assertNotIn("SecretInternalRepo", body)
+        self.assertIn("1 private repository(ies): details omitted from public issue", body)
+
 
 if __name__ == "__main__":
     unittest.main()
