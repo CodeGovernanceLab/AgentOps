@@ -60,5 +60,5 @@ why, and continue with the rest of the work.
 
 Executors hold no GitHub or cloud credentials. `agentops-executor run` stages
 the worktree, sends the task through the gate, and applies the returned diff;
-the coordinator then pushes and opens the pull request with the Builder identity, naming the executor in the commit
+the dispatching developer host then pushes and opens the pull request with the Builder identity, naming the executor in the commit
 author and in `## AI assistance`.

@@ -11,6 +11,7 @@ AGENTOPS_AGENT=<tool>@<host>
 AGENTOPS_OWNERS="<owner-1> <owner-2>"
 
 # Builder App (App IDs are public; the key is per host and never leaves it).
+# Leave both unset when using Broker mode (`agentops-builder`); `agentops doctor` detects it automatically.
 AGENTOPS_BUILDER_APP_ID=<builder-app-id>
 AGENTOPS_BUILDER_KEY=~/.config/agent-apps/<builder-app>.pem
 

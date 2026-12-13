@@ -25,7 +25,7 @@ Status: accepted (owner, 2026-12-04). Implementation follows this document; late
 | --- | --- | --- | --- |
 | Developer | any development host (interactive agents) | Builder App | writes code, opens PRs, fixes its own PRs |
 | Executor | any host, no GitHub credentials | none | runs a task for a developer and returns a patch |
-| Reviewer | reviewer Workers | per-account reviewer Apps | review receipt on every head (primary provider, fallback provider) |
+| Reviewer | GitHub reviewer App (e.g. Codex) | reviewer App | advisory PR review comments (optional receipt-based bots listed in `AGENTOPS_REVIEWER_LOGINS`) |
 | Coordinator | `Autoland` workflow + webhook router | Coordinator App | evaluates PRs, labels state, merges green PRs, escalates |
 | CI rerunner | `Autoland` workflow | CI App (`actions: write` only) | reruns failed jobs classified as infrastructure flakes |
 | Owner | personal account | personal login | major decisions only (see Escalation) |
@@ -235,8 +235,11 @@ With `dependabot[bot]` in `AGENTOPS_AUTHORS`:
 ## Owner steps (once)
 
 Create the CI App; store the Coordinator, router and CI keys plus the Cloudflare
-token as environment secrets; set the account variables; enable the Coordinator
-webhook and events; approve the router deployment; remove the
-conversation-resolution requirement from repository rules; uninstall the Codex
-App and delete the retired Gemini reviewer Workers. One scripted instruction
-covers all of them.
+token as environment secrets; set the account variables (`AGENTOPS_OWNERS`,
+`AGENTOPS_OWNER_LOGIN`, `AGENTOPS_BUILDER_LOGIN`, `AGENTOPS_AUTHORS`,
+`AGENTOPS_COORDINATOR_LOGIN`, and optionally `AGENTOPS_REVIEWER_LOGINS` when
+using receipt-based review gating); enable the Coordinator webhook and events;
+approve the router deployment; configure the `builder` environment if using
+hosted `Builder autofix`; remove the conversation-resolution requirement from
+repository rules; install any advisory review App (such as Codex) on target
+accounts.

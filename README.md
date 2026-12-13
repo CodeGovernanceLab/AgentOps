@@ -8,10 +8,10 @@ over without copying credentials around.
 
 | Role | Does | Runs on | Holds |
 | --- | --- | --- | --- |
-| developer (`workstation`) | coding agents push branches and open pull requests | any development host | Builder key for that host, model logins |
+| developer (`workstation`) | coding agents push branches and open pull requests | any development host | Broker device token (or per-host Builder key), model logins |
 | executor | runs coding agents for a developer host and returns patches | any host | model logins only |
 | coordinator | evaluates and merges green Builder pull requests | the `Autoland` workflow (GitHub Actions) | Coordinator key in a main-only environment secret |
-| reviewer | AI review receipts | the reviewer Apps | their own keys |
+| reviewer | advisory AI review comments (optional receipt-based bots) | GitHub reviewer App (e.g. Codex) | its own keys |
 | owner | approvals, settings, secrets, deploys | personal account | personal login |
 
 Development flow: [docs/workflow.md](docs/workflow.md). Design: [docs/design.md](docs/design.md). Details and authority limits: [docs/roles.md](docs/roles.md).
@@ -35,7 +35,7 @@ Agent-specific setup: [docs/agents.md](docs/agents.md).
 agentops gh builder pr create -R <owner>/<repo> ...
 agentops doctor
 agentops-pr land <owner>/<repo> 12              # coordinator: merge once green
-agentops-executor run <task-id> [brief.md]       # coordinator: run a task on the executor
+agentops-executor run <task-id> [brief.md]       # developer host: run a task on the executor
 agentops tasks                                   # PRs waiting for a fix by an agent; `agentops tasks claim <repo> <n>`
 ```
 
