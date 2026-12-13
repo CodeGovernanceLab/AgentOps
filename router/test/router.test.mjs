@@ -5,6 +5,7 @@ import { generateKeyPairSync, createPublicKey, verify, createHmac } from "node:c
 import worker, {
   verifySignature,
   targets,
+  autofixTargets,
   telegramAlert,
   sendTelegramAlert,
   appJwt,
@@ -432,4 +433,60 @@ test("checkAutolandWatchdog and scheduled: sends Telegram alert on startup_failu
   tgMessages.length = 0;
   await assert.rejects(() => worker.scheduled({ cron: "23 */2 * * *" }, env), /502/);
   assert.ok(tgMessages.some((m) => m.includes("Reconcile 定时触发失败")));
+});
+
+test("autofixTargets: dispatches only for open non-draft Builder PRs labelled agent:needs-fix", () => {
+  const pr = { number: 19, state: "open", draft: false, user: { login: BUILDER } };
+  const ev = (overrides = {}) => ({
+    action: "labeled",
+    label: { name: "agent:needs-fix" },
+    repository: repo,
+    pull_request: pr,
+    ...overrides,
+  });
+  assert.deepEqual(autofixTargets("pull_request", ev(), BUILDER, OWNERS), [{ repo: "o/r", pr: "19" }]);
+  assert.deepEqual(targets("pull_request", ev(), BUILDER, OWNERS), [], "agent:needs-fix label should not re-trigger Autoland");
+  assert.deepEqual(autofixTargets("pull_request", ev({ label: { name: "owner-approved" } }), BUILDER, OWNERS), []);
+  assert.deepEqual(autofixTargets("pull_request", ev({ action: "unlabeled" }), BUILDER, OWNERS), []);
+  assert.deepEqual(autofixTargets("pull_request", ev({ pull_request: { ...pr, draft: true } }), BUILDER, OWNERS), []);
+  assert.deepEqual(autofixTargets("pull_request", ev({ pull_request: { ...pr, state: "closed" } }), BUILDER, OWNERS), []);
+  assert.deepEqual(autofixTargets("pull_request", ev({ pull_request: { ...pr, user: { login: "someone" } } }), BUILDER, OWNERS), []);
+  assert.deepEqual(autofixTargets("pull_request", ev(), BUILDER, "other-owner"), []);
+  assert.deepEqual(autofixTargets("pull_request", ev(), "", OWNERS), []);
+});
+
+test("fetch: agent:needs-fix label dispatches builder-autofix asynchronously", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const env = {
+    WEBHOOK_SECRET: "s3cret",
+    DISPATCH_REPO: "cg/AgentOps",
+    COORDINATOR_APP_ID: "1",
+    COORDINATOR_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
+    BUILDER_LOGIN: BUILDER,
+    ALLOWED_OWNERS: OWNERS,
+  };
+  const dispatched = [];
+  globalThis.fetch = async (url, init) => {
+    if (url.endsWith("/installation")) return new Response(JSON.stringify({ id: 9 }), { status: 200 });
+    if (url.endsWith("/access_tokens")) return new Response(JSON.stringify({ token: "t" }), { status: 201 });
+    if (url.endsWith("/dispatches")) {
+      dispatched.push(JSON.parse(init.body));
+      return new Response(null, { status: 204 });
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+  const body = JSON.stringify({
+    action: "labeled",
+    label: { name: "agent:needs-fix" },
+    repository: repo,
+    pull_request: { number: 23, state: "open", draft: false, user: { login: BUILDER } },
+  });
+  const req = new Request("https://router.example/", {
+    method: "POST",
+    headers: { "x-github-event": "pull_request", "x-hub-signature-256": sign("s3cret", body) },
+    body,
+  });
+  const res = await worker.fetch(req, env);
+  assert.equal(res.status, 202);
+  assert.deepEqual(dispatched, [{ event_type: "builder-autofix", client_payload: { repo: "o/r", pr: "23" } }]);
 });

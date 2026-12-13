@@ -1,10 +1,13 @@
 name: Builder autofix
 
-# Host- and agent-agnostic Builder fix loop: polls open PRs labelled
-# `agent:needs-fix` across AGENTOPS_OWNERS and invokes the configured
+# Host- and agent-agnostic Builder fix loop: triggered asynchronously via
+# `repository_dispatch` (`builder-autofix`) when a PR is labelled `agent:needs-fix`,
+# with a 2h scheduled poll as a safety fallback. Invokes the configured
 # AGENTOPS_FIX_RUNNER (for example OpenCode CLI) inside an isolated `builder`
 # environment that holds NO Coordinator credentials.
 on:
+  repository_dispatch:
+    types: [builder-autofix]
   schedule:
     - cron: "0 */2 * * *"
   workflow_dispatch:
@@ -32,7 +35,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: builder-autofix-${{ inputs.repo || 'all' }}-${{ inputs.pr || 'poll' }}
+  group: builder-autofix-${{ github.event.client_payload.repo || inputs.repo || 'all' }}-${{ github.event.client_payload.pr || inputs.pr || 'poll' }}
   cancel-in-progress: false
 
 jobs:
@@ -114,9 +117,9 @@ jobs:
         if: steps.guard.outputs.ready == 'true'
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          TARGET_REPO: ${{ inputs.repo }}
-          TARGET_PR: ${{ inputs.pr }}
-          MAX_PRS: ${{ inputs.max_prs || '1' }}
+          TARGET_REPO: ${{ github.event.client_payload.repo || inputs.repo }}
+          TARGET_PR: ${{ github.event.client_payload.pr || inputs.pr }}
+          MAX_PRS: ${{ github.event.client_payload.max_prs || inputs.max_prs || '1' }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
