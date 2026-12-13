@@ -46,6 +46,19 @@ REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SAFE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 AI_RECEIPT_MARK = "ai-review-receipt:v1"
 AI_RECEIPT_RE = re.compile(r"<!--\s*ai-review-receipt:v1\s*(\{.*?\})\s*-->", re.S)
+QUOTA_EXHAUSTED_RE = re.compile(
+    r"(?:"
+    r"\b429\b[^\n]*(?:rate[ -]?limit|too many requests|quota|credit|balance)"
+    r"|(?:rate[ -]?limit|too many requests)[^\n]*\b429\b"
+    r"|\b(?:quota|credit|credits|balance|usage limit|spending limit|monthly limit|daily limit)\s+(?:exceeded|exhausted|depleted|reached)\b"
+    r"|\b(?:insufficient|out of|no remaining)\s+(?:quota|credit|credits|balance|funds)\b"
+    r"|\b(?:exceeded your current quota|rate_limit_exceeded|insufficient_quota|quota_exceeded|billing hard limit)\b"
+    r")",
+    re.I,
+)
+MAX_INLINE_REVIEW_COMMENTS = 20
+MAX_REVIEW_COMMENT_CHARS = 1200
+MAX_REVIEW_CONTEXT_CHARS = 8000
 BATCH_CLEANUP_PREFIX = "chore/weekly-cleanup-"
 BATCH_CLEANUP_LABEL = "batch-hygiene"
 BATCH_CLEANUP_MAX_ATTEMPTS = 1
@@ -128,27 +141,45 @@ def won_claim_race(comments: list[dict], builder: str, my_comment_id: int, head_
     return bool(active_ids) and min(active_ids) == my_comment_id
 
 
+def is_quota_exhausted(stderr: str, stdout: str = "") -> bool:
+    """Return True when runner output indicates quota/credit/rate-limit exhaustion."""
+    combined = "\n".join(part for part in (stderr or "", stdout or "") if part)
+    if not combined:
+        return False
+    return bool(QUOTA_EXHAUSTED_RE.search(combined[-4000:]))
+
+
+def _matches_head_sha(commit_sha: str, head_sha: str) -> bool:
+    if not head_sha:
+        return True
+    csha = (commit_sha or "").strip().lower()
+    return len(csha) >= 7 and head_sha.lower().startswith(csha[:12])
+
+
 def extract_review_context(
     comments: list[dict],
     coordinator: str,
     reviewers: set[str],
     head_sha: str = "",
+    pr_review_comments: list[dict] | None = None,
+    pr_reviews: list[dict] | None = None,
 ) -> tuple[str, str]:
     """Return (latest_autoland_comment, latest_trusted_ai_review_comment).
 
     Fails closed for AI review comments: requires a configured reviewer bot
     slug (normalized via ``al.norm_login``) and matching ``commit_sha`` when
-    ``head_sha`` is provided.
+    ``head_sha`` is provided. Supports both issue-comment ``ai-review-receipt:v1``
+    payloads and inline PR review comments / reviews (e.g. Codex).
     """
     autoland_body = ""
-    review_body = ""
+    issue_review_body = ""
     normalized_reviewers = {al.norm_login(r) for r in reviewers if r.strip()}
     for c in reversed(comments):
         body = c.get("body") or ""
         user = c.get("user") or {}
         if not autoland_body and al.is_bot(user, coordinator) and body.startswith(al.STATE_MARK):
             autoland_body = body
-        if not review_body and normalized_reviewers and AI_RECEIPT_MARK in body:
+        if not issue_review_body and normalized_reviewers and AI_RECEIPT_MARK in body:
             if any(al.is_bot(user, slug) for slug in normalized_reviewers):
                 if head_sha:
                     m = AI_RECEIPT_RE.search(body)
@@ -159,11 +190,56 @@ def extract_review_context(
                         csha = ((receipt.get("review") or {}).get("commit_sha")) or ""
                     except (ValueError, AttributeError):
                         continue
-                    if not csha or not head_sha.startswith(csha[:12]):
+                    if not _matches_head_sha(csha, head_sha):
                         continue
-                review_body = body
-        if autoland_body and review_body:
+                issue_review_body = body
+        if autoland_body and issue_review_body:
             break
+
+    inline_parts: list[str] = []
+    if normalized_reviewers and pr_review_comments:
+        for rc in pr_review_comments:
+            if len(inline_parts) >= MAX_INLINE_REVIEW_COMMENTS:
+                break
+            user = rc.get("user") or {}
+            if not any(al.is_bot(user, slug) for slug in normalized_reviewers):
+                continue
+            csha = str(rc.get("commit_id") or rc.get("original_commit_id") or "").strip()
+            if not _matches_head_sha(csha, head_sha):
+                continue
+            if "line" in rc and rc.get("line") is None and rc.get("subject_type") != "file":
+                continue
+            body = (rc.get("body") or "").strip()
+            if not body:
+                continue
+            path = (rc.get("path") or "").strip()
+            line = rc.get("line") or rc.get("original_line")
+            loc = f"{path}:{line}" if path and line else (path or "PR")
+            if len(body) > MAX_REVIEW_COMMENT_CHARS:
+                body = body[: MAX_REVIEW_COMMENT_CHARS - 3].rstrip() + "..."
+            inline_parts.append(f"- `{loc}`:\n{body}")
+
+    review_sections: list[str] = []
+    if issue_review_body:
+        review_sections.append(issue_review_body.strip())
+    if inline_parts:
+        review_sections.append("\n\n".join(inline_parts))
+    if not review_sections and normalized_reviewers and pr_reviews:
+        for rv in reversed(pr_reviews):
+            user = rv.get("user") or {}
+            if not any(al.is_bot(user, slug) for slug in normalized_reviewers):
+                continue
+            csha = str(rv.get("commit_id") or "").strip()
+            if not _matches_head_sha(csha, head_sha):
+                continue
+            body = (rv.get("body") or "").strip()
+            if body:
+                review_sections.append(body)
+                break
+
+    review_body = "\n\n".join(review_sections).strip()
+    if len(review_body) > MAX_REVIEW_CONTEXT_CHARS:
+        review_body = review_body[: MAX_REVIEW_CONTEXT_CHARS - 3].rstrip() + "..."
     return autoland_body, review_body
 
 
@@ -382,7 +458,19 @@ class FixWorker:
         if claim_status != "claimed":
             return "skipped", f"{repo}#{n}: {claim_reason}"
 
-        autoland_c, review_c = extract_review_context(comments, self.coordinator, self.reviewers, head_sha=head_sha)
+        pr_review_comments: list[dict] = []
+        pr_reviews: list[dict] = []
+        if self.reviewers:
+            pr_review_comments = gh.pages(f"/repos/{repo}/pulls/{n}/comments") or []
+            pr_reviews = gh.pages(f"/repos/{repo}/pulls/{n}/reviews") or []
+        autoland_c, review_c = extract_review_context(
+            comments,
+            self.coordinator,
+            self.reviewers,
+            head_sha=head_sha,
+            pr_review_comments=pr_review_comments,
+            pr_reviews=pr_reviews,
+        )
         prompt = build_fix_prompt(repo, pr_obj, autoland_c, review_c)
         mirror: Path | None = None
         wt: Path | None = None
@@ -405,6 +493,9 @@ class FixWorker:
             res = self.run_cmd(cmd, input=prompt, cwd=str(wt), env=env, timeout=self.timeout, capture_output=True, text=True)
             if res.returncode != 0:
                 tail = ((res.stderr or res.stdout or "").strip().splitlines() or [""])[-1][:200]
+                if is_quota_exhausted(res.stderr or "", res.stdout or ""):
+                    self.err_out(f"{repo}#{n}: runner quota exhausted (skipped; no fallback): {tail}")
+                    return "quota_exhausted", f"{repo}#{n}: skipped (runner quota exhausted)"
                 self.err_out(f"{repo}#{n}: runner exited {res.returncode}: {tail}")
                 return "error", f"{repo}#{n}: runner exited {res.returncode}"
             refreshed = gh.get(f"/repos/{repo}/pulls/{n}") or {}
@@ -442,6 +533,8 @@ class FixWorker:
             outcome, msg = self.process_pr(r, n, lease_hours=lease_hours)
             self.out(msg)
             results.append((outcome, msg))
+            if outcome == "quota_exhausted":
+                break
             if outcome in ("acted", "error", "timeout"):
                 acted += 1
         return results
