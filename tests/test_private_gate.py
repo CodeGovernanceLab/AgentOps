@@ -44,7 +44,7 @@ class PrivateGateLoaderTests(unittest.TestCase):
         gh_cgl = _FakeGitHub({f"/repos/CodeGovernanceLab/PrGovernance/contents/local/merge_gate.py?ref={'a' * 40}": _b64(script)})
         code, err = load_private_gate(
             gh=gh_priv,
-            repo="PigbibiGovOps/TravelComplianceWatch",
+            repo="org/private-repo",
             gate_hashes={digest},
             canonical_gate=canonical,
             api_for_owner=lambda owner: gh_cgl if owner == "CodeGovernanceLab" else None,

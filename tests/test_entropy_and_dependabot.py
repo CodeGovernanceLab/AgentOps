@@ -44,13 +44,18 @@ class EntropySweepTests(unittest.TestCase):
                 "def long_fn(x):\n" + "    x += 1\n" * 15 + "    return x\n",
                 encoding="utf-8",
             )
+            (root / "bin").mkdir()
+            (root / "bin/tool").write_text(
+                "#!/usr/bin/env python3\ndef cli_fn(x):\n" + "    x += 1\n" * 12 + "    return x\n",
+                encoding="utf-8",
+            )
             report = sweep.scan_repository(root, max_lines=10, max_complexity=5, max_function_lines=10)
             self.assertTrue(report["has_vendored_gate"])
-            self.assertEqual(report["oversized_files"], [(17, "src/big.py")])
-            self.assertEqual(len(report["hot_functions"]), 1)
+            self.assertIn((17, "src/big.py"), report["oversized_files"])
+            self.assertEqual(len(report["hot_functions"]), 2)
             md = sweep.format_markdown(report)
             self.assertIn("src/big.py", md)
-            self.assertIn("long_fn", md)
+            self.assertIn("bin/tool:cli_fn", md)
 
 
 if __name__ == "__main__":

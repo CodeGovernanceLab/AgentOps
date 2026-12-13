@@ -1858,13 +1858,13 @@ class Coordinator:
         if NEEDS_FIX in labels:
             self.label(gh, repo, n, labels, remove=[NEEDS_FIX]); labels.discard(NEEDS_FIX)
         if st.get("dependabot_rebase_head") == sha:
-            rej = find_dependabot_rebase_rejection(comments)
+            rej = find_dependabot_rebase_rejection(comments, since=str(st.get("dependabot_rebase_at") or ""))
             if rej:
                 return self.escalate(gh, repo, n, labels, cid, st, rej, context=ctx)
             return self.waiting(gh, repo, n, labels, cid, st, pol, "Dependabot rebase for this head")
         status, data = self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": "@dependabot rebase"})
         if status < 300:
-            st["dependabot_rebase_head"] = sha
+            st["dependabot_rebase_head"], st["dependabot_rebase_at"] = sha, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             reason_tag = "polluted history" if polluted else "behind base"
             self.save_state(gh, repo, n, cid, st, f"requested `@dependabot rebase` ({reason_tag}) for `{sha[:7]}`")
             return self.say(repo, n, "requested dependabot rebase")

@@ -73,6 +73,13 @@ def _mccabe(body: list[ast.stmt]) -> int:
     return score
 
 
+def _is_python_source(rel: str, raw: bytes) -> bool:
+    if rel.endswith(".py"):
+        return True
+    first = raw.splitlines()[:1]
+    return bool(first and first[0].startswith(b"#!") and b"python" in first[0].lower())
+
+
 def _scan_python_functions(rel: str, text: str) -> list[tuple[str, str, int, int]]:
     try:
         tree = ast.parse(text)
@@ -108,7 +115,7 @@ def scan_repository(
         loc = raw.count(b"\n") + (0 if not raw or raw.endswith(b"\n") else 1)
         if loc > max_lines:
             oversized_files.append((loc, rel))
-        if rel.endswith(".py"):
+        if _is_python_source(rel, raw):
             text = raw.decode("utf-8", errors="ignore")
             for fpath, fname, cc, flines in _scan_python_functions(rel, text):
                 if cc > max_complexity or flines > max_function_lines:
