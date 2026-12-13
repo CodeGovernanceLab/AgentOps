@@ -3,6 +3,17 @@
 // It holds no merge logic. It verifies the webhook signature, maps the event to (repo, PR number
 // or head sha), and sends repository_dispatch events to the AgentOps repository.
 
+import {
+  buildDecisionCardPayload,
+  buildInitialKeyboard,
+  formatWorkflowAlert,
+  handleTelegramWebhook,
+  normalizeBotLogin,
+  resolveLocale,
+  signCallback,
+  verifyCallback,
+} from "./telegram.js";
+
 const API = "https://api.github.com";
 const TELEGRAM_API = "https://api.telegram.org";
 const UA = "agentops-router";
@@ -248,77 +259,21 @@ export async function checkAutolandWatchdog(env, fetchImpl = fetch, nowMs = Date
   return { alerted, message: msg };
 }
 
-// Owner-facing summary of an Autoland escalation, in plain Chinese: what, why, and what to tap.
-const REASON_ZH = [
-  [/changes the coordinator itself/i, "改动了 Autoland 自身（治理核心）"],
-  [/merging this repository deploys/i, "合并后会触发部署"],
-  [/changes owner paths/i, "改动了受保护路径（治理规则 / CODEOWNERS 等）"],
-  [/GitHub refused the merge with 403|must merge manually/i, "GitHub 拒绝了自动合并"],
-  [/\.github\/workflows/i, "改动了有权限的 workflow（密钥 / 环境 / 写权限 / 云凭据）"],
-  [/risk-gate/i, "风险门禁要求你批准"],
-  [/no progress/i, "AI 多轮修复没有进展，需要你看一眼"],
-  [/waiting too long/i, "等待超时"],
-  [/Dependabot/i, "Dependabot 更新需要你决定"],
-];
-const ACTION_ZH = [
-  [/must merge manually/i, "勾选 owner-approved 后，点 Merge pull request"],
-  [/Add `owner-approved`/i, "打开链接 → Labels 勾选 owner-approved → 自动合并（不同意就不勾）"],
-  [/Review blockers/i, "看 PR 里列出的问题：回复一句指导，或者直接 Close"],
-];
-
-function pick(table, text, fallback) {
-  for (const [re, zh] of table) if (re.test(text)) return zh;
-  return fallback;
-}
-
 const DEFAULT_COORDINATOR_LOGIN = "cgl-agent-coordinator[bot]";
-const FIELD_MAX = 200;
 
-function clip(text, max = FIELD_MAX) {
-  return text.length > max ? text.slice(0, max - 3) + "..." : text;
-}
+export {
+  buildDecisionCardPayload,
+  buildInitialKeyboard,
+  handleTelegramWebhook,
+  normalizeBotLogin,
+  resolveLocale,
+  signCallback,
+  verifyCallback,
+};
 
-// One card list item, on one line: `- **Name**: value`.
-function cardField(body, name) {
-  const m = body.match(new RegExp(`^- \\*\\*${name}\\*\\*:[ \\t]*([^\\n]+)$`, "m"));
-  return m ? clip(m[1].trim()) : "";
-}
-
-function normalizeBotLogin(login) {
-  const s = String(login || "").trim().toLowerCase();
-  if (!s) return "";
-  return s.endsWith("[bot]") ? s : `${s}[bot]`;
-}
-
-export function decisionCardAlert(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGIN) {
-  const c = p.comment;
-  const issue = p.issue;
-  if (p.action !== "created" || !c || !issue) return null;
-  const expected = normalizeBotLogin(coordinatorLogin || DEFAULT_COORDINATOR_LOGIN);
-  if (normalizeBotLogin(c.user?.login) !== expected || c.user?.type !== "Bot") return null;
-  const body = String(c.body || "");
-  const head = body.match(/^@\S+ needs a human: (.+?)\.?\s*$/m);
-  if (!head) return null;
-  const reason = head[1];
-  const action = cardField(body, "Action / rollback");
-  const kind = issue.pull_request ? "PR" : "Issue";
-  const lines = [
-    `🔴 需要你处理 · ${p.repository.full_name}#${issue.number}`,
-    `${kind}: ${clip(issue.title || "-")}`,
-    `原因: ${pick(REASON_ZH, reason, "需要你决定")}`,
-    `  (${clip(reason, 160)})`,
-  ];
-  const summary = cardField(body, "Decision summary");
-  const scope = cardField(body, "Diff scope");
-  const ci = cardField(body, "CI checks");
-  const ai = cardField(body, "AI review");
-  if (summary) lines.push(`摘要: ${summary}`);
-  if (scope) lines.push(`规模: ${scope}`);
-  if (ci) lines.push(`CI: ${ci}`);
-  if (ai) lines.push(`AI 审查: ${ai}`);
-  lines.push(`你要做: ${pick(ACTION_ZH, action, "打开链接看 Autoland 的说明")}`);
-  if (issue.html_url) lines.push(issue.html_url);
-  return lines.join("\n");
+export function decisionCardAlert(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGIN, locale = "en") {
+  const payload = buildDecisionCardPayload(p, coordinatorLogin, locale);
+  return payload ? payload.text : null;
 }
 
 export function shouldAlertWorkflowRun(run, alertWorkflows = "") {
@@ -335,7 +290,14 @@ export function shouldAlertWorkflowRun(run, alertWorkflows = "") {
   return CRITICAL_ALERT_WORKFLOW_RE.test(name);
 }
 
-export function telegramAlert(event, p, allowedOwners = "", coordinatorLogin = DEFAULT_COORDINATOR_LOGIN, alertWorkflows = "") {
+export function telegramAlert(
+  event,
+  p,
+  allowedOwners = "",
+  coordinatorLogin = DEFAULT_COORDINATOR_LOGIN,
+  alertWorkflows = "",
+  locale = "en",
+) {
   const repo = p.repository?.full_name;
   if (!repo) return null;
   const owners = allowedOwners.split(/[\s,]+/).filter(Boolean).map((o) => o.toLowerCase());
@@ -343,21 +305,14 @@ export function telegramAlert(event, p, allowedOwners = "", coordinatorLogin = D
   if (event === "workflow_run") {
     const run = p.workflow_run;
     if (p.action !== "completed" || !shouldAlertWorkflowRun(run, alertWorkflows)) return null;
-    const lines = [
-      `⚠️ 关键 Actions 失败 · ${repo}`,
-      `Workflow: ${run.name || "unknown"}（触发: ${run.event || "unknown"}，分支: ${run.head_branch || "-"}）`,
-      `结论: ${run.conclusion}`,
-      "你要做: 涉及部署、实盘或治理核心，请打开日志确认是否需要介入或回滚",
-    ];
-    if (run.html_url) lines.push(run.html_url);
-    return lines.join("\n");
+    return formatWorkflowAlert(repo, run, locale);
   }
   // Escalations are announced once, from the decision card Autoland posts with the needs-human label.
-  if (event === "issue_comment") return decisionCardAlert(p, coordinatorLogin);
+  if (event === "issue_comment") return decisionCardAlert(p, coordinatorLogin, locale);
   return null;
 }
 
-export async function sendTelegramAlert(env, text, fetchImpl = fetch) {
+export async function sendTelegramAlert(env, text, fetchImpl = fetch, replyMarkup = undefined) {
   const token = String(env.TELEGRAM_BOT_TOKEN || "").trim();
   const chatId = String(env.TELEGRAM_CHAT_ID || "").trim();
   if (!token || !chatId || !text) return false;
@@ -368,6 +323,7 @@ export async function sendTelegramAlert(env, text, fetchImpl = fetch) {
       chat_id: chatId,
       text,
       disable_web_page_preview: true,
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
     }),
   });
   if (!res.ok) throw new Error(`Telegram sendMessage: ${res.status}`);
@@ -377,6 +333,10 @@ export async function sendTelegramAlert(env, text, fetchImpl = fetch) {
 export default {
   async fetch(request, env) {
     if (request.method !== "POST") return new Response("agentops-router\n", { status: 200 });
+    const url = new URL(request.url);
+    if (url.pathname === "/telegram") {
+      return handleTelegramWebhook(request, env);
+    }
     const body = await request.text();
     if (!(await verifySignature(env.WEBHOOK_SECRET, body, request.headers.get("x-hub-signature-256")))) {
       return new Response("bad signature\n", { status: 401 });
@@ -384,17 +344,24 @@ export default {
     const event = request.headers.get("x-github-event") || "";
     let payload;
     try { payload = JSON.parse(body); } catch { return new Response("bad json\n", { status: 400 }); }
+    const locale = resolveLocale(env.TELEGRAM_LOCALE);
     const alertText = telegramAlert(
       event,
       payload,
       env.ALLOWED_OWNERS || "",
       env.COORDINATOR_LOGIN || undefined,
       env.ALERT_WORKFLOWS || "",
+      locale,
     );
+    let replyMarkup;
+    if (alertText && event === "issue_comment" && env.TELEGRAM_WEBHOOK_SECRET && env.TELEGRAM_OWNER_USER_ID) {
+      const card = buildDecisionCardPayload(payload, env.COORDINATOR_LOGIN || undefined, locale);
+      if (card) replyMarkup = await buildInitialKeyboard(card, env.TELEGRAM_WEBHOOK_SECRET);
+    }
     let alerted = false;
     if (alertText) {
       try {
-        alerted = await sendTelegramAlert(env, alertText);
+        alerted = await sendTelegramAlert(env, alertText, fetch, replyMarkup);
       } catch (err) {
         console.error("telegram alert failed:", String(err));
       }

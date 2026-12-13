@@ -745,6 +745,44 @@ class AutolandTests(unittest.TestCase):
         )
         self.assertIn("- **Decision summary**: 仅调整部署路由过滤规则，建议直接批准", card_dec)
 
+        # Independent diff brief separates neutral diff analysis from author note and attaches signed decision metadata.
+        card_indep = al.Coordinator.format_decision_card(
+            "boss",
+            "changes owner paths: schwab/auth.py",
+            context={
+                "pr": dec_pr,
+                "runs": [ok_run],
+                "statuses": {},
+                "found": [],
+                "independent_brief": "修改 OAuth 刷新重试逻辑；涉及券商认证凭据路径；已有单测覆盖",
+                "sensitive_files": ["src/schwab/auth.py"],
+                "head_sha": SHA,
+                "repo": REPO,
+                "pr_number": 1,
+                "deploy": False,
+            },
+        )
+        self.assertIn("- **Independent diff brief**: 修改 OAuth 刷新重试逻辑", card_indep)
+        self.assertIn("- **Author note**: 仅调整部署路由过滤规则", card_indep)
+        self.assertIn("- **Sensitive files**: `src/schwab/auth.py`", card_indep)
+        self.assertIn(f'"head_sha": "{SHA}"', card_indep)
+
+        # generate_independent_brief redacts secrets in diff and fails open on errors.
+        seen_prompts = []
+        coord = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss", "AGENTOPS_TELEGRAM_LOCALE": "zh"},
+            brief_fn=lambda sys_p, usr_p: (seen_prompts.append((sys_p, usr_p)) or "行为改动说明；风险可控；已测"),
+        )
+        brief = coord.generate_independent_brief(
+            REPO, 1, "changes owner paths",
+            [{"filename": "auth.py", "status": "modified", "additions": 2, "deletions": 1, "patch": "+token = 'supersecretvalue123'"}],
+        )
+        self.assertEqual(brief, "行为改动说明；风险可控；已测")
+        self.assertIn("[REDACTED]", seen_prompts[0][1])
+        self.assertNotIn("supersecretvalue123", seen_prompts[0][1])
+        coord_fail = al.Coordinator({"AGENTOPS_OWNERS": "acme"}, brief_fn=lambda *_: (_ for _ in ()).throw(RuntimeError("boom")))
+        self.assertEqual(coord_fail.generate_independent_brief(REPO, 1, "r", [{"filename": "a.py", "patch": "+x"}]), "")
+
         # Non-contextual escalations stay concise without stub placeholder rows.
         plain = al.Coordinator.format_decision_card("boss", "private gate missing")
         self.assertNotIn("Owner Decision Card", plain)
