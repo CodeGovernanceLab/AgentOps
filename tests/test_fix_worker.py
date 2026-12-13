@@ -323,6 +323,50 @@ class FixWorkerTests(unittest.TestCase):
         self.assertIn("runner exited 1", res[0][1])
         self.assertTrue(any("boom" in e for e in errors))
 
+    def test_batch_cleanup_pr_is_capped_at_one_attempt(self):
+        expired = (fw.al.now() - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        one_attempt = {
+            "id": 10,
+            "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+            "body": f'{fw.tasks_mod.CLAIM_MARK}{json.dumps({"agent": "a", "until": expired, "head": SHA1[:12]})} -->',
+        }
+        pr = make_pr(changed_files=2, additions=20, deletions=10)
+        pr["head"]["ref"] = "chore/weekly-cleanup-2026-12-14"
+        gh = FakeGitHub({
+            f"/repos/{REPO}/pulls/7": pr,
+            f"/repos/{REPO}/issues/7/comments": [one_attempt],
+        })
+        w = fw.FixWorker(
+            {"AGENTOPS_AGENT": "codex@workstation", "AGENTOPS_FIX_MAX_ATTEMPTS": "3", "AGENTOPS_FIX_RUNNER": "true"},
+            token_fn=lambda r, o: "tok",
+            client=lambda tok: gh,
+            out=lambda *_: None,
+        )
+        outcome, msg = w.process_pr(REPO, 7)
+        self.assertEqual(outcome, "skipped")
+        self.assertIn("max 1 attempts reached", msg)
+
+    def test_batch_cleanup_pr_skips_when_diff_budget_exceeded(self):
+        pr = make_pr(
+            labels=[{"name": "agent:needs-fix"}, {"name": "batch-hygiene"}],
+            changed_files=6,
+            additions=50,
+            deletions=10,
+        )
+        gh = FakeGitHub({
+            f"/repos/{REPO}/pulls/7": pr,
+            f"/repos/{REPO}/issues/7/comments": [],
+        })
+        w = fw.FixWorker(
+            {"AGENTOPS_AGENT": "codex@workstation", "AGENTOPS_FIX_RUNNER": "true"},
+            token_fn=lambda r, o: "tok",
+            client=lambda tok: gh,
+            out=lambda *_: None,
+        )
+        outcome, msg = w.process_pr(REPO, 7)
+        self.assertEqual(outcome, "skipped")
+        self.assertIn("batch cleanup budget exceeded", msg)
+
 
 if __name__ == "__main__":
     unittest.main()
