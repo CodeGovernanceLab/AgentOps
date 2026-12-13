@@ -117,6 +117,8 @@ jobs:
         if: steps.guard.outputs.ready == 'true'
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          AGENTOPS_FIX_FALLBACK_RUNNER: ${{ vars.AGENTOPS_FIX_FALLBACK_RUNNER }}
           TARGET_REPO: ${{ github.event.client_payload.repo || inputs.repo }}
           TARGET_PR: ${{ github.event.client_payload.pr || inputs.pr }}
           MAX_PRS: ${{ github.event.client_payload.max_prs || inputs.max_prs || '1' }}
@@ -128,6 +130,12 @@ jobs:
             model_arg="$OPENCODE_MODEL"
             [[ "$model_arg" == */* ]] || model_arg="opencode-go/$model_arg"
             export AGENTOPS_FIX_RUNNER="${AGENTOPS_FIX_RUNNER} --model ${model_arg}"
+          fi
+          if [ -z "${AGENTOPS_FIX_FALLBACK_RUNNER:-}" ] && [ -n "${DEEPSEEK_API_KEY:-}" ]; then
+            export AGENTOPS_FIX_FALLBACK_RUNNER="opencode run --pure --auto --model deepseek/deepseek-chat"
+          fi
+          if [ -n "${AGENTOPS_FIX_FALLBACK_RUNNER:-}" ]; then
+            printf 'AGENTOPS_FIX_FALLBACK_RUNNER="%s"\n' "$AGENTOPS_FIX_FALLBACK_RUNNER" >> "$AGENTOPS_CONFIG"
           fi
           args=(--max-prs "$MAX_PRS")
           if [ "$DRY_RUN" = "true" ]; then

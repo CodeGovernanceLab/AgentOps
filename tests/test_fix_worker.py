@@ -323,6 +323,38 @@ class FixWorkerTests(unittest.TestCase):
         self.assertIn("runner exited 1", res[0][1])
         self.assertTrue(any("boom" in e for e in errors))
 
+    def test_fallback_runner_is_used_once_when_primary_runner_fails(self):
+        gh = FakeGitHub({
+            f"/repos/{REPO}/pulls/7": make_pr(number=7),
+            f"/repos/{REPO}/issues/7/comments": [],
+        })
+        seen_cmds = []
+
+        def fake_run(cmd, **kw):
+            seen_cmds.append(cmd)
+            if cmd[0] == "primary-runner":
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="quota exceeded")
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        w = fw.FixWorker(
+            {
+                "AGENTOPS_AGENT": "codex@workstation",
+                "AGENTOPS_FIX_RUNNER": "primary-runner --primary",
+                "AGENTOPS_FIX_FALLBACK_RUNNER": "fallback-runner --deepseek",
+            },
+            token_fn=lambda r, o: "tok",
+            client=lambda tok: gh,
+            out=lambda *_: None,
+            err_out=lambda *_: None,
+            run_cmd=fake_run,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            w._prepare_worktree = lambda r, ref, sha: (Path(td), Path(td))
+            w._cleanup_worktree = lambda m, wt: None
+            outcome, _ = w.process_pr(REPO, 7)
+        self.assertEqual(outcome, "acted")
+        self.assertEqual(seen_cmds, [["primary-runner", "--primary"], ["fallback-runner", "--deepseek"]])
+
 
 if __name__ == "__main__":
     unittest.main()

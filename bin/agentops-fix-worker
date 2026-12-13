@@ -222,6 +222,7 @@ class FixWorker:
         self.authors = (cfg.get("AGENTOPS_AUTHORS") or "").split() or [f"{self.builder}[bot]"]
         self.reviewers = {al.norm_login(r) for r in (cfg.get("AGENTOPS_REVIEWER_LOGINS") or "").split() if r.strip()}
         self.runner = (cfg.get("AGENTOPS_FIX_RUNNER") or "").strip()
+        self.fallback_runner = (cfg.get("AGENTOPS_FIX_FALLBACK_RUNNER") or "").strip()
         self.agent_dir = Path(os.path.expanduser(cfg.get("AGENTOPS_AGENT_DIR") or "~/agent-work"))
         try:
             self.timeout = max(30, int(float(cfg.get("AGENTOPS_FIX_TIMEOUT") or 1200)))
@@ -372,6 +373,11 @@ class FixWorker:
             })
             cmd = shlex.split(self.runner)
             res = self.run_cmd(cmd, input=prompt, cwd=str(wt), env=env, timeout=self.timeout, capture_output=True, text=True)
+            if res.returncode != 0 and self.fallback_runner:
+                tail = ((res.stderr or res.stdout or "").strip().splitlines() or [""])[-1][:200]
+                self.err_out(f"{repo}#{n}: primary runner exited {res.returncode} ({tail}); trying fallback runner")
+                fb_cmd = shlex.split(self.fallback_runner)
+                res = self.run_cmd(fb_cmd, input=prompt, cwd=str(wt), env=env, timeout=self.timeout, capture_output=True, text=True)
             if res.returncode != 0:
                 tail = ((res.stderr or res.stdout or "").strip().splitlines() or [""])[-1][:200]
                 self.err_out(f"{repo}#{n}: runner exited {res.returncode}: {tail}")
