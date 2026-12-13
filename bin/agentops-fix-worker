@@ -412,6 +412,9 @@ class FixWorker:
             if new_sha != head_sha:
                 return "acted", f"{repo}#{n}: pushed fix {new_sha[:7]}"
             return "acted", f"{repo}#{n}: runner finished without pushing a new commit"
+        except subprocess.TimeoutExpired:
+            self.err_out(f"{repo}#{n}: runner timed out after {self.timeout}s (deferred; attempt recorded)")
+            return "timeout", f"{repo}#{n}: runner timed out after {self.timeout}s"
         except Exception as err:
             self.err_out(f"{repo}#{n}: worker error ({type(err).__name__}): {err}")
             return "error", f"{repo}#{n}: worker error ({type(err).__name__})"
@@ -439,7 +442,7 @@ class FixWorker:
             outcome, msg = self.process_pr(r, n, lease_hours=lease_hours)
             self.out(msg)
             results.append((outcome, msg))
-            if outcome in ("acted", "error"):
+            if outcome in ("acted", "error", "timeout"):
                 acted += 1
         return results
 

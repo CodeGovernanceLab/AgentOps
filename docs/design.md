@@ -78,7 +78,7 @@ the identifiers of blocking review findings.
 - The same fingerprint `stuck.same_fingerprint` times in a row, an A-B-A
   oscillation, or a growing number of blocking findings means stuck:
   `needs-human`.
-- `stuck.max_fix_rounds` (default 2): a head that is still blocked after that
+- `stuck.max_fix_rounds` (default 5): a head that is still blocked after that
   many fix pushes becomes `needs-human`. Set `0` to turn the cap off.
 - `stuck.max_hours` is a coarse safety budget per PR, not a work limit.
 
@@ -108,7 +108,7 @@ repository overrides only what differs.
   "blocking_severity": "P2",
   "owner_paths": [],
   "lease_hours": 12,
-  "stuck": { "same_fingerprint": 3, "oscillation": true, "max_hours": 72, "max_fix_rounds": 2 }
+  "stuck": { "same_fingerprint": 3, "oscillation": true, "max_hours": 72, "max_fix_rounds": 5 }
 }
 ```
 
