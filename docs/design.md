@@ -195,9 +195,10 @@ With `dependabot[bot]` in `AGENTOPS_AUTHORS`:
 - Only the Coordinator App can update default branches (repository rules);
   Builder pushes branches only.
 - The Coordinator never executes unreviewed code from the repository it
-  evaluates. A private `governance/merge_gate.py` runs only if its sha256 is in
-  `gates/allowlist.json` (versions merged through PrGovernance review or by the
-  owner); otherwise the PR is escalated.
+  evaluates. Private repositories may omit a vendored `governance/merge_gate.py`
+  and use the pinned canonical `CodeGovernanceLab/PrGovernance` copy declared in
+  `gates/allowlist.json` (`canonical_gate`); any vendored copy runs only if its
+  sha256 is in `gates/allowlist.json`, otherwise the PR is escalated.
 - Owner and account identifiers come from repository variables, not committed
   files.
 - Review gating uses head-bound receipts; GitHub conversation resolution is not

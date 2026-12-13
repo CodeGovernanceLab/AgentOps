@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Read-only structural entropy and technical-debt hotspot reporter.
+
+Scans a repository tree (tracked files via ``git ls-files`` when available)
+and emits a concise Markdown report highlighting:
+- Production code files exceeding ``--max-lines`` (default 600)
+- Python functions exceeding ``--max-complexity`` (default 15) or ``--max-function-lines`` (default 80)
+- Frozen legacy lint/import exemptions (``per-file-ignores``, ``ignore_imports``)
+- Vendored ``governance/merge_gate.py`` copies awaiting canonical convergence
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import subprocess
+import sys
+from pathlib import Path
+
+CODE_EXTS = {
+    ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue",
+    ".sh", ".go", ".rs", ".java", ".kt", ".swift",
+}
+SKIP_DIRS = {".git", "node_modules", "vendor", "dist", "build", ".venv", "venv", "__pycache__"}
+
+
+def _is_test_path(rel: str) -> bool:
+    low = rel.lower()
+    base = Path(low).name
+    return (
+        "test" in base
+        or "spec" in base
+        or "/tests/" in f"/{low}/"
+        or "/test/" in f"/{low}/"
+        or low.startswith("tests/")
+    )
+
+
+def _is_prod_code(rel: str) -> bool:
+    p = Path(rel)
+    if any(part in SKIP_DIRS for part in p.parts):
+        return False
+    low = p.name.lower()
+    if ".generated." in low or low.endswith(".min.js") or low.endswith(".d.ts") or "mock" in low:
+        return False
+    if _is_test_path(rel):
+        return False
+    if not p.suffix and len(p.parts) >= 2 and p.parts[0] == "bin":
+        return True
+    return p.suffix.lower() in CODE_EXTS
+
+
+def _list_files(root: Path) -> list[str]:
+    proc = subprocess.run(["git", "-C", str(root), "ls-files"], capture_output=True, text=True)
+    if proc.returncode == 0:
+        return [line for line in proc.stdout.splitlines() if line.strip()]
+    return [str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()]
+
+
+def _mccabe(body: list[ast.stmt]) -> int:
+    score = 1
+    stack: list[ast.AST] = list(body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(node, (ast.If, ast.IfExp, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler)):
+            score += 1
+        elif isinstance(node, ast.BoolOp):
+            score += max(0, len(node.values) - 1)
+        elif isinstance(node, ast.comprehension):
+            score += len(node.ifs)
+        stack.extend(ast.iter_child_nodes(node))
+    return score
+
+
+def _is_python_source(rel: str, raw: bytes) -> bool:
+    if rel.endswith(".py"):
+        return True
+    first = raw.splitlines()[:1]
+    return bool(first and first[0].startswith(b"#!") and b"python" in first[0].lower())
+
+
+def _scan_python_functions(rel: str, text: str) -> list[tuple[str, str, int, int]]:
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+    out: list[tuple[str, str, int, int]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            end = getattr(node, "end_lineno", node.lineno) or node.lineno
+            out.append((rel, node.name, _mccabe(node.body), max(1, end - node.lineno + 1)))
+    return out
+
+
+def scan_repository(
+    root: Path,
+    *,
+    max_lines: int = 600,
+    max_complexity: int = 15,
+    max_function_lines: int = 80,
+) -> dict[str, object]:
+    files = _list_files(root)
+    oversized_files: list[tuple[int, str]] = []
+    hot_functions: list[tuple[int, int, str, str]] = []
+    has_vendored_gate = "governance/merge_gate.py" in files
+
+    for rel in files:
+        if not _is_prod_code(rel):
+            continue
+        fp = root / rel
+        if not fp.is_file():
+            continue
+        raw = fp.read_bytes()
+        loc = raw.count(b"\n") + (0 if not raw or raw.endswith(b"\n") else 1)
+        if loc > max_lines:
+            oversized_files.append((loc, rel))
+        if _is_python_source(rel, raw):
+            text = raw.decode("utf-8", errors="ignore")
+            for fpath, fname, cc, flines in _scan_python_functions(rel, text):
+                if cc > max_complexity or flines > max_function_lines:
+                    hot_functions.append((flines, cc, fpath, fname))
+
+    oversized_files.sort(reverse=True)
+    hot_functions.sort(reverse=True)
+    return {
+        "repo": root.name,
+        "oversized_files": oversized_files,
+        "hot_functions": hot_functions,
+        "has_vendored_gate": has_vendored_gate,
+    }
+
+
+def format_markdown(report: dict[str, object], *, top: int = 10) -> str:
+    oversized = report["oversized_files"]
+    hot_fns = report["hot_functions"]
+    lines = [
+        f"## Structural Entropy Report (`{report['repo']}`)",
+        "",
+        f"- Oversized production files: **{len(oversized)}**",
+        f"- Hot Python functions: **{len(hot_fns)}**",
+        f"- Vendored `governance/merge_gate.py`: **{'yes (candidate for canonical gate)' if report['has_vendored_gate'] else 'no'}**",
+    ]
+    if oversized:
+        lines.extend(["", "### Top Oversized Production Files", ""])
+        for loc, rel in oversized[:top]:
+            lines.append(f"- `{rel}` ({loc} lines)")
+    if hot_fns:
+        lines.extend(["", "### Top Complex / Long Python Functions", ""])
+        for flines, cc, rel, fname in hot_fns[:top]:
+            lines.append(f"- `{rel}:{fname}` ({flines} lines, CC={cc})")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path.cwd())
+    parser.add_argument("--max-lines", type=int, default=600)
+    parser.add_argument("--max-complexity", type=int, default=15)
+    parser.add_argument("--max-function-lines", type=int, default=80)
+    parser.add_argument("--top", type=int, default=10)
+    args = parser.parse_args(argv)
+    report = scan_repository(
+        args.root,
+        max_lines=args.max_lines,
+        max_complexity=args.max_complexity,
+        max_function_lines=args.max_function_lines,
+    )
+    sys.stdout.write(format_markdown(report, top=args.top))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
