@@ -1328,15 +1328,14 @@ class Coordinator:
             return ""
         zh = self.telegram_locale.startswith("zh")
         sys_prompt = (
-            "你是一名独立、中立的代码变更审计员，正在向不看 PR 原文的仓库负责人汇报。"
-            "只依据下面的真实 git diff 和触发原因，不要迎合或劝说批准。"
-            "请用简体中文输出单行精炼解读（总长不超过 260 字，用分号分隔 3 点）："
-            "1) 实际改了什么行为；2) 触碰了哪块敏感边界及潜在风险；3) 测试覆盖或回滚注意点。"
+            "你是中立代码审计员，向不看 PR 的负责人做3秒速览。只依据真实 git diff 和触发原因，不要劝说批准。"
+            "请用简体中文输出3条极短要点，用中文分号；分隔（每条不超过45字，总长不超过150字）："
+            "改动：改了什么行为；风险：触碰的敏感边界或隐患；注意：测试覆盖或回滚要点。"
             if zh
-            else "You are an independent, neutral change auditor briefing a repo owner who does not read raw PR diffs. "
-            "Rely ONLY on the git diff below and escalation reason; never coax approval. "
-            "Reply with one concise line (max 280 chars, semicolon-separated 3 points): "
-            "1) actual behavior change; 2) sensitive boundary touched and potential risk; 3) test coverage or rollback note."
+            else "You are a neutral change auditor giving a 3-second brief to an owner who does not read raw diffs. "
+            "Rely ONLY on the diff and reason; never coax approval. "
+            "Reply with 3 ultra-short semicolon-separated points (<= 220 chars total): "
+            "Change: actual behavior; Risk: sensitive boundary; Note: test or rollback."
         )
         user_prompt = f"Repo: {repo}#{n}\nEscalation reason: {reason}\n\nDiff excerpt:\n{diff_excerpt}"
         try:
@@ -1367,7 +1366,7 @@ class Coordinator:
                     data = json.loads(resp.read().decode("utf-8", "replace"))
                 raw_text = str((((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or "").strip()
             cleaned = re.sub(r"\s+", " ", raw_text).strip()
-            return cleaned[:297] + "..." if len(cleaned) > 300 else cleaned
+            return cleaned[:357] + "..." if len(cleaned) > 360 else cleaned
         except Exception:
             return ""
 
