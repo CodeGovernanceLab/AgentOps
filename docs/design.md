@@ -215,6 +215,8 @@ With `dependabot[bot]` in `AGENTOPS_AUTHORS`:
 - Set `ai_review_wait_minutes` in organization Autoland defaults or Owner
   overrides (zero skips the wait). The repository `autoland` block also
   accepts this setting where the repository policy schema permits it.
+- With no reviewer bot listed in `AGENTOPS_REVIEWER_LOGINS`, no receipt can
+  arrive, so the advisory wait is skipped.
 - With `"ai_review": "required"`, the advisory timer has no effect. Missing
   receipts still escalate after `stuck.max_hours`, and unresolved findings
   with unknown severity still block. Only Owner overrides can waive that wait.

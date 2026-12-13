@@ -816,7 +816,7 @@ class Coordinator:
                 st["ai_head"], st["ai_since"] = sha, iso(now())
             summary = self.advisory_summary(gh, repo, n, sha, comments, pol)
             elapsed = now() - parse_iso(st["ai_since"])
-            wait_ai = (summary is None and pol.get("require_review", True)
+            wait_ai = (summary is None and bool(self.reviewers) and pol.get("require_review", True)
                        and elapsed < timedelta(minutes=pol["ai_review_wait_minutes"]))
             st["ai_summary"] = summary or ("等待回执（建议性）" if wait_ai else "无回执（建议性，未阻塞）")
             if cid and not first and NEEDS_FIX not in labels and previous_summary != st["ai_summary"]:
