@@ -182,12 +182,69 @@ class AutolandTests(unittest.TestCase):
         self.assertEqual(run(routes(dep("Bump x"), [ok_run], [risk_ok], comments=[]), cfg)[2], "wait")
         routes = base_routes
 
+    def test_advisory_clock_starts_during_ci_and_resets_per_head(self):
+        pending = dict(ok_run, status="in_progress")
+        _, fake, result = run(routes(pr(), [pending], [risk_ok], comments=[]))
+        self.assertEqual(result, "wait")
+        body = next(data["body"] for _, path, data in fake.writes if path.endswith("/comments"))
+        state = json.loads(body[len(al.STATE_MARK):body.index(" -->")])
+        self.assertEqual(state["ai_head"], SHA)
+        self.assertIn("ai_since", state)
+
+        def check(minutes, head=SHA, policy=None, runs=None):
+            state.update(ai_head=head, ai_since=al.iso(al.now() - al.timedelta(minutes=minutes)))
+            comment = {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                       "body": f"{al.STATE_MARK}{json.dumps(state)} -->"}
+            return run(routes(pr(), runs or [ok_run], [risk_ok], comments=[comment], policy=policy))[2]
+
+        self.assertEqual(check(29), "wait")
+        self.assertTrue(check(30).startswith("merged"))
+        self.assertEqual(check(31, head="b" * 40), "wait")
+        self.assertTrue(check(6, policy={"autoland": {"ai_review_wait_minutes": 5}}).startswith("merged"))
+        self.assertEqual(check(31, policy={"ai_review": "required"}), "wait")
+        self.assertEqual(check(31, runs=[pending]), "wait")
+        self.assertIn("needs fix", check(31, runs=[bad_run]))
+
+    def test_advisory_owner_card_and_p0(self):
+        risk = dict(risk_ok, state="failure", description="R2: needs owner-approved")
+        p0 = receipt(True, "- **[P0]** important\n- **[LOW]** nit")
+        self.assertTrue(run(routes(pr(), [ok_run], [risk_ok], comments=[p0]))[2].startswith("merged"))
+        for comments, expected in [([p0], "2 条意见，最高 P0"), ([], "无回执（建议性，未阻塞）")]:
+            policy = {"ai_review": "advisory", "autoland": {"ai_review_wait_minutes": 0}}
+            _, fake, result = run(routes(pr(), [ok_run], [risk], comments=comments, policy=policy))
+            self.assertIn("needs human", result)
+            card = next(data["body"] for _, path, data in fake.writes
+                        if path.endswith("/comments") and "Owner Decision Card" in data["body"])
+            self.assertIn(expected, card)
+            self.assertFalse(any(path.endswith("/merge") for _, path, _ in fake.writes))
+
+    def test_advisory_receipt_during_wait_updates_state_and_card(self):
+        _, fake, result = run(routes(pr(), [ok_run], [risk_ok], comments=[]))
+        self.assertEqual(result, "wait")
+        body = next(data["body"] for _, path, data in fake.writes if path.endswith("/comments"))
+        state = {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}, "body": body}
+        policy = {"autoland": {"merge_deploys": True}}
+        _, fake, result = run(routes(pr(), [ok_run], [risk_ok], policy=policy,
+                                     comments=[state, receipt(True, "- **[HIGH]** issue")]))
+        self.assertIn("needs human", result)
+        bodies = [data["body"] for _, _, data in fake.writes if data and "body" in data]
+        self.assertTrue(any("Owner Decision Card" in b and "最高 P1" in b for b in bodies))
+        self.assertTrue(any(b.startswith(al.STATE_MARK) and "最高 P1" in b for b in bodies))
+
+    def test_advisory_stale_receipts_wait_and_behind_branch_can_progress(self):
+        expired = dict(receipt(), updated_at="2000-01-01T00:00:00Z")
+        wrong_head = dict(receipt(), body=receipt()["body"].replace(SHA, "b" * 40))
+        self.assertEqual(run(routes(pr(), [ok_run], [risk_ok], comments=[expired, wrong_head]))[2], "wait")
+        policy = {"autoland": {"ai_review_wait_minutes": 0}}
+        result = run(routes(pr(mergeable_state="behind"), [ok_run], [], comments=[], policy=policy))[2]
+        self.assertIn("updated branch", result)
+
     def test_ai_review_status_alone_is_not_review_evidence(self):
         # A workflow can post any status as github-actions[bot]; only reviewer receipts count.
         self.assertEqual(run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[]))[2], "wait")
 
     def test_unparsable_unresolved_findings_block(self):
-        res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[receipt(True, "| table | format |")]))[2]
+        res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[receipt(True, "| table | format |")], policy={"ai_review": "required"}))[2]
         self.assertIn("needs fix", res)
 
     def test_forged_state_comment_is_ignored(self):
@@ -212,7 +269,7 @@ class AutolandTests(unittest.TestCase):
         self.assertIn("invalid policy", res)
 
     def test_repository_policy_cannot_disable_review(self):
-        res = run(routes(pr(), [ok_run], [risk_ok], comments=[], policy={"autoland": {"require_review": False}}))[2]
+        res = run(routes(pr(), [ok_run], [risk_ok], comments=[], policy={"ai_review": "required", "autoland": {"require_review": False}}))[2]
         self.assertEqual(res, "wait")
 
     def test_receipt_from_non_reviewer_is_ignored_and_review_is_required(self):
@@ -227,7 +284,7 @@ class AutolandTests(unittest.TestCase):
         st = {"waiting_head": SHA, "waiting_since": "2000-01-01T00:00:00Z"}
         comment = {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
                    "body": f"{al.STATE_MARK}{json.dumps(st)} -->\nx"}
-        res = run(routes(pr(), [ok_run], [risk_ok], comments=[comment]))[2]
+        res = run(routes(pr(), [ok_run], [risk_ok], comments=[comment], policy={"ai_review": "required"}))[2]
         self.assertIn("waiting too long", res)
 
     def test_hold_and_foreign_owner(self):
@@ -534,7 +591,7 @@ class AutolandTests(unittest.TestCase):
         st = {"waiting_head": SHA, "waiting_since": "2000-01-01T00:00:00Z"}
         comment = {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
                    "body": f"{al.STATE_MARK}{json.dumps(st)} -->\nx"}
-        res = run(routes(pr(), [ok_run], [risk_ok], comments=[comment]),
+        res = run(routes(pr(), [ok_run], [risk_ok], comments=[comment], policy={"ai_review": "required"}),
                   {"AGENTOPS_COORDINATOR_LOGIN": ""})[2]
         self.assertIn("waiting too long", res)
 
@@ -544,16 +601,16 @@ class AutolandTests(unittest.TestCase):
         cfg = {"AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot] acme-ai-reviewer[bot]"}
         bad_a = receipt(True, "- **[HIGH]** `a.py`: injection", user=rev_a)
         clean_b = receipt(False, "Looks good.", user=rev_b)
-        res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[bad_a, clean_b]), cfg)[2]
+        res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[bad_a, clean_b], policy={"ai_review": "required"}), cfg)[2]
         self.assertIn("needs fix", res)
 
     def test_partial_coverage_and_unknown_severity_fail_closed(self):
         partial = {"id": 80, "user": REVIEWER,
                    "body": '<!-- ai-review-receipt:v1 {"review":{"commit_sha":"%s","status":"completed","coverage":"partial","unresolved_findings":false}} -->' % SHA}
-        res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[partial]))[2]
+        res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[partial], policy={"ai_review": "required"}))[2]
         self.assertIn("needs fix", res)
         unknown_sev = receipt(True, "- **[BOGUS]** `a.py`: weird severity")
-        res2 = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[unknown_sev]))[2]
+        res2 = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[unknown_sev], policy={"ai_review": "required"}))[2]
         self.assertIn("needs fix", res2)
 
     def test_owner_approved_timeline_verification_rejects_bots_and_stale_commits(self):
@@ -623,7 +680,7 @@ class AutolandTests(unittest.TestCase):
 
     def test_escalation_includes_owner_decision_card(self):
         rich_pr = pr(changed_files=4, additions=82, deletions=15)
-        _, fake, res = run(routes(rich_pr, [ok_run], [ai_ok, risk_ok], policy={"autoland": {"merge_deploys": True}}))
+        _, fake, res = run(routes(rich_pr, [ok_run], [ai_ok, risk_ok], policy={"ai_review": "required", "autoland": {"merge_deploys": True}}))
         self.assertIn("deploys", res)
         comments = [w[2]["body"] for w in fake.writes if w[0] == "POST" and w[1].endswith("/comments")]
         card = next(b for b in comments if "Owner Decision Card" in b)
@@ -678,7 +735,7 @@ class AutolandTests(unittest.TestCase):
     def test_policy_inherits_top_level_blocking_severity(self):
         med = receipt(True, "- **[MEDIUM]** `a.py`: logic bug")
         # Top-level P1 makes MEDIUM advisory without needing an autoland sub-block override.
-        res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[med], policy={"blocking_severity": "P1"}))[2]
+        res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=[med], policy={"ai_review": "required", "blocking_severity": "P1"}))[2]
         self.assertTrue(res.startswith("merged"))
 
     def test_privileged_workflow_reason(self):
@@ -994,7 +1051,7 @@ class AutolandTests(unittest.TestCase):
 
         # 2. Blocking review finding on a behind PR -> needs fix, no update-branch churn.
         bad_rcpt = receipt(unresolved=True, body_extra="**[HIGH]** blocking bug")
-        _, fake_find, res_find = run(routes(pr(mergeable_state="behind"), [ok_run], [ai_ok], comments=[bad_rcpt]))
+        _, fake_find, res_find = run(routes(pr(mergeable_state="behind"), [ok_run], [ai_ok], comments=[bad_rcpt], policy={"ai_review": "required"}))
         self.assertIn("needs fix", res_find)
         self.assertFalse(any(m == "PUT" and p.endswith("/update-branch") for m, p, _ in fake_find.writes))
 
