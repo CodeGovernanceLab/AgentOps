@@ -55,3 +55,38 @@ agentops-router Cron Trigger (hourly)
   own runs do not trigger more runs.
 - Autoland runs evaluate once and exit; concurrent events for the same pull
   request queue behind each other.
+
+## Telegram interactive owner decisions (optional)
+
+By default Telegram notifications use English (`TELEGRAM_LOCALE=en`). Set repository
+variable `AGENTOPS_TELEGRAM_LOCALE=zh` for Simplified Chinese.
+
+To enable two-step interactive buttons (`Approve & Merge`, `Hold`, `Close PR`) directly
+in Telegram without opening GitHub:
+
+1. **Repository variables**:
+   - `AGENTOPS_TELEGRAM_LOCALE`: `en` (default) or `zh`
+   - `AGENTOPS_TELEGRAM_OWNER_USER_ID`: numeric Telegram user ID of the owner
+   - Optional `AGENTOPS_BRIEF_API_URL` and `AGENTOPS_BRIEF_MODEL`: OpenAI-compatible
+     read-only model endpoint used by Autoland to generate an independent 3-point diff
+     brief (fail-open; falls back to the PR author note when unset)
+2. **`router-production` environment secrets**:
+   - `TELEGRAM_WEBHOOK_SECRET`: random secret token sent by Telegram in
+     `X-Telegram-Bot-Api-Secret-Token` and used to HMAC-sign inline button payloads
+   - `OWNER_APPROVAL_PAT`: fine-grained personal access token scoped **only** to
+     `Pull requests: Read and write` and `Issues: Read and write` on governed
+     repositories (no `Contents: write`, no `Workflows`, no `Administration`)
+3. **`coordinator` environment secret (optional)**:
+   - `AGENTOPS_BRIEF_API_KEY`: API key for the independent diff brief model
+4. **Register the Telegram webhook** (once, pointing to `/telegram` on the router URL):
+   ```sh
+   curl -sS "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
+     -H "Content-Type: application/json" \
+     -d '{"url":"https://<router-host>/telegram","secret_token":"<TELEGRAM_WEBHOOK_SECRET>","allowed_updates":["callback_query"]}'
+   ```
+
+Security guarantees:
+- `Hold` acts immediately (reversible). `Approve & Merge` and `Close PR` require a
+  two-step confirmation bound to the exact 40-char `head_sha` and expire after 5 minutes.
+- Before acting, the router re-reads the live pull request from GitHub and refuses if
+  the PR is no longer open or `head_sha` changed.

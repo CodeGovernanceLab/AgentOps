@@ -318,9 +318,14 @@ def mint(role: str, owner: str) -> str | None:
 
 
 class Coordinator:
-    def __init__(self, cfg: dict, token_fn=mint, client=GitHub, dry=False, out=print, callback_fn=None):
+    def __init__(self, cfg: dict, token_fn=mint, client=GitHub, dry=False, out=print, callback_fn=None, brief_fn=None):
         self.cfg, self.token_fn, self.client, self.dry, self.out = cfg, token_fn, client, dry, out
         self.callback_fn = callback_fn
+        self.brief_fn = brief_fn
+        self.brief_api_url = (cfg.get("AGENTOPS_BRIEF_API_URL") or "").strip()
+        self.brief_api_key = (cfg.get("AGENTOPS_BRIEF_API_KEY") or "").strip()
+        self.brief_model = (cfg.get("AGENTOPS_BRIEF_MODEL") or "deepseek-chat").strip()
+        self.telegram_locale = (cfg.get("AGENTOPS_TELEGRAM_LOCALE") or "en").strip().lower()
         self.fix_callback_url = (cfg.get("AGENTOPS_FIX_CALLBACK_URL") or "").strip()
         self.fix_callback_secret = (cfg.get("AGENTOPS_FIX_CALLBACK_SECRET") or "").strip()
         try:
@@ -1284,6 +1289,104 @@ class Coordinator:
         return joined[:197] + "..." if len(joined) > 200 else joined
 
     @staticmethod
+    def _redact_diff(text: str) -> str:
+        return re.sub(
+            r"(?i)\b(bearer|token|secret|password|api[_-]?key)\b(\s*[:=]\s*['\"]?)([^\s'\",;]{6,})",
+            r"\1\2[REDACTED]",
+            text,
+        )
+
+    def generate_independent_brief(
+        self,
+        repo: str,
+        n: int,
+        reason: str,
+        pr_files: list[dict],
+    ) -> str:
+        """Ask an independent read-only model to summarize the actual git diff (fail-open)."""
+        if self.dry:
+            return ""
+        if self.brief_fn is None and (not self.brief_api_url or not self.brief_api_key):
+            return ""
+        if not pr_files:
+            return ""
+        chunks: list[str] = []
+        budget = 12000
+        for f in pr_files[:20]:
+            fname = f.get("filename") or ""
+            status = f.get("status") or "modified"
+            patch = self._redact_diff(str(f.get("patch") or ""))
+            entry = f"--- {fname} ({status}, +{f.get('additions', 0)}/-{f.get('deletions', 0)})\n{patch[:1800]}"
+            if len(entry) > budget:
+                entry = entry[:budget]
+            chunks.append(entry)
+            budget -= len(entry)
+            if budget <= 0:
+                break
+        diff_excerpt = "\n".join(chunks).strip()
+        if not diff_excerpt:
+            return ""
+        zh = self.telegram_locale.startswith("zh")
+        sys_prompt = (
+            "你是一名独立、中立的代码变更审计员，正在向不看 PR 原文的仓库负责人汇报。"
+            "只依据下面的真实 git diff 和触发原因，不要迎合或劝说批准。"
+            "请用简体中文输出单行精炼解读（总长不超过 260 字，用分号分隔 3 点）："
+            "1) 实际改了什么行为；2) 触碰了哪块敏感边界及潜在风险；3) 测试覆盖或回滚注意点。"
+            if zh
+            else "You are an independent, neutral change auditor briefing a repo owner who does not read raw PR diffs. "
+            "Rely ONLY on the git diff below and escalation reason; never coax approval. "
+            "Reply with one concise line (max 280 chars, semicolon-separated 3 points): "
+            "1) actual behavior change; 2) sensitive boundary touched and potential risk; 3) test coverage or rollback note."
+        )
+        user_prompt = f"Repo: {repo}#{n}\nEscalation reason: {reason}\n\nDiff excerpt:\n{diff_excerpt}"
+        try:
+            if self.brief_fn is not None:
+                raw_text = str(self.brief_fn(sys_prompt, user_prompt) or "").strip()
+            else:
+                parsed = urllib.parse.urlparse(self.brief_api_url)
+                if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                    return ""
+                payload = json.dumps({
+                    "model": self.brief_model,
+                    "temperature": 0.1,
+                    "max_tokens": 220,
+                    "messages": [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    self.brief_api_url,
+                    data=payload,
+                    method="POST",
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {self.brief_api_key}",
+                        "User-Agent": "agentops-autoland",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    if resp.status < 200 or resp.status >= 300:
+                        return ""
+                    data = json.loads(resp.read().decode("utf-8", "replace"))
+                raw_text = str((((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or "").strip()
+            cleaned = re.sub(r"\s+", " ", raw_text).strip()
+            return cleaned[:297] + "..." if len(cleaned) > 300 else cleaned
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _pick_sensitive_files(pr_files: list[dict], blockers=()) -> list[str]:
+        sens_re = re.compile(
+            r"(?:^\.github/|governance/|authority/|actions/|auth|secret|credential|kms|token|deploy|release|rollback|platform-config|schema|CODEOWNERS)",
+            re.I,
+        )
+        picked = [f.get("filename") for f in (pr_files or []) if f.get("filename") and sens_re.search(f.get("filename"))]
+        if not picked:
+            picked = [f.get("filename") for f in (pr_files or []) if f.get("filename")]
+        return picked[:5]
+
+    @staticmethod
     def format_decision_card(owner_login: str, reason: str, blockers=(), context: dict | None = None) -> str:
         header = f"@{owner_login} needs a human: {reason}."
         if not context:
@@ -1322,12 +1425,16 @@ class Coordinator:
             action_str = "Add `owner-approved` to approve; Autoland then merges. Rollback via single `git revert` of squash commit."
         else:
             action_str = "Review blockers below and push fix or comment guidance."
+        indep_brief = str(context.get("independent_brief") or "").strip()
         summary_str = Coordinator.extract_pr_decision_summary(pr_obj.get("body") or "")
+        sens_files = [str(f) for f in (context.get("sensitive_files") or []) if f]
         lines = [
             header,
             "",
             "**Owner Decision Card**",
-            *([f"- **Decision summary**: {summary_str}"] if summary_str else []),
+            *([f"- **Independent diff brief**: {indep_brief}"] if indep_brief else []),
+            *([f"- **{'Author note' if indep_brief else 'Decision summary'}**: {summary_str}"] if summary_str else []),
+            *([f"- **Sensitive files**: {', '.join(f'`{f}`' for f in sens_files[:5])}"] if sens_files else []),
             f"- **Diff scope**: {scope_str}",
             f"- **CI checks**: {ci_str}",
             f"- **AI review**: {ai_str}",
@@ -1336,6 +1443,18 @@ class Coordinator:
         if blockers:
             lines.append("")
             lines.extend(f"- {b}" for b in blockers)
+        head_sha = str(context.get("head_sha") or "")
+        repo_name = str(context.get("repo") or "")
+        pr_num = context.get("pr_number")
+        if re.fullmatch(r"[0-9a-f]{40}", head_sha) and repo_name and isinstance(pr_num, int):
+            meta = {
+                "repo": repo_name,
+                "pr": pr_num,
+                "head_sha": head_sha,
+                "deploy": bool(context.get("deploy")),
+            }
+            lines.append("")
+            lines.append(f"<!-- agentops-decision {dump_state(meta)} -->")
         return "\n".join(lines)
 
     def escalate(self, gh, repo, n, labels, cid, st, reason, blockers=(), context=None):
@@ -1343,9 +1462,27 @@ class Coordinator:
         self.label(gh, repo, n, labels, add=[NEEDS_HUMAN], remove=[NEEDS_FIX])
         if first and self.owner_login:
             self.act(gh, "POST", f"/repos/{repo}/issues/{n}/assignees", {"assignees": [self.owner_login]})
-            if st.get("ai_summary"):
-                context = {**(context or {}), "ai_summary": st["ai_summary"]}
-            body = self.format_decision_card(self.owner_login, reason, blockers, context=context)
+            card_ctx = dict(context) if context else None
+            if card_ctx is not None:
+                if st.get("ai_summary"):
+                    card_ctx["ai_summary"] = st["ai_summary"]
+                head_sha = ((card_ctx.get("pr") or {}).get("head") or {}).get("sha") or st.get("_head") or ""
+                if head_sha:
+                    card_ctx["head_sha"] = head_sha
+                card_ctx["repo"] = repo
+                card_ctx["pr_number"] = n
+                card_ctx["deploy"] = "deploy" in reason.lower()
+                try:
+                    pr_files = gh.pages(f"/repos/{repo}/pulls/{n}/files") or []
+                except Exception:
+                    pr_files = []
+                sens = self._pick_sensitive_files(pr_files, blockers)
+                if sens:
+                    card_ctx["sensitive_files"] = sens
+                brief = self.generate_independent_brief(repo, n, reason, pr_files)
+                if brief:
+                    card_ctx["independent_brief"] = brief
+            body = self.format_decision_card(self.owner_login, reason, blockers, context=card_ctx)
             self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": body})
         st["escalated"] = reason
         self.save_state(gh, repo, n, cid, st, f"escalated to the owner: {reason}")

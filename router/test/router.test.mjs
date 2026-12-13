@@ -6,8 +6,13 @@ import worker, {
   verifySignature,
   targets,
   autofixTargets,
+  buildDecisionCardPayload,
+  buildInitialKeyboard,
+  handleTelegramWebhook,
   shouldAlertWorkflowRun,
+  signCallback,
   telegramAlert,
+  verifyCallback,
   sendTelegramAlert,
   appJwt,
   dispatchAll,
@@ -158,11 +163,15 @@ test("telegramAlert: critical workflow_run failures and Autoland decision cards 
     repository: repo,
     workflow_run: { name: "Deploy production", event: "push", conclusion: "failure", head_branch: "main", html_url: "https://github.com/o/r/actions/runs/1", ...overrides },
   });
-  const msg = telegramAlert("workflow_run", wf({}), OWNERS);
-  assert.match(msg, /关键 Actions 失败 · o\/r/);
-  assert.match(msg, /Deploy production（触发: push/);
-  assert.match(msg, /你要做:/);
-  const sfMsg = telegramAlert("workflow_run", wf({ name: "Autoland", event: "repository_dispatch", conclusion: "startup_failure" }), OWNERS);
+  const enMsg = telegramAlert("workflow_run", wf({}), OWNERS);
+  assert.match(enMsg, /Critical Actions failed · o\/r/);
+  assert.match(enMsg, /Deploy production \(event: push/);
+  assert.match(enMsg, /Next step:/);
+  const zhMsg = telegramAlert("workflow_run", wf({}), OWNERS, undefined, "", "zh");
+  assert.match(zhMsg, /关键 Actions 失败 · o\/r/);
+  assert.match(zhMsg, /Deploy production（触发: push/);
+  assert.match(zhMsg, /你要做:/);
+  const sfMsg = telegramAlert("workflow_run", wf({ name: "Autoland", event: "repository_dispatch", conclusion: "startup_failure" }), OWNERS, undefined, "", "zh");
   assert.match(sfMsg, /结论: startup_failure/);
   // Background best-effort workers and routine non-critical workflows stay quiet.
   assert.equal(telegramAlert("workflow_run", wf({ name: "Builder autofix", event: "repository_dispatch" }), OWNERS), null);
@@ -183,7 +192,9 @@ test("telegramAlert: critical workflow_run failures and Autoland decision cards 
     "@boss needs a human: changes owner paths: .github/CODEOWNERS.",
     "",
     "**Owner Decision Card**",
-    "- **Decision summary**: 收紧实盘风控阈值并更新部署清单；风险可控，建议批准",
+    "- **Independent diff brief**: Tightens live risk threshold; touches CODEOWNERS; tests pass",
+    "- **Author note**: Author explanation here",
+    "- **Sensitive files**: `.github/CODEOWNERS`",
     "- **Diff scope**: 23 file(s) (+10/-6691)",
     "- **CI checks**: 8 passed, 0 failed",
     "- **AI review**: clean (0 blocking findings)",
@@ -192,18 +203,25 @@ test("telegramAlert: critical workflow_run failures and Autoland decision cards 
   const ev = (over = {}) => ({ action: "created", repository: repo,
     issue: { number: 12, title: "Retire monitor", pull_request: {}, html_url: "https://github.com/o/r/pull/12" },
     comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: card }, ...over });
-  const m = telegramAlert("issue_comment", ev(), OWNERS);
-  assert.match(m, /需要你处理 · o\/r#12/);
-  assert.match(m, /原因: 改动了受保护路径/);
-  assert.match(m, /摘要: 收紧实盘风控阈值并更新部署清单/);
-  assert.match(m, /规模: 23 file\(s\)/);
-  assert.match(m, /AI 审查: clean/);
-  assert.match(m, /你要做: 打开链接 → Labels 勾选 owner-approved/);
+  const mEn = telegramAlert("issue_comment", ev(), OWNERS);
+  assert.match(mEn, /Action needed · o\/r#12/);
+  assert.match(mEn, /Independent diff brief: Tightens live risk threshold/);
+  assert.match(mEn, /Author note: Author explanation here/);
+  assert.match(mEn, /Sensitive files: `\.github\/CODEOWNERS`/);
+  const m = telegramAlert("issue_comment", ev(), OWNERS, undefined, "", "zh");
+  assert.match(m, /需要你拍板 · o\/r#12/);
+  assert.match(m, /触发红线: 改动了受保护路径/);
+  assert.match(m, /独立 Diff 解读: Tightens live risk threshold/);
+  assert.match(m, /作者自述: Author explanation here/);
+  assert.match(m, /涉及敏感文件: `\.github\/CODEOWNERS`/);
+  assert.match(m, /改动规模: 23 file\(s\)/);
+  assert.match(m, /独立 AI 审查: clean/);
+  assert.match(m, /操作说明: 点下方按钮（二步确认）/);
   assert.match(m, /https:\/\/github.com\/o\/r\/pull\/12$/);
   const stuck = telegramAlert("issue_comment", ev({ comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" },
-    body: "@boss needs a human: no progress (same failure on 3 consecutive pushes).\n\n- **Action / rollback**: Review blockers below and push fix or comment guidance." } }), OWNERS);
+    body: "@boss needs a human: no progress (same failure on 3 consecutive pushes).\n\n- **Action / rollback**: Review blockers below and push fix or comment guidance." } }), OWNERS, undefined, "", "zh");
   assert.match(stuck, /AI 多轮修复没有进展/);
-  assert.match(stuck, /回复一句指导，或者直接 Close/);
+  assert.match(stuck, /查看阻塞原因后决定暂缓/);
   // Other commenters, edits and non-escalation comments are ignored.
   assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "someone", type: "User" }, body: card } }), OWNERS), null);
   assert.equal(telegramAlert("issue_comment", ev({ action: "edited" }), OWNERS), null);
@@ -215,27 +233,27 @@ test("telegramAlert: parses the card Autoland generates, honors login and owner 
   const ev = (login = "cgl-agent-coordinator[bot]", r = repo) => ({ action: "created", repository: r,
     issue: { number: 7, title: "x".repeat(500), pull_request: {}, html_url: "https://github.com/o/r/pull/7" },
     comment: { user: { login, type: "Bot" }, body: card } });
-  const m = telegramAlert("issue_comment", ev(), OWNERS);
-  assert.match(m, /原因: 改动了受保护路径/);
-  assert.match(m, /规模: 4 file\(s\) \(\+82\/-15\)/);
-  assert.match(m, /CI: 1 passed, 0 failed/);
-  assert.match(m, /AI 审查: clean/);
-  assert.match(m, /你要做: 打开链接 → Labels 勾选 owner-approved/);
+  const m = telegramAlert("issue_comment", ev(), OWNERS, undefined, "", "zh");
+  assert.match(m, /触发红线: 改动了受保护路径/);
+  assert.match(m, /改动规模: 4 file\(s\) \(\+82\/-15\)/);
+  assert.match(m, /CI 检查: 1 passed, 0 failed/);
+  assert.match(m, /独立 AI 审查: clean/);
+  assert.match(m, /操作说明: 点下方按钮（二步确认）/);
   assert.match(
-    telegramAlert("issue_comment", ev("agentops-coordinator[bot]"), OWNERS, "agentops-coordinator"),
-    /需要你处理 · o\/r#7/,
+    telegramAlert("issue_comment", ev("agentops-coordinator[bot]"), OWNERS, "agentops-coordinator", "", "zh"),
+    /需要你拍板 · o\/r#7/,
     "COORDINATOR_LOGIN without [bot] matches GitHub bot login",
   );
   assert.match(
-    telegramAlert("issue_comment", ev("agentops-coordinator[bot]"), OWNERS, "agentops-coordinator[bot]"),
-    /需要你处理 · o\/r#7/,
+    telegramAlert("issue_comment", ev("agentops-coordinator[bot]"), OWNERS, "agentops-coordinator[bot]", "", "en"),
+    /Action needed · o\/r#7/,
     "COORDINATOR_LOGIN with [bot] matches GitHub bot login",
   );
   assert.equal(
     telegramAlert("issue_comment", ev("other-bot[bot]"), OWNERS, "agentops-coordinator"),
     null,
   );
-  assert.ok(m.split("\n").every((line) => line.length <= 220));
+  assert.ok(m.split("\n").every((line) => line.length <= 280));
   // Logins compare case-insensitively; a custom login replaces the default.
   assert.ok(telegramAlert("issue_comment", ev("CGL-Agent-Coordinator[bot]"), OWNERS));
   assert.equal(telegramAlert("issue_comment", ev(), OWNERS, "other-coordinator[bot]"), null);
@@ -511,4 +529,119 @@ test("fetch: agent:needs-fix label dispatches builder-autofix asynchronously", a
   const res = await worker.fetch(req, env);
   assert.equal(res.status, 202);
   assert.deepEqual(dispatched, [{ event_type: "builder-autofix", client_payload: { repo: "o/r", pr: "23" } }]);
+});
+
+test("Telegram two-step approval: enforces secret, owner ID, HMAC, TTL, and head_sha match", async () => {
+  const headSha = "a".repeat(40);
+  const secret = "tg-secret-token";
+  const nowSec = 1_750_000_000;
+  const env = {
+    ALLOWED_OWNERS: OWNERS,
+    TELEGRAM_BOT_TOKEN: "bot-tok",
+    TELEGRAM_CHAT_ID: "1001",
+    TELEGRAM_OWNER_USER_ID: "2002",
+    TELEGRAM_WEBHOOK_SECRET: secret,
+    TELEGRAM_LOCALE: "zh",
+    OWNER_APPROVAL_PAT: "test-pat-value",
+  };
+  const cardPayload = buildDecisionCardPayload({
+    action: "created",
+    repository: repo,
+    issue: { number: 42, title: "Adjust auth", pull_request: {}, html_url: "https://github.com/o/r/pull/42" },
+    comment: {
+      user: { login: "cgl-agent-coordinator[bot]", type: "Bot" },
+      body: [
+        "@boss needs a human: merging this repository deploys; owner approval needed.",
+        "",
+        "**Owner Decision Card**",
+        "- **Independent diff brief**: 更新部署路由过滤规则；仅改路由不影响交易逻辑；单测全绿",
+        "- **Sensitive files**: `router/src/index.js`",
+        "- **Diff scope**: 1 file(s) (+10/-2)",
+        "- **CI checks**: 3 passed, 0 failed",
+        "- **AI review**: clean (0 blocking findings)",
+        "- **Action / rollback**: Add `owner-approved` to approve; Autoland then merges. Rollback via single `git revert` of squash commit.",
+        "",
+        `<!-- agentops-decision {"deploy":true,"head_sha":"${headSha}","pr":42,"repo":"o/r"} -->`,
+      ].join("\n"),
+    },
+  }, "cgl-agent-coordinator", "zh");
+  const kb = await buildInitialKeyboard(cardPayload, secret, nowSec);
+  assert.ok(kb.inline_keyboard[0].every((b) => Buffer.byteLength(b.callback_data, "utf8") <= 64));
+
+  const tgCalls = [];
+  const ghCalls = [];
+  let liveHead = headSha;
+  const liveLabels = [{ name: "needs-human" }];
+  const fakeFetch = async (url, init) => {
+    if (url.startsWith("https://api.telegram.org/")) {
+      tgCalls.push([url.split("/").pop(), JSON.parse(init.body)]);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    if (url.startsWith("https://api.github.com/")) {
+      ghCalls.push([init.method, url.replace("https://api.github.com", ""), init.body ? JSON.parse(init.body) : null]);
+      if (init.method === "GET") {
+        return new Response(JSON.stringify({ state: "open", head: { sha: liveHead }, labels: liveLabels }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    throw new Error(`unexpected url: ${url}`);
+  };
+
+  const makeCbReq = (data, { headerSecret = secret, fromId = 2002, chatId = 1001, text = cardPayload.text } = {}) =>
+    new Request("https://router.example/telegram", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-telegram-bot-api-secret-token": headerSecret },
+      body: JSON.stringify({
+        callback_query: { id: "cb-1", from: { id: fromId }, data, message: { message_id: 99, chat: { id: chatId }, text } },
+      }),
+    });
+
+  // Wrong webhook secret -> 401; wrong user ID -> 403.
+  assert.equal((await handleTelegramWebhook(makeCbReq(kb.inline_keyboard[0][0].callback_data, { headerSecret: "wrong" }), env, fakeFetch, nowSec)).status, 401);
+  assert.equal((await handleTelegramWebhook(makeCbReq(kb.inline_keyboard[0][0].callback_data, { fromId: 9999 }), env, fakeFetch, nowSec)).status, 403);
+  assert.equal(ghCalls.length, 0);
+
+  // Step 1: clicking Approve renders confirmation screen with deploy warning and 5-min confirm button (no GitHub write yet).
+  tgCalls.length = 0;
+  const step1 = await handleTelegramWebhook(makeCbReq(kb.inline_keyboard[0][0].callback_data), env, fakeFetch, nowSec);
+  assert.equal(step1.status, 200);
+  assert.equal(ghCalls.length, 0);
+  const edit1 = tgCalls.find(([m]) => m === "editMessageText")[1];
+  assert.match(edit1.text, /二步确认 · 批准并合入 main/);
+  assert.match(edit1.text, /高风险提示/);
+  const confirmData = edit1.reply_markup.inline_keyboard[0][0].callback_data;
+  assert.ok((await verifyCallback(secret, confirmData, "o/r", 42, headSha, nowSec + 60)).ok);
+  assert.equal((await verifyCallback(secret, confirmData, "o/r", 42, headSha, nowSec + 301)).error, "expired");
+
+  // Step 2 blocked if head_sha moved before confirmation.
+  liveHead = "b".repeat(40);
+  tgCalls.length = 0;
+  ghCalls.length = 0;
+  await handleTelegramWebhook(makeCbReq(confirmData, { text: edit1.text }), env, fakeFetch, nowSec + 10);
+  assert.equal(ghCalls.length, 1, "only GET pull request runs; no label added on stale head");
+  assert.match(tgCalls.find(([m]) => m === "editMessageText")[1].text, /PR 有新提交/);
+
+  // Step 2 succeeds when head_sha matches: adds owner-approved and removes needs-human.
+  liveHead = headSha;
+  tgCalls.length = 0;
+  ghCalls.length = 0;
+  await handleTelegramWebhook(makeCbReq(confirmData, { text: edit1.text }), env, fakeFetch, nowSec + 10);
+  assert.deepEqual(ghCalls[1], ["POST", "/repos/o/r/issues/42/labels", { labels: ["owner-approved"] }]);
+  assert.deepEqual(ghCalls[2], ["DELETE", "/repos/o/r/issues/42/labels/needs-human", null]);
+  assert.match(tgCalls.find(([m]) => m === "editMessageText")[1].text, /已批准 o\/r#42/);
+
+  // Hold acts in one step.
+  tgCalls.length = 0;
+  ghCalls.length = 0;
+  await handleTelegramWebhook(makeCbReq(kb.inline_keyboard[0][1].callback_data), env, fakeFetch, nowSec + 10);
+  assert.deepEqual(ghCalls[1], ["POST", "/repos/o/r/issues/42/labels", { labels: ["do-not-merge/hold"] }]);
+  assert.match(tgCalls.find(([m]) => m === "editMessageText")[1].text, /已暂缓 o\/r#42/);
+
+  // Close requires two steps and patches PR state=closed.
+  const closeConfirm = await signCallback(secret, "C", "o/r", 42, headSha, nowSec + 60);
+  tgCalls.length = 0;
+  ghCalls.length = 0;
+  await handleTelegramWebhook(makeCbReq(closeConfirm, { text: edit1.text }), env, fakeFetch, nowSec + 10);
+  assert.deepEqual(ghCalls[1], ["PATCH", "/repos/o/r/pulls/42", { state: "closed" }]);
+  assert.match(tgCalls.find(([m]) => m === "editMessageText")[1].text, /已关闭 o\/r#42/);
 });
