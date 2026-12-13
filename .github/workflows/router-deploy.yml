@@ -45,6 +45,8 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
           OWNER_APPROVAL_PAT: ${{ secrets.OWNER_APPROVAL_PAT }}
+          OWNER_APPROVAL_PATS: ${{ secrets.OWNER_APPROVAL_PATS }}
+          ROUTER_ENV_SECRETS_JSON: ${{ toJSON(secrets) }}
           TELEGRAM_LOCALE: ${{ vars.AGENTOPS_TELEGRAM_LOCALE || 'en' }}
           TELEGRAM_OWNER_USER_ID: ${{ vars.AGENTOPS_TELEGRAM_OWNER_USER_ID }}
           ALERT_WORKFLOWS: ${{ vars.AGENTOPS_ALERT_WORKFLOWS }}
@@ -80,3 +82,19 @@ jobs:
           if [ -n "${OWNER_APPROVAL_PAT:-}" ]; then
             printf '%s' "$OWNER_APPROVAL_PAT" | $W secret put OWNER_APPROVAL_PAT
           fi
+          if [ -n "${OWNER_APPROVAL_PATS:-}" ]; then
+            printf '%s' "$OWNER_APPROVAL_PATS" | $W secret put OWNER_APPROVAL_PATS
+          fi
+          node --input-type=module -e '
+            import { execFileSync } from "node:child_process";
+            const all = JSON.parse(process.env.ROUTER_ENV_SECRETS_JSON || "{}");
+            const keys = Object.keys(all).filter((k) => /^OWNER_APPROVAL_PAT_[A-Z0-9_]+$/.test(k) && String(all[k] || "").trim()).sort();
+            for (const key of keys) {
+              execFileSync(
+                "npx",
+                ["--yes", "--package", "wrangler@4.167.0", "--", "wrangler", "secret", "put", key],
+                { input: String(all[key]).trim(), stdio: ["pipe", "inherit", "inherit"] },
+              );
+            }
+          '
+          unset ROUTER_ENV_SECRETS_JSON
