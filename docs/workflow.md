@@ -6,9 +6,10 @@ merging: hosts can be added, replaced or retired without moving merge rights.
 ```
 any development host: coding agent writes code
   -> push a branch and open a pull request as the Builder App
-GitHub: CI checks + AI review (per-account reviewer Apps)
+GitHub: CI checks + advisory AI review (e.g. Codex App)
   -> webhook (checks done, review status, labels) -> router Worker
-  -> Autoland workflow (Coordinator App): merge when green, otherwise note for a human
+  -> Autoland workflow (Coordinator App): merge when green, otherwise label `agent:needs-fix` or `needs-human`
+  -> Builder autofix workflow (Builder App): dispatched asynchronously on `agent:needs-fix` (+ 2h fallback poll)
   -> hourly reconcile pass catches missed events
 ```
 
@@ -16,9 +17,9 @@ GitHub: CI checks + AI review (per-account reviewer Apps)
 
 | Actor | Where | Does | Holds |
 | --- | --- | --- | --- |
-| Interactive agents (Claude Code, Cursor, Antigravity, ...) | any development host | write code, push branches, open and update pull requests | that host's Builder key, model logins |
+| Interactive agents (Claude Code, Cursor, Antigravity, ...) | any development host | write code, push branches, open and update pull requests | Broker device token (or per-host Builder key), model logins |
 | Executor agents (dsh, Codex, ...) | an executor host | run a task and return a patch; the dispatching host pushes it | model logins only |
-| AI reviewers | reviewer Workers | post review receipts on every pull request (primary provider with a fallback) | their own App keys |
+| AI reviewers | GitHub reviewer App (e.g. Codex) | post advisory PR review comments (optional receipt-based bots if listed in `AGENTOPS_REVIEWER_LOGINS`) | their own App keys |
 | Coordinator | `Autoland` workflow + router Worker | merge green Builder pull requests through each repository's gate | Coordinator key in encrypted secrets only |
 | Owner | personal account | deploys, secrets, IAM, settings, authority grants, merges that deploy | personal login |
 
@@ -50,13 +51,15 @@ GitHub: CI checks + AI review (per-account reviewer Apps)
   so any external bot, queue, or Builder runner can wake up asynchronously. Consumers
   should deduplicate on `(head_sha, fingerprint)`. Delivery is fail-open and never
   blocks labeling or state updates.
-- Unattended Builder fix loop (host- and agent-agnostic): any development host
-  (VPS, workstation, mini) can run `bin/agentops-fix-worker` on a timer with
-  `AGENTOPS_FIX_RUNNER` set to any local coding CLI. It polls `agent:needs-fix`,
-  claims one eligible PR via `agentops-claim`, checks out the branch in an isolated
-  worktree, feeds the blockers/review findings to the configured runner, and hands
-  the new commit back to Autoland. The owner is only notified when Autoland
-  escalates to `needs-human`.
+- Unattended Builder fix loop (host- and agent-agnostic): the hosted
+  `Builder autofix` workflow is dispatched asynchronously by the router whenever
+  a Builder PR is labelled `agent:needs-fix` (with a 2-hour scheduled poll as a
+  safety fallback), and any development host can also run `bin/agentops-fix-worker`
+  with `AGENTOPS_FIX_RUNNER` set to any local coding CLI. It claims one eligible
+  PR via `agentops-claim`, checks out the branch in an isolated worktree, feeds
+  the blockers/review findings to the configured runner, and hands the new commit
+  back to Autoland. The owner is only notified when Autoland escalates to
+  `needs-human`.
 
 ## When a pull request does not merge
 

@@ -7,7 +7,7 @@ the standard type prefixes (`feat/`, `fix/`, `docs/`, `chore/`, `refactor/`,
 
 | Agent | Typical role | Commit author | Reads rules from |
 | --- | --- | --- | --- |
-| Claude Code | coordinator or workstation | `claude-agent` | `CLAUDE.md` (imports `AGENTS.md`) |
+| Claude Code | workstation | `claude-agent` | `CLAUDE.md` (imports `AGENTS.md`) |
 | dsh | executor | `dsh-agent` | `AGENTS.md` (to be verified per release) |
 | Codex | executor | `codex-agent` | `AGENTS.md` |
 | Cursor | workstation | `cursor-agent` | `AGENTS.md` |
@@ -27,10 +27,12 @@ so use them only through the Builder identity.
 
    ```sh
    git config user.name "cursor-agent"
-   git config user.email "364589971+cgl-agent-builder[bot]@users.noreply.github.com"
+   git config user.email "<builder-bot-id>+<builder-app>[bot]@users.noreply.github.com"
    ```
 
-4. For `gh`, use `agentops gh builder ...` instead of the owner's `gh` login.
+4. For GitHub operations, prefer the Broker helper (`agentops-builder push` and
+   scoped broker tokens, which keep the Builder PEM off development hosts) or
+   `agentops gh builder ...` instead of the owner's `gh` login.
 
 On a shared workstation this separation is best effort: the owner's login is
 still on the machine. A separate OS user for agents makes it strict.
