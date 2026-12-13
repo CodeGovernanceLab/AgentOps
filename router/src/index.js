@@ -271,8 +271,8 @@ export {
   verifyCallback,
 };
 
-export function decisionCardAlert(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGIN, locale = "en") {
-  const payload = buildDecisionCardPayload(p, coordinatorLogin, locale);
+export function decisionCardAlert(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGIN, locale = "en", interactive = false) {
+  const payload = buildDecisionCardPayload(p, coordinatorLogin, locale, interactive);
   return payload ? payload.text : null;
 }
 
@@ -297,6 +297,7 @@ export function telegramAlert(
   coordinatorLogin = DEFAULT_COORDINATOR_LOGIN,
   alertWorkflows = "",
   locale = "en",
+  interactive = false,
 ) {
   const repo = p.repository?.full_name;
   if (!repo) return null;
@@ -308,7 +309,7 @@ export function telegramAlert(
     return formatWorkflowAlert(repo, run, locale);
   }
   // Escalations are announced once, from the decision card Autoland posts with the needs-human label.
-  if (event === "issue_comment") return decisionCardAlert(p, coordinatorLogin, locale);
+  if (event === "issue_comment") return decisionCardAlert(p, coordinatorLogin, locale, interactive);
   return null;
 }
 
@@ -345,6 +346,7 @@ export default {
     let payload;
     try { payload = JSON.parse(body); } catch { return new Response("bad json\n", { status: 400 }); }
     const locale = resolveLocale(env.TELEGRAM_LOCALE);
+    const interactive = Boolean(env.TELEGRAM_WEBHOOK_SECRET && env.TELEGRAM_OWNER_USER_ID);
     const alertText = telegramAlert(
       event,
       payload,
@@ -352,10 +354,11 @@ export default {
       env.COORDINATOR_LOGIN || undefined,
       env.ALERT_WORKFLOWS || "",
       locale,
+      interactive,
     );
     let replyMarkup;
-    if (alertText && event === "issue_comment" && env.TELEGRAM_WEBHOOK_SECRET && env.TELEGRAM_OWNER_USER_ID) {
-      const card = buildDecisionCardPayload(payload, env.COORDINATOR_LOGIN || undefined, locale);
+    if (alertText && event === "issue_comment" && interactive) {
+      const card = buildDecisionCardPayload(payload, env.COORDINATOR_LOGIN || undefined, locale, true);
       if (card) replyMarkup = await buildInitialKeyboard(card, env.TELEGRAM_WEBHOOK_SECRET);
     }
     let alerted = false;
