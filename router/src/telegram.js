@@ -188,7 +188,47 @@ export async function verifyCallback(secret, token, repo, pr, headSha, nowSec = 
   return { ok: true, op, expSec };
 }
 
-export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGIN, localeRaw = "en") {
+function formatBriefLines(brief, label) {
+  const parts = String(brief || "").split(/[;；]+/).map((s) => s.trim()).filter(Boolean);
+  if (parts.length >= 2) return parts.slice(0, 3).map((p) => `• ${clip(p, 120)}`);
+  return [`${label}: ${clip(brief, 220)}`];
+}
+
+function formatSensitiveFiles(raw, locale) {
+  const items = String(raw || "").replace(/`/g, "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (!items.length) return "";
+  if (items.length <= 2) return items.join(locale === "zh" ? "、" : ", ");
+  return locale === "zh"
+    ? `${items.slice(0, 2).join("、")} 等 ${items.length} 个`
+    : `${items.slice(0, 2).join(", ")} (+${items.length - 2} more)`;
+}
+
+function formatStatusLine(ci, scope, ai, locale) {
+  const bits = [];
+  if (ci) {
+    if (locale === "zh") {
+      const m = ci.match(/(\d+)\s*passed,\s*(\d+)\s*failed/i);
+      bits.push(m ? (Number(m[2]) > 0 ? `CI ${m[1]}过/${m[2]}挂` : `CI ${m[1]}过`) : `CI ${ci}`);
+    } else {
+      bits.push(`CI ${ci}`);
+    }
+  }
+  if (scope) {
+    bits.push(locale === "zh" ? scope.replace(/\s*file\(s\)/i, "文件") : scope);
+  }
+  if (ai) {
+    if (locale === "zh") {
+      const shortAi = /^clean/i.test(ai) ? "AI审查通过" : /等待回执|waiting/i.test(ai) ? "AI待回执" : /无回执|none/i.test(ai) ? "AI无回执" : clip(ai, 24);
+      bits.push(shortAi);
+    } else {
+      bits.push(`AI ${clip(ai, 32)}`);
+    }
+  }
+  if (!bits.length) return "";
+  return `${locale === "zh" ? "状态" : "Status"}: ${bits.join(" · ")}`;
+}
+
+export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGIN, localeRaw = "en", interactive = false) {
   const c = p.comment;
   const issue = p.issue;
   if (p.action !== "created" || !c || !issue) return null;
@@ -200,36 +240,38 @@ export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINAT
   const locale = resolveLocale(localeRaw);
   const t = COPY[locale];
   const reason = head[1];
+  const mappedReason = pick(REASON_MAP, reason, locale, t.fallbackReason);
   const action = cardField(body, "Action / rollback");
   const kind = issue.pull_request ? "PR" : "Issue";
   const repo = p.repository.full_name;
   const meta = parseDecisionMeta(body);
+  const canApprove = /Add `owner-approved`/i.test(action);
   const lines = [
     `🔴 ${t.needOwner} · ${repo}#${issue.number}`,
-    `${kind}: ${clip(issue.title || "-", 180)}`,
-    `${t.reason}: ${pick(REASON_MAP, reason, locale, t.fallbackReason)}`,
-    `  (${clip(reason, 160)})`,
+    `${kind}: ${clip(issue.title || "-", 120)}`,
+    `${t.reason}: ${mappedReason}${mappedReason === t.fallbackReason ? ` (${clip(reason, 120)})` : ""}`,
   ];
   const indepBrief = cardField(body, "Independent diff brief");
   const authorNote = cardField(body, "Author note") || cardField(body, "Decision summary");
-  const sensitive = cardField(body, "Sensitive files");
-  const scope = cardField(body, "Diff scope");
-  const ci = cardField(body, "CI checks");
-  const ai = cardField(body, "AI review");
-  if (indepBrief) lines.push(`${t.brief}: ${indepBrief}`);
-  if (authorNote) lines.push(`${t.authorNote}: ${authorNote}`);
+  const sensitive = formatSensitiveFiles(cardField(body, "Sensitive files"), locale);
+  const statusLine = formatStatusLine(cardField(body, "CI checks"), cardField(body, "Diff scope"), cardField(body, "AI review"), locale);
+  if (indepBrief) {
+    lines.push(...formatBriefLines(indepBrief, t.brief));
+  } else if (authorNote) {
+    lines.push(`${t.authorNote}: ${clip(authorNote, 180)}`);
+  }
+  if (statusLine) lines.push(statusLine);
   if (sensitive) lines.push(`${t.sensitive}: ${sensitive}`);
-  if (scope) lines.push(`${t.scope}: ${scope}`);
-  if (ci) lines.push(`${t.ci}: ${ci}`);
-  if (ai) lines.push(`${t.ai}: ${ai}`);
-  if (meta?.head_sha) lines.push(`${t.head}: ${meta.head_sha}`);
-  lines.push(`${t.nextStep}: ${pick(ACTION_MAP, action, locale, t.fallbackAction)}`);
+  if (!interactive || !canApprove || !meta) {
+    lines.push(`${t.nextStep}: ${pick(ACTION_MAP, action, locale, t.fallbackAction)}`);
+  }
   if (issue.html_url) lines.push(issue.html_url);
+  if (meta?.head_sha) lines.push(`${t.head}: ${meta.head_sha}`);
   return {
     text: lines.join("\n"),
     meta: meta || null,
     url: issue.html_url || "",
-    canApprove: /Add `owner-approved`/i.test(action),
+    canApprove,
     isPr: Boolean(issue.pull_request),
     locale,
   };

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { resolveOwnerPat } from "../src/telegram.js";
+import { buildDecisionCardPayload, resolveOwnerPat } from "../src/telegram.js";
 
 test("resolveOwnerPat routes by JSON org map, per-org env var, and legacy single PAT", () => {
   const mapEnv = {
@@ -27,4 +27,27 @@ test("resolveOwnerPat tolerates malformed JSON map and falls back safely", () =>
   assert.equal(resolveOwnerPat(env, "OrgBeta/RepoTwo"), "pat-beta-direct");
   assert.equal(resolveOwnerPat(env, "OrgAlpha/RepoOne"), "pat-fallback");
   assert.equal(resolveOwnerPat({}, "OrgAlpha/RepoOne"), "");
+});
+
+test("buildDecisionCardPayload keeps next-step guidance when interactive buttons are disabled", () => {
+  const headSha = "b".repeat(40);
+  const payload = {
+    action: "created",
+    repository: { full_name: "OrgAlpha/RepoOne" },
+    issue: { number: 5, title: "Adjust policy", pull_request: {}, html_url: "https://github.com/OrgAlpha/RepoOne/pull/5" },
+    comment: {
+      user: { login: "cgl-agent-coordinator[bot]", type: "Bot" },
+      body: [
+        "@boss needs a human: changes owner paths.",
+        "",
+        "- **Action / rollback**: Add `owner-approved` to approve; Autoland then merges.",
+        "",
+        `<!-- agentops-decision {"deploy":false,"head_sha":"${headSha}","pr":5,"repo":"OrgAlpha/RepoOne"} -->`,
+      ].join("\n"),
+    },
+  };
+  const nonInteractive = buildDecisionCardPayload(payload, "cgl-agent-coordinator", "zh", false);
+  const interactive = buildDecisionCardPayload(payload, "cgl-agent-coordinator", "zh", true);
+  assert.match(nonInteractive.text, /操作说明:/);
+  assert.doesNotMatch(interactive.text, /操作说明:/);
 });

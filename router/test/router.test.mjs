@@ -205,18 +205,16 @@ test("telegramAlert: critical workflow_run failures and Autoland decision cards 
     comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: card }, ...over });
   const mEn = telegramAlert("issue_comment", ev(), OWNERS);
   assert.match(mEn, /Action needed · o\/r#12/);
-  assert.match(mEn, /Independent diff brief: Tightens live risk threshold/);
-  assert.match(mEn, /Author note: Author explanation here/);
-  assert.match(mEn, /Sensitive files: `\.github\/CODEOWNERS`/);
+  assert.match(mEn, /• Tightens live risk threshold/);
+  assert.doesNotMatch(mEn, /Author note: Author explanation here/);
+  assert.match(mEn, /Sensitive files: \.github\/CODEOWNERS/);
   const m = telegramAlert("issue_comment", ev(), OWNERS, undefined, "", "zh");
   assert.match(m, /需要你拍板 · o\/r#12/);
   assert.match(m, /触发红线: 改动了受保护路径/);
-  assert.match(m, /独立 Diff 解读: Tightens live risk threshold/);
-  assert.match(m, /作者自述: Author explanation here/);
-  assert.match(m, /涉及敏感文件: `\.github\/CODEOWNERS`/);
-  assert.match(m, /改动规模: 23 file\(s\)/);
-  assert.match(m, /独立 AI 审查: clean/);
-  assert.match(m, /操作说明: 点下方按钮（二步确认）/);
+  assert.doesNotMatch(m, /\(changes owner paths/);
+  assert.match(m, /• Tightens live risk threshold/);
+  assert.match(m, /涉及敏感文件: \.github\/CODEOWNERS/);
+  assert.match(m, /状态: CI 8过 · 23文件 \(\+10\/-6691\) · AI审查通过/);
   assert.match(m, /https:\/\/github.com\/o\/r\/pull\/12$/);
   const stuck = telegramAlert("issue_comment", ev({ comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" },
     body: "@boss needs a human: no progress (same failure on 3 consecutive pushes).\n\n- **Action / rollback**: Review blockers below and push fix or comment guidance." } }), OWNERS, undefined, "", "zh");
@@ -235,9 +233,7 @@ test("telegramAlert: parses the card Autoland generates, honors login and owner 
     comment: { user: { login, type: "Bot" }, body: card } });
   const m = telegramAlert("issue_comment", ev(), OWNERS, undefined, "", "zh");
   assert.match(m, /触发红线: 改动了受保护路径/);
-  assert.match(m, /改动规模: 4 file\(s\) \(\+82\/-15\)/);
-  assert.match(m, /CI 检查: 1 passed, 0 failed/);
-  assert.match(m, /独立 AI 审查: clean/);
+  assert.match(m, /状态: CI 1过 · 4文件 \(\+82\/-15\) · AI审查通过/);
   assert.match(m, /操作说明: 点下方按钮（二步确认）/);
   assert.match(
     telegramAlert("issue_comment", ev("agentops-coordinator[bot]"), OWNERS, "agentops-coordinator", "", "zh"),
