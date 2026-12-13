@@ -205,6 +205,11 @@ class AutolandTests(unittest.TestCase):
         self.assertEqual(check(31, runs=[pending]), "wait")
         self.assertIn("needs fix", check(31, runs=[bad_run]))
 
+    def test_advisory_without_configured_reviewers_does_not_wait(self):
+        self.assertEqual(run(routes(pr(), [ok_run], [risk_ok], comments=[]))[2], "wait")
+        result = run(routes(pr(), [ok_run], [risk_ok], comments=[]), cfg={"AGENTOPS_REVIEWER_LOGINS": ""})[2]
+        self.assertTrue(result.startswith("merged"), result)
+
     def test_advisory_owner_card_and_p0(self):
         risk = dict(risk_ok, state="failure", description="R2: needs owner-approved")
         p0 = receipt(True, "- **[P0]** important\n- **[LOW]** nit")
