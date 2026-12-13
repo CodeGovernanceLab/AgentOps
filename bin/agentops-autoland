@@ -43,6 +43,9 @@ FLAKE_RE = re.compile(
     r"HTTP (?:502|503|504)|received a shutdown signal|Connection reset by peer|TLS handshake timeout",
     re.I)
 RUN_LABEL = "agentops:run/"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from gates.review_receipt import parse_review_receipt
 # Issue labels asking Autoland to start, disable or enable an allowlisted default-branch workflow.
 OPS_LABEL_RE = re.compile(r"agentops:(run|disable|enable)/([\w.-]+\.ya?ml)")
 # GitHub caps label names at 50 characters, so a long file name goes in the issue body:
@@ -491,14 +494,7 @@ class Coordinator:
             if login in latest_by_reviewer:
                 continue
             body = c.get("body") or ""
-            m = re.search(r"<!-- ai-review-receipt:v1 (\{.*?\}) -->", body)
-            if not m:
-                continue
-            try:
-                payload = json.loads(m.group(1))
-                review = payload.get("review") if isinstance(payload, dict) else None
-            except ValueError:
-                continue
+            review = parse_review_receipt(body)
             if not isinstance(review, dict) or review.get("commit_sha") != sha:
                 continue
             latest_by_reviewer[login] = (review, body, c.get("updated_at") or c.get("created_at"))

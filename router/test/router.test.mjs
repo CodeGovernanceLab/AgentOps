@@ -98,6 +98,39 @@ test("targets: issue_comment dispatches only for PR review receipts from listed 
     ),
     [{ repo: "o/r", ref: "42" }],
   );
+  assert.deepEqual(
+    targets(
+      "issue_comment",
+      commentEvent({
+        action: "edited",
+        comment: {
+          user: { login: "reviewer-a[bot]", type: "Bot" },
+          body: '<!-- codex-review-state:v1 {"code_review":{"status":"completed"}} -->',
+        },
+      }),
+      BUILDER,
+      OWNERS,
+      REVIEWERS,
+    ),
+    [{ repo: "o/r", ref: "42" }],
+    "codex-review-state:v1 comment dispatches immediately",
+  );
+  assert.deepEqual(
+    targets(
+      "issue_comment",
+      commentEvent({
+        comment: {
+          user: { login: "reviewer-a[bot]", type: "Bot" },
+          body: '<!-- codex-review-receipt:v1 {"review":{"status":"completed"}} -->',
+        },
+      }),
+      BUILDER,
+      OWNERS,
+      REVIEWERS,
+    ),
+    [{ repo: "o/r", ref: "42" }],
+    "codex-review-receipt:v1 comment dispatches immediately",
+  );
   assert.deepEqual(targets("issue_comment", commentEvent({ action: "deleted" }), BUILDER, OWNERS, REVIEWERS), []);
   assert.deepEqual(
     targets("issue_comment", commentEvent({ issue: { number: 42, state: "open", user: { login: "someone" }, pull_request: {} } }), BUILDER, OWNERS, REVIEWERS),

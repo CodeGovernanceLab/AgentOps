@@ -1,0 +1,61 @@
+"""Parse AI review receipt markers emitted by review bots (aligned with PrGovernance)."""
+from __future__ import annotations
+
+import json
+import re
+
+MARKER_RE = re.compile(
+    r"<!--\s*(ai-review-receipt:v1|codex-review-receipt:v1|codex-review-state:v1)\s+(\{.*?\})\s*-->",
+    re.S,
+)
+
+
+def _normalize_codex_state(code_review: dict) -> dict | None:
+    sha = code_review.get("commit_sha")
+    if not isinstance(sha, str) or not sha:
+        return None
+    status = code_review.get("status")
+    status_str = status if isinstance(status, str) else ""
+    unresolved = code_review.get("has_unresolved_findings")
+    if status_str == "completed" and not isinstance(unresolved, bool):
+        return None
+    normalized = {
+        "commit_sha": sha,
+        "status": status_str,
+        "unresolved_findings": unresolved if isinstance(unresolved, bool) else False,
+    }
+    for key in ("coverage", "findings", "max_severity"):
+        if key in code_review:
+            normalized[key] = code_review[key]
+    return normalized
+
+
+def _normalize_receipt(marker: str, review: dict) -> dict | None:
+    sha = review.get("commit_sha")
+    if not isinstance(sha, str) or not sha:
+        return None
+    normalized = dict(review)
+    if marker == "codex-review-receipt:v1":
+        status = normalized.get("status")
+        if not isinstance(status, str) or not status:
+            normalized["status"] = "completed"
+    return normalized
+
+
+def parse_review_receipt(body: str) -> dict | None:
+    """Extract and normalize a single supported review marker from a comment body."""
+    matches = list(MARKER_RE.finditer(body or ""))
+    if len(matches) != 1:
+        return None
+    marker, raw_json = matches[0].group(1), matches[0].group(2)
+    try:
+        payload = json.loads(raw_json)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if marker == "codex-review-state:v1":
+        code_review = payload.get("code_review")
+        return _normalize_codex_state(code_review) if isinstance(code_review, dict) else None
+    review = payload.get("review")
+    return _normalize_receipt(marker, review) if isinstance(review, dict) else None

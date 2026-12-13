@@ -52,6 +52,12 @@ export async function verifySignature(secret, body, header) {
 }
 
 // Map a webhook to the pull requests Autoland should evaluate.
+const REVIEW_RECEIPT_MARKERS = [
+  "<!-- ai-review-receipt:",
+  "<!-- codex-review-receipt:",
+  "<!-- codex-review-state:",
+];
+
 export function targets(event, p, builderLogin, allowedOwners = "", reviewerLogins = "") {
   const repo = p.repository?.full_name;
   if (!repo) return [];
@@ -76,7 +82,8 @@ export function targets(event, p, builderLogin, allowedOwners = "", reviewerLogi
       if (p.issue.state && p.issue.state !== "open") return [];
       if (!fromBuilder(p.issue)) return [];
       if (!reviewers.includes(p.comment?.user?.login)) return [];
-      if (!String(p.comment?.body || "").includes("<!-- ai-review-receipt:")) return [];
+      const commentBody = String(p.comment?.body || "");
+      if (!REVIEW_RECEIPT_MARKERS.some((marker) => commentBody.includes(marker))) return [];
       return [{ repo, ref: String(p.issue.number) }];
     }
     case "check_suite": {
