@@ -1,11 +1,13 @@
-// AgentOps webhook router: turns Coordinator App webhooks into one Autoland run per pull request.
+// AgentOps webhook router: turns Coordinator App webhooks into one Autoland run per pull request,
+// and dispatches Builder autofix asynchronously when a Builder PR is labelled `agent:needs-fix`.
 // It holds no merge logic. It verifies the webhook signature, maps the event to (repo, PR number
-// or head sha), and sends repository_dispatch "autoland" to the AgentOps repository.
+// or head sha), and sends repository_dispatch events to the AgentOps repository.
 
 const API = "https://api.github.com";
 const TELEGRAM_API = "https://api.telegram.org";
 const UA = "agentops-router";
 const enc = new TextEncoder();
+const NEEDS_FIX_LABEL = "agent:needs-fix";
 const DISPATCH_STATUS_CONTEXTS = new Set(["risk-gate", "ai-review", "clearing-label"]);
 const DISPATCH_SUITE_CONCLUSIONS = new Set(["success", "failure", "cancelled", "timed_out"]);
 const ALERT_WORKFLOW_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure"]);
@@ -40,6 +42,7 @@ export function targets(event, p, builderLogin, allowedOwners = "", reviewerLogi
   switch (event) {
     case "pull_request":
       if (!["opened", "reopened", "ready_for_review", "labeled", "unlabeled"].includes(p.action)) return [];
+      if (p.action === "labeled" && p.label?.name === NEEDS_FIX_LABEL) return [];
       if (p.pull_request?.draft || !fromBuilder(p.pull_request)) return [];
       return [{ repo, ref: String(p.pull_request.number) }];
     case "pull_request_review":
@@ -74,6 +77,21 @@ export function targets(event, p, builderLogin, allowedOwners = "", reviewerLogi
     default:
       return [];
   }
+}
+
+// Map a `pull_request` labeled `agent:needs-fix` webhook to an immediate Builder autofix dispatch.
+export function autofixTargets(event, p, builderLogin, allowedOwners = "") {
+  if (event !== "pull_request" || p.action !== "labeled") return [];
+  if (p.label?.name !== NEEDS_FIX_LABEL) return [];
+  const repo = p.repository?.full_name;
+  if (!repo) return [];
+  const owners = allowedOwners.split(/[\s,]+/).filter(Boolean).map((o) => o.toLowerCase());
+  if (!owners.includes(repo.split("/")[0].toLowerCase())) return [];
+  const authors = String(builderLogin || "").split(/[\s,]+/).filter(Boolean);
+  const pr = p.pull_request;
+  if (!pr || pr.draft || pr.state === "closed" || pr.number == null) return [];
+  if (!authors.includes(pr.user?.login)) return [];
+  return [{ repo, pr: String(pr.number) }];
 }
 
 export function pemToDer(pem) {
@@ -346,9 +364,12 @@ export default {
     const seen = new Set();
     const reviewerLogins = env.REVIEWER_LOGINS || env.AGENTOPS_REVIEWER_LOGINS || "";
     const list = targets(event, payload, env.BUILDER_LOGIN, env.ALLOWED_OWNERS || "", reviewerLogins).filter((t) => !seen.has(t.repo + t.ref) && seen.add(t.repo + t.ref));
-    if (!list.length) return new Response(null, { status: alerted ? 202 : 204 });
+    const fixSeen = new Set();
+    const fixList = autofixTargets(event, payload, env.BUILDER_LOGIN, env.ALLOWED_OWNERS || "").filter((t) => !fixSeen.has(t.repo + t.pr) && fixSeen.add(t.repo + t.pr));
+    if (!list.length && !fixList.length) return new Response(null, { status: alerted ? 202 : 204 });
     try {
-      await dispatchAll(env, list);
+      if (list.length) await dispatchAll(env, list, fetch, "autoland");
+      if (fixList.length) await dispatchAll(env, fixList, fetch, "builder-autofix");
     } catch (err) {
       console.error(String(err));
       return new Response("dispatch failed\n", { status: 502 });
