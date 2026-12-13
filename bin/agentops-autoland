@@ -1245,6 +1245,8 @@ class Coordinator:
         )
         if section:
             content = re.split(r"^ {0,3}#{1,6}[ \t]+", body[section.end():], maxsplit=1, flags=re.M)[0]
+            content = re.sub(r"^[ \t]*[-*+][ \t]+", "", content, flags=re.M)
+            content = re.sub(r"\*{2,}|_{2,}", "", content)
             summary = " ".join(content.split())
             if summary.strip("-* "):
                 return summary[:599] + "…" if len(summary) > 600 else summary

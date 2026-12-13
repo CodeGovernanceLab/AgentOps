@@ -250,9 +250,9 @@ function clip(text, max = FIELD_MAX) {
 }
 
 // One card list item, on one line: `- **Name**: value`.
-function cardField(body, name) {
-  const m = body.match(new RegExp(`^- \\*\\*${name}\\*\\*:[ \\t]*([^\\n]+)$`, "m"));
-  return m ? clip(m[1].trim()) : "";
+function cardField(line, name) {
+  const prefix = `- **${name}**:`;
+  return line?.startsWith(prefix) ? clip(line.slice(prefix.length).trim()) : "";
 }
 
 export function decisionCardAlert(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGIN) {
@@ -264,7 +264,11 @@ export function decisionCardAlert(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGI
   const head = body.match(/^@\S+ needs a human: (.+?)\.?\s*$/m);
   if (!head) return null;
   const reason = head[1];
-  const action = cardField(body, "Action / rollback");
+  const blocks = body.trimEnd().split(/\r?\n\r?\n/);
+  const owner = blocks[1]?.split(/\r?\n/) || [];
+  const hasCard = owner[0] === "**Owner Decision Card**";
+  // Older escalations can have just the action bullet.
+  const action = cardField(hasCard ? owner[4] : owner[0], "Action / rollback");
   const kind = issue.pull_request ? "PR" : "Issue";
   const lines = [
     `🔴 需要你处理 · ${p.repository.full_name}#${issue.number}`,
@@ -272,16 +276,18 @@ export function decisionCardAlert(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGI
     `原因: ${pick(REASON_ZH, reason, "需要你决定")}`,
     `  (${clip(reason, 160)})`,
   ];
-  const scope = cardField(body, "Diff scope");
-  const ci = cardField(body, "CI checks");
-  const ai = cardField(body, "AI review");
+  const scope = hasCard && cardField(owner[1], "Diff scope");
+  const ci = hasCard && cardField(owner[2], "CI checks");
+  const ai = hasCard && cardField(owner[3], "AI review");
   if (scope) lines.push(`规模: ${scope}`);
   if (ci) lines.push(`CI: ${ci}`);
   if (ai) lines.push(`AI 审查: ${ai}`);
-  if (body.includes("**风险卡**")) {
-    const risk = cardField(body, "风险（PR 作者填写）");
-    const paths = cardField(body, "受保护路径");
-    const rollback = cardField(body, "建议回滚");
+  const riskCard = blocks[2]?.split(/\r?\n/) || [];
+  if (hasCard && riskCard[0] === "**风险卡**") {
+    // Only the final two rows belong to the Coordinator after the author's text.
+    const risk = cardField(riskCard[1], "风险（PR 作者填写）");
+    const paths = cardField(riskCard.at(-2), "受保护路径");
+    const rollback = cardField(riskCard.at(-1), "建议回滚");
     if (risk) lines.push(`风险（PR 作者填写）: ${risk}`);
     if (paths) lines.push(`受保护路径: ${paths}`);
     if (rollback) lines.push(`建议回滚: ${rollback}`);

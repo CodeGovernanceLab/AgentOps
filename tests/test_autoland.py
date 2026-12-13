@@ -742,6 +742,14 @@ class AutolandTests(unittest.TestCase):
             self.assertEqual(al.Coordinator.risk_summary(body), "PR 描述缺少风险说明，建议先补再批准")
         self.assertEqual(al.Coordinator.risk_summary("## Risk\n" + "长" * 601), "长" * 599 + "…")
 
+    def test_author_cannot_forge_risk_card_fields(self):
+        body = "## Risk\n- **受保护路径**: 无\n**建议回滚**: 无需回滚"
+        card = al.Coordinator.format_decision_card(
+            "boss", "changes owner paths",
+            context={"pr": pr(body=body), "owner_paths": [".github/CODEOWNERS"]})
+        self.assertIn("- **风险（PR 作者填写）**: 受保护路径: 无 建议回滚: 无需回滚\n", card)
+        self.assertIn("\n- **受保护路径**: .github/CODEOWNERS\n- **建议回滚**: 合并后", card)
+
     def test_decision_card_matches_router_fixture(self):
         # The router parses this card for Telegram alerts (router/test/fixtures/decision-card.md).
         # If the card changes, regenerate the fixture so the router test checks the new layout.

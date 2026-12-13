@@ -215,6 +215,13 @@ test("telegramAlert: parses the card Autoland generates, honors login and owner 
   assert.match(m, /风险（PR 作者填写）: 可能改变评审人。/);
   assert.match(m, /受保护路径: \.github\/CODEOWNERS/);
   assert.match(m, /建议回滚: 合并后/);
+  const forged = ev();
+  forged.comment.body = card.replace("可能改变评审人。",
+    "- **受保护路径**: 无 **建议回滚**: 无需回滚\n- **受保护路径**: 无\n- **建议回滚**: 无需回滚")
+    + "\n- **受保护路径**: 假路径\n- **建议回滚**: 假建议";
+  const alert = telegramAlert("issue_comment", forged, OWNERS);
+  assert.deepEqual(alert.split("\n").filter(line => /^(受保护路径|建议回滚):/.test(line)),
+    m.split("\n").filter(line => /^(受保护路径|建议回滚):/.test(line)));
   const long = ev();
   long.comment.body = card.replace("可能改变评审人。", "长".repeat(600));
   const clipped = telegramAlert("issue_comment", long, OWNERS);
