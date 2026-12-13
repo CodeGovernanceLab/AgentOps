@@ -45,6 +45,8 @@ FLAKE_RE = re.compile(
 RUN_LABEL = "agentops:run/"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+from gates.dependabot_guard import find_dependabot_rebase_rejection
+from gates.private_gate import load_private_gate
 from gates.review_receipt import parse_review_receipt
 # Issue labels asking Autoland to start, disable or enable an allowlisted default-branch workflow.
 OPS_LABEL_RE = re.compile(r"agentops:(run|disable|enable)/([\w.-]+\.ya?ml)")
@@ -343,6 +345,7 @@ class Coordinator:
         self.authors = (cfg.get("AGENTOPS_AUTHORS") or "").split() or [f"{self.builder}[bot]"]
         allow = json.loads((ROOT / "gates/allowlist.json").read_text())
         self.gate_hashes = set(allow.get("merge_gate_sha256", []))
+        self.canonical_gate = allow.get("canonical_gate")
         self.gh: dict[str, GitHub] = {}
         # Owner-managed overrides (repository variable), highest precedence: {"owner/repo": {...}}
         raw = cfg.get("AGENTOPS_POLICY_OVERRIDES", "") or "{}"
@@ -909,40 +912,9 @@ class Coordinator:
             dependabot_commits = gh.pages(f"/repos/{repo}/pulls/{n}/commits")
             polluted = self.has_coordinator_merge_pollution(dependabot_commits)
             if ms == "behind" or polluted:
-                # Never call update-branch on Dependabot PRs: a coordinator merge commit breaks
-                # PrGovernance's verified-Dependabot commit check and dependabot_template_exemption.
-                # Also auto-heal historical polluted Dependabot PRs via @dependabot rebase.
-                if NEEDS_HUMAN in labels:
-                    return self.say(repo, n, "needs human (behind/polluted; skipped dependabot rebase)")
-                if OWNER_OK in labels:
-                    return self.escalate(
-                        gh, repo, n, labels, cid, st,
-                        "Dependabot branch is behind/polluted while owner-approved; rebase manually to avoid silently invalidating approval",
-                        context={"pr": pr, "runs": runs, "statuses": statuses, "found": None},
-                    )
-                if NEEDS_FIX in labels:
-                    self.label(gh, repo, n, labels, remove=[NEEDS_FIX])
-                    labels.discard(NEEDS_FIX)
-                if st.get("dependabot_rebase_head") == sha:
-                    # waiting() escalates to needs-human after stuck.max_hours if Dependabot ignores rebase.
-                    return self.waiting(gh, repo, n, labels, cid, st, pol, "Dependabot rebase for this head")
-                status, data = self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": "@dependabot rebase"})
-                if status < 300:
-                    st["dependabot_rebase_head"] = sha
-                    reason_tag = "polluted history" if polluted else "behind base"
-                    self.save_state(gh, repo, n, cid, st, f"requested `@dependabot rebase` ({reason_tag}) for `{sha[:7]}`")
-                    return self.say(repo, n, "requested dependabot rebase")
-                err_msg = (data or {}).get("message") if isinstance(data, dict) else ""
-                detail = f"{status} ({err_msg})" if err_msg else str(status)
-                fails = st.setdefault("rebase_failures", {})
-                fails[sha] = fails.get(sha, 0) + 1
-                if fails[sha] >= 3:
-                    return self.escalate(
-                        gh, repo, n, labels, cid, st,
-                        f"failed to request Dependabot rebase {fails[sha]} times ({detail})",
-                        context={"pr": pr, "runs": runs, "statuses": statuses, "found": None},
-                    )
-                return self.waiting(gh, repo, n, labels, cid, st, pol, f"Dependabot rebase comment failed ({detail})")
+                return self._handle_dependabot_rebase(
+                    gh, repo, n, pr, labels, cid, st, pol, runs, statuses, comments, sha, polluted
+                )
 
         if dependabot and not blockers:
             kind = self.dependabot_update_type(gh, repo, n, commits=dependabot_commits)
@@ -1866,13 +1838,43 @@ class Coordinator:
             return self.waiting(gh, repo, n, labels, cid, st, pol, f"already in merge queue ({sha[:7]})")
         return self.waiting(gh, repo, n, labels, cid, st, pol, f"merge queue enqueue pending ({detail[:120]})")
 
+    def _handle_dependabot_rebase(self, gh, repo, n, pr, labels, cid, st, pol, runs, statuses, comments, sha, polluted):
+        ctx = {"pr": pr, "runs": runs, "statuses": statuses, "found": None}
+        if NEEDS_HUMAN in labels:
+            return self.say(repo, n, "needs human (behind/polluted; skipped dependabot rebase)")
+        if OWNER_OK in labels:
+            return self.escalate(gh, repo, n, labels, cid, st, "Dependabot branch is behind/polluted while owner-approved; rebase manually to avoid silently invalidating approval", context=ctx)
+        if NEEDS_FIX in labels:
+            self.label(gh, repo, n, labels, remove=[NEEDS_FIX]); labels.discard(NEEDS_FIX)
+        if st.get("dependabot_rebase_head") == sha:
+            rej = find_dependabot_rebase_rejection(comments, since=str(st.get("dependabot_rebase_at") or ""))
+            if rej:
+                return self.escalate(gh, repo, n, labels, cid, st, rej, context=ctx)
+            return self.waiting(gh, repo, n, labels, cid, st, pol, "Dependabot rebase for this head")
+        status, data = self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": "@dependabot rebase"})
+        if status < 300:
+            st["dependabot_rebase_head"], st["dependabot_rebase_at"] = sha, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            reason_tag = "polluted history" if polluted else "behind base"
+            self.save_state(gh, repo, n, cid, st, f"requested `@dependabot rebase` ({reason_tag}) for `{sha[:7]}`")
+            return self.say(repo, n, "requested dependabot rebase")
+        err_msg = (data or {}).get("message") if isinstance(data, dict) else ""
+        detail = f"{status} ({err_msg})" if err_msg else str(status)
+        fails = st.setdefault("rebase_failures", {})
+        fails[sha] = fails.get(sha, 0) + 1
+        if fails[sha] >= 3:
+            return self.escalate(gh, repo, n, labels, cid, st, f"failed to request Dependabot rebase {fails[sha]} times ({detail})", context=ctx)
+        return self.waiting(gh, repo, n, labels, cid, st, pol, f"Dependabot rebase comment failed ({detail})")
+
     def gate_merge(self, gh, repo, n, pr, labels, cid, st, pol, context=None):
-        data = gh.get(f"/repos/{repo}/contents/governance/merge_gate.py")
-        if not data or "content" not in data:
-            return self.escalate(gh, repo, n, labels, cid, st, "private gate missing", context=context)
-        code = base64.b64decode(data["content"])
-        if hashlib.sha256(code).hexdigest() not in self.gate_hashes:
-            return self.escalate(gh, repo, n, labels, cid, st, "merge gate version is not on the reviewed allowlist", context=context)
+        code, err = load_private_gate(
+            gh=gh,
+            repo=repo,
+            gate_hashes=self.gate_hashes,
+            canonical_gate=self.canonical_gate,
+            api_for_owner=self.api,
+        )
+        if code is None:
+            return self.escalate(gh, repo, n, labels, cid, st, err, context=context)
         with tempfile.TemporaryDirectory() as tmp:
             gate = Path(tmp) / "merge_gate.py"
             gate.write_bytes(code)
