@@ -46,6 +46,29 @@ REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SAFE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 AI_RECEIPT_MARK = "ai-review-receipt:v1"
 AI_RECEIPT_RE = re.compile(r"<!--\s*ai-review-receipt:v1\s*(\{.*?\})\s*-->", re.S)
+BATCH_CLEANUP_PREFIX = "chore/weekly-cleanup-"
+BATCH_CLEANUP_LABEL = "batch-hygiene"
+BATCH_CLEANUP_MAX_ATTEMPTS = 1
+BATCH_CLEANUP_MAX_FILES = 5
+BATCH_CLEANUP_MAX_LINES = 200
+
+
+def is_batch_cleanup_pr(pr_obj: dict) -> bool:
+    head_ref = ((pr_obj.get("head") or {}).get("ref")) or ""
+    labels = {((lbl or {}).get("name") or "").lower() for lbl in (pr_obj.get("labels") or [])}
+    return head_ref.startswith(BATCH_CLEANUP_PREFIX) or BATCH_CLEANUP_LABEL in labels
+
+
+def batch_cleanup_budget_violation(pr_obj: dict) -> str | None:
+    if not is_batch_cleanup_pr(pr_obj):
+        return None
+    changed_files = int(pr_obj.get("changed_files") or 0)
+    total_lines = int(pr_obj.get("additions") or 0) + int(pr_obj.get("deletions") or 0)
+    if changed_files > BATCH_CLEANUP_MAX_FILES:
+        return f"batch cleanup budget exceeded ({changed_files} files > {BATCH_CLEANUP_MAX_FILES})"
+    if total_lines > BATCH_CLEANUP_MAX_LINES:
+        return f"batch cleanup budget exceeded ({total_lines} lines > {BATCH_CLEANUP_MAX_LINES})"
+    return None
 
 
 def safe_ref(ref: str) -> bool:
@@ -335,11 +358,19 @@ class FixWorker:
         head = pr_obj["head"]
         head_sha = head["sha"]
         head_ref = head["ref"]
+        budget_err = batch_cleanup_budget_violation(pr_obj)
+        if budget_err:
+            return "skipped", f"{repo}#{n}: skipped ({budget_err})"
         attempts, active_for_head = head_claim_attempts(comments, self.builder, head_sha)
         if active_for_head:
             return "skipped", f"{repo}#{n}: skipped (active claim on {head_sha[:7]})"
-        if attempts >= self.max_attempts_per_head:
-            return "skipped", f"{repo}#{n}: skipped (max {self.max_attempts_per_head} attempts reached for {head_sha[:7]})"
+        effective_max_attempts = (
+            min(self.max_attempts_per_head, BATCH_CLEANUP_MAX_ATTEMPTS)
+            if is_batch_cleanup_pr(pr_obj)
+            else self.max_attempts_per_head
+        )
+        if attempts >= effective_max_attempts:
+            return "skipped", f"{repo}#{n}: skipped (max {effective_max_attempts} attempts reached for {head_sha[:7]})"
         if self.dry:
             return "acted", f"{repo}#{n}: would claim and run fix ({status}, {head_sha[:7]})"
         if not self.runner:
