@@ -44,6 +44,9 @@ jobs:
       AGENTOPS_AUTHORS: ${{ vars.AGENTOPS_AUTHORS }}
       AGENTOPS_COORDINATOR_LOGIN: ${{ vars.AGENTOPS_COORDINATOR_LOGIN }}
       AGENTOPS_REVIEWER_LOGINS: ${{ vars.AGENTOPS_REVIEWER_LOGINS }}
+      AGENTOPS_TELEGRAM_LOCALE: ${{ vars.AGENTOPS_TELEGRAM_LOCALE || 'en' }}
+      AGENTOPS_BRIEF_API_URL: ${{ vars.AGENTOPS_BRIEF_API_URL }}
+      AGENTOPS_BRIEF_MODEL: ${{ vars.AGENTOPS_BRIEF_MODEL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -78,6 +81,7 @@ jobs:
           TARGET_REF: ${{ github.event.client_payload.ref || inputs.ref }}
           AGENTOPS_FIX_CALLBACK_URL: ${{ secrets.AGENTOPS_FIX_CALLBACK_URL }}
           AGENTOPS_FIX_CALLBACK_SECRET: ${{ secrets.AGENTOPS_FIX_CALLBACK_SECRET }}
+          AGENTOPS_BRIEF_API_KEY: ${{ secrets.AGENTOPS_BRIEF_API_KEY }}
         run: |
           set -euo pipefail
           echo "### Autoland" >> "$GITHUB_STEP_SUMMARY"

@@ -43,6 +43,11 @@ jobs:
           ROUTER_COORDINATOR_PRIVATE_KEY: ${{ secrets.ROUTER_COORDINATOR_PRIVATE_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
+          OWNER_APPROVAL_PAT: ${{ secrets.OWNER_APPROVAL_PAT }}
+          TELEGRAM_LOCALE: ${{ vars.AGENTOPS_TELEGRAM_LOCALE || 'en' }}
+          TELEGRAM_OWNER_USER_ID: ${{ vars.AGENTOPS_TELEGRAM_OWNER_USER_ID }}
+          ALERT_WORKFLOWS: ${{ vars.AGENTOPS_ALERT_WORKFLOWS }}
           COORDINATOR_APP_ID: ${{ vars.AGENTOPS_COORDINATOR_APP_ID }}
           COORDINATOR_LOGIN: ${{ vars.AGENTOPS_COORDINATOR_LOGIN }}
           BUILDER_LOGIN: ${{ vars.AGENTOPS_AUTHORS || vars.AGENTOPS_BUILDER_LOGIN }}
@@ -57,7 +62,10 @@ jobs:
           W="npx --yes --package wrangler@4.167.0 -- wrangler"
           $W deploy --var "COORDINATOR_APP_ID:$COORDINATOR_APP_ID" --var "COORDINATOR_LOGIN:${COORDINATOR_LOGIN:-}" \
             --var "BUILDER_LOGIN:$BUILDER_LOGIN" --var "ALLOWED_OWNERS:$ALLOWED_OWNERS" \
-            --var "REVIEWER_LOGINS:${REVIEWER_LOGINS:-}" --var "DISPATCH_REPO:$DISPATCH_REPO"
+            --var "REVIEWER_LOGINS:${REVIEWER_LOGINS:-}" --var "DISPATCH_REPO:$DISPATCH_REPO" \
+            --var "TELEGRAM_LOCALE:${TELEGRAM_LOCALE:-en}" \
+            --var "TELEGRAM_OWNER_USER_ID:${TELEGRAM_OWNER_USER_ID:-}" \
+            --var "ALERT_WORKFLOWS:${ALERT_WORKFLOWS:-}"
           printf '%s' "$ROUTER_WEBHOOK_SECRET" | $W secret put WEBHOOK_SECRET
           printf '%s\n' "$ROUTER_COORDINATOR_PRIVATE_KEY" | $W secret put COORDINATOR_PRIVATE_KEY
           if [ -n "${TELEGRAM_BOT_TOKEN:-}" ]; then
@@ -65,4 +73,10 @@ jobs:
           fi
           if [ -n "${TELEGRAM_CHAT_ID:-}" ]; then
             printf '%s' "$TELEGRAM_CHAT_ID" | $W secret put TELEGRAM_CHAT_ID
+          fi
+          if [ -n "${TELEGRAM_WEBHOOK_SECRET:-}" ]; then
+            printf '%s' "$TELEGRAM_WEBHOOK_SECRET" | $W secret put TELEGRAM_WEBHOOK_SECRET
+          fi
+          if [ -n "${OWNER_APPROVAL_PAT:-}" ]; then
+            printf '%s' "$OWNER_APPROVAL_PAT" | $W secret put OWNER_APPROVAL_PAT
           fi
