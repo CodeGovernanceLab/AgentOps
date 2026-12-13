@@ -510,9 +510,11 @@ class Coordinator:
         for _, review, body, posted in self.review_receipts(gh, repo, n, sha, comments):
             if posted and now() - parse_iso(posted) > timedelta(hours=pol["_review_age_hours"]):
                 continue
-            if str(review.get("coverage", "complete")).strip().lower() not in COMPLETE_COVERAGE:
+            # Same reading as findings(): a missing or empty field is a clean, complete receipt.
+            coverage = review.get("coverage")
+            if isinstance(coverage, str) and coverage.strip() and coverage.strip().lower() not in COMPLETE_COVERAGE:
                 continue
-            unresolved = review.get("unresolved_findings")
+            unresolved = review.get("unresolved_findings") or 0
             if not isinstance(unresolved, int) or unresolved < 0:
                 continue
             received = True

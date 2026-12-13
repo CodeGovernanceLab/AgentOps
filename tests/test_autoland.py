@@ -231,6 +231,14 @@ class AutolandTests(unittest.TestCase):
         self.assertTrue(any("Owner Decision Card" in b and "最高 P1" in b for b in bodies))
         self.assertTrue(any(b.startswith(al.STATE_MARK) and "最高 P1" in b for b in bodies))
 
+    def test_advisory_receipt_without_optional_fields_counts_as_clean(self):
+        bare = {"id": 78, "user": {"login": "acme-opencode-reviewer[bot]", "type": "Bot"},
+                "body": '<!-- ai-review-receipt:v1 {"review":{"commit_sha":"%s","status":"completed",'
+                        '"coverage":""}} -->' % SHA}
+        c, _, _ = run(routes(pr(), [ok_run], [risk_ok], comments=[bare]))
+        pol = {"_review_age_hours": 168}
+        self.assertEqual(c.advisory_summary(None, REPO, 1, SHA, [bare], pol), "0 条意见（建议性）")
+
     def test_advisory_stale_receipts_wait_and_behind_branch_can_progress(self):
         expired = dict(receipt(), updated_at="2000-01-01T00:00:00Z")
         wrong_head = dict(receipt(), body=receipt()["body"].replace(SHA, "b" * 40))
