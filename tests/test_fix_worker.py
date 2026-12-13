@@ -403,6 +403,7 @@ class FixWorkerTests(unittest.TestCase):
         self.assertTrue(fw.is_quota_exhausted("", "API error: insufficient_quota for account"))
         self.assertTrue(fw.is_quota_exhausted("Provider error: quota exceeded, please upgrade"))
         self.assertTrue(fw.is_quota_exhausted("Error: out of credits on opencode-go"))
+        self.assertTrue(fw.is_quota_exhausted("Error: HTTP 429 Too Many Requests", "Normal runner progress\n" * 300))
         self.assertFalse(fw.is_quota_exhausted("AssertionError: expected 429 got 200"))
         self.assertFalse(fw.is_quota_exhausted("SyntaxError: invalid syntax in parser.py"))
 

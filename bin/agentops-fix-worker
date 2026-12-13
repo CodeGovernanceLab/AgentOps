@@ -143,10 +143,7 @@ def won_claim_race(comments: list[dict], builder: str, my_comment_id: int, head_
 
 def is_quota_exhausted(stderr: str, stdout: str = "") -> bool:
     """Return True when runner output indicates quota/credit/rate-limit exhaustion."""
-    combined = "\n".join(part for part in (stderr or "", stdout or "") if part)
-    if not combined:
-        return False
-    return bool(QUOTA_EXHAUSTED_RE.search(combined[-4000:]))
+    return any(QUOTA_EXHAUSTED_RE.search(stream[-4000:]) for stream in (stderr or "", stdout or "") if stream)
 
 
 def _matches_head_sha(commit_sha: str, head_sha: str) -> bool:
