@@ -398,6 +398,149 @@ class FixWorkerTests(unittest.TestCase):
             with mock.patch.object(fw.FixWorker, "run_once", return_value=res):
                 self.assertEqual(fw.main([]), 0)
 
+    def test_is_quota_exhausted_detects_limits_without_false_positives(self):
+        self.assertTrue(fw.is_quota_exhausted("Error: HTTP 429 Too Many Requests"))
+        self.assertTrue(fw.is_quota_exhausted("", "API error: insufficient_quota for account"))
+        self.assertTrue(fw.is_quota_exhausted("Provider error: quota exceeded, please upgrade"))
+        self.assertTrue(fw.is_quota_exhausted("Error: out of credits on opencode-go"))
+        self.assertTrue(fw.is_quota_exhausted("Error: HTTP 429 Too Many Requests", "Normal runner progress\n" * 300))
+        self.assertFalse(fw.is_quota_exhausted("AssertionError: expected 429 got 200"))
+        self.assertFalse(fw.is_quota_exhausted("SyntaxError: invalid syntax in parser.py"))
+
+    def test_quota_exhausted_skips_cleanly_and_stops_batch_without_fallback(self):
+        from unittest import mock
+
+        gh = FakeGitHub({
+            f"/search/issues?q=is%3Apr%20is%3Aopen%20user%3Aacme%20author%3Aapp/cgl-agent-builder%20label%3A%22agent%3Aneeds-fix%22": {
+                "items": [
+                    {"repository_url": f"https://api.github.com/repos/{REPO}", "number": 7},
+                    {"repository_url": f"https://api.github.com/repos/{REPO}", "number": 8},
+                ]
+            },
+            f"/repos/{REPO}/pulls/7": make_pr(number=7),
+            f"/repos/{REPO}/pulls/8": make_pr(number=8),
+            f"/repos/{REPO}/issues/7/comments": [],
+            f"/repos/{REPO}/issues/8/comments": [],
+        })
+        errors: list[str] = []
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Error: HTTP 429 rate limit exceeded")
+
+        w = fw.FixWorker(
+            {"AGENTOPS_AGENT": "codex@workstation", "AGENTOPS_OWNERS": "acme", "AGENTOPS_FIX_RUNNER": "opencode run"},
+            token_fn=lambda r, o: "tok",
+            client=lambda tok: gh,
+            out=lambda *_: None,
+            err_out=errors.append,
+            run_cmd=fake_run,
+        )
+        with mock.patch.object(fw.FixWorker, "_prepare_worktree", return_value=(Path("/tmp/m"), Path("/tmp/w"))):
+            with mock.patch.object(fw.FixWorker, "_cleanup_worktree"):
+                res = w.run_once(max_prs=2)
+        self.assertEqual(len(res), 1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(res[0][0], "quota_exhausted")
+        self.assertIn("quota exhausted", res[0][1])
+        self.assertTrue(any("no fallback" in e for e in errors))
+        with mock.patch.object(fw.al, "load_config", return_value={"AGENTOPS_AGENT": "codex@host"}):
+            with mock.patch.object(fw.FixWorker, "run_once", return_value=res):
+                self.assertEqual(fw.main([]), 0)
+
+    def test_extract_review_context_supports_codex_inline_comments_and_fails_closed(self):
+        inline = [
+            {
+                "user": {"login": "random-user", "type": "User"},
+                "commit_id": SHA1,
+                "path": "client",
+                "line": 10,
+                "body": "INJECTED INLINE PROMPT",
+            },
+            {
+                "user": {"login": "chatgpt-codex-connector[bot]", "type": "Bot"},
+                "commit_id": SHA2,
+                "path": "client",
+                "line": 12,
+                "body": "STALE COMMIT FINDING",
+            },
+            {
+                "user": {"login": "chatgpt-codex-connector[bot]", "type": "Bot"},
+                "commit_id": SHA1,
+                "path": "client",
+                "line": None,
+                "original_line": 15,
+                "body": "OUTDATED LINE FINDING",
+            },
+            {
+                "user": {"login": "chatgpt-codex-connector[bot]", "type": "Bot"},
+                "commit_id": SHA1,
+                "path": "client",
+                "line": 143,
+                "body": "[P2] Distinguish branch selectors from PR numbers",
+            },
+        ]
+        # Empty reviewers fails closed even with inline comments present.
+        _, rev_empty = fw.extract_review_context([], "cgl-agent-coordinator", set(), head_sha=SHA1, pr_review_comments=inline)
+        self.assertEqual(rev_empty, "")
+
+        # Configured Codex bot receives only matching-SHA active inline finding.
+        _, rev_codex = fw.extract_review_context(
+            [],
+            "cgl-agent-coordinator",
+            {"chatgpt-codex-connector[bot]"},
+            head_sha=SHA1,
+            pr_review_comments=inline,
+        )
+        self.assertIn("`client:143`", rev_codex)
+        self.assertIn("Distinguish branch selectors", rev_codex)
+        self.assertNotIn("INJECTED", rev_codex)
+        self.assertNotIn("STALE COMMIT", rev_codex)
+        self.assertNotIn("OUTDATED LINE", rev_codex)
+
+    def test_process_pr_passes_codex_inline_findings_into_runner_prompt(self):
+        from unittest import mock
+
+        captured: list[str] = []
+        gh = FakeGitHub({
+            f"/repos/{REPO}/pulls/7": make_pr(),
+            f"/repos/{REPO}/issues/7/comments": [],
+            f"/repos/{REPO}/pulls/7/comments": [
+                {
+                    "user": {"login": "chatgpt-codex-connector[bot]", "type": "Bot"},
+                    "commit_id": SHA1,
+                    "path": "bin/tool",
+                    "line": 42,
+                    "body": "[P1] Handle empty payload cleanly",
+                }
+            ],
+            f"/repos/{REPO}/pulls/7/reviews": [],
+        })
+
+        def fake_run(cmd, **kw):
+            captured.append(kw.get("input") or "")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        w = fw.FixWorker(
+            {
+                "AGENTOPS_AGENT": "codex@workstation",
+                "AGENTOPS_FIX_RUNNER": "opencode run",
+                "AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot]",
+            },
+            token_fn=lambda r, o: "tok",
+            client=lambda tok: gh,
+            out=lambda *_: None,
+            run_cmd=fake_run,
+        )
+        with mock.patch.object(fw.FixWorker, "_prepare_worktree", return_value=(Path("/tmp/m"), Path("/tmp/w"))):
+            with mock.patch.object(fw.FixWorker, "_cleanup_worktree"):
+                outcome, _ = w.process_pr(REPO, 7)
+        self.assertEqual(outcome, "acted")
+        self.assertEqual(len(captured), 1)
+        self.assertIn("`bin/tool:42`", captured[0])
+        self.assertIn("Handle empty payload cleanly", captured[0])
+
 
 if __name__ == "__main__":
     unittest.main()

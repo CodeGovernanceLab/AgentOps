@@ -70,5 +70,5 @@ GitHub: CI checks + advisory AI review (e.g. Codex App)
 | `do-not-merge/hold` | a person paused it | the person who set it |
 
 Infrastructure flakes are rerun and branches behind the base are updated
-automatically. A PR still blocked after two fix rounds goes to the owner; see
-[design.md](design.md#progress-and-round-limits).
+automatically. A PR still blocked after `stuck.max_fix_rounds` (default 5) fix
+rounds goes to the owner; see [design.md](design.md#progress-and-round-limits).

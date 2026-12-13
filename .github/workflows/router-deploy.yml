@@ -45,6 +45,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
           OWNER_APPROVAL_PAT: ${{ secrets.OWNER_APPROVAL_PAT }}
+          OWNER_APPROVAL_PATS: ${{ secrets.OWNER_APPROVAL_PATS }}
           TELEGRAM_LOCALE: ${{ vars.AGENTOPS_TELEGRAM_LOCALE || 'en' }}
           TELEGRAM_OWNER_USER_ID: ${{ vars.AGENTOPS_TELEGRAM_OWNER_USER_ID }}
           ALERT_WORKFLOWS: ${{ vars.AGENTOPS_ALERT_WORKFLOWS }}
@@ -79,4 +80,7 @@ jobs:
           fi
           if [ -n "${OWNER_APPROVAL_PAT:-}" ]; then
             printf '%s' "$OWNER_APPROVAL_PAT" | $W secret put OWNER_APPROVAL_PAT
+          fi
+          if [ -n "${OWNER_APPROVAL_PATS:-}" ]; then
+            printf '%s' "$OWNER_APPROVAL_PATS" | $W secret put OWNER_APPROVAL_PATS
           fi

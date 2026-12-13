@@ -1,0 +1,25 @@
+name: Weekly structural entropy sweep
+
+on:
+  schedule:
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  entropy-sweep:
+    name: Structural entropy report
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Generate read-only hotspot report
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 bin/agentops-entropy-sweep --root . --top 15 | tee -a "$GITHUB_STEP_SUMMARY"
