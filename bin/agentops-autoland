@@ -327,7 +327,7 @@ class Coordinator:
         self.brief_fn = brief_fn
         self.brief_api_url = (cfg.get("AGENTOPS_BRIEF_API_URL") or "").strip()
         self.brief_api_key = (cfg.get("AGENTOPS_BRIEF_API_KEY") or "").strip()
-        self.brief_model = (cfg.get("AGENTOPS_BRIEF_MODEL") or "deepseek-chat").strip()
+        self.brief_model = (cfg.get("AGENTOPS_BRIEF_MODEL") or "deepseek-flash").strip()
         self.telegram_locale = (cfg.get("AGENTOPS_TELEGRAM_LOCALE") or "en").strip().lower()
         self.fix_callback_url = (cfg.get("AGENTOPS_FIX_CALLBACK_URL") or "").strip()
         self.fix_callback_secret = (cfg.get("AGENTOPS_FIX_CALLBACK_SECRET") or "").strip()
@@ -1319,24 +1319,20 @@ class Coordinator:
                 parsed = urllib.parse.urlparse(self.brief_api_url)
                 if parsed.scheme not in ("http", "https") or not parsed.netloc:
                     return ""
-                payload = json.dumps({
+                host = (parsed.hostname or "").lower()
+                body = {
                     "model": self.brief_model,
                     "temperature": 0.1,
-                    "max_tokens": 220,
-                    "messages": [
-                        {"role": "system", "content": sys_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                }).encode("utf-8")
+                    "max_tokens": 300,
+                    "messages": [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}],
+                }
+                if self.brief_model.lower().startswith("deepseek") or host == "deepseek.com" or host.endswith(".deepseek.com"):
+                    body["thinking"] = {"type": "disabled"}
                 req = urllib.request.Request(
                     self.brief_api_url,
-                    data=payload,
+                    data=json.dumps(body).encode("utf-8"),
                     method="POST",
-                    headers={
-                        "Content-Type": "application/json",
-                        "Authorization": f"Bearer {self.brief_api_key}",
-                        "User-Agent": "agentops-autoland",
-                    },
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.brief_api_key}", "User-Agent": "agentops-autoland"},
                 )
                 with urllib.request.urlopen(req, timeout=15) as resp:
                     if resp.status < 200 or resp.status >= 300:
