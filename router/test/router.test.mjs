@@ -204,22 +204,20 @@ test("telegramAlert: critical workflow_run failures and Autoland decision cards 
     issue: { number: 12, title: "Retire monitor", pull_request: {}, html_url: "https://github.com/o/r/pull/12" },
     comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: card }, ...over });
   const mEn = telegramAlert("issue_comment", ev(), OWNERS);
-  assert.match(mEn, /Action needed · r #12/);
-  assert.match(mEn, /📌 What it does\nTightens live risk threshold/);
-  assert.match(mEn, /⚠️ Biggest risk\ntouches CODEOWNERS/);
-  assert.match(mEn, /💡 Recommendation\ntests pass/);
+  assert.match(mEn, /🔴 r #12 \(edits sensitive core settings\)/);
+  assert.match(mEn, /What: Tightens live risk threshold/);
+  assert.match(mEn, /Risk: touches CODEOWNERS/);
+  assert.match(mEn, /Click: tests pass/);
   assert.doesNotMatch(mEn, /Author note: Author explanation here/);
   const m = telegramAlert("issue_comment", ev(), OWNERS, undefined, "", "zh");
-  assert.match(m, /需要你拍板 · r #12/);
-  assert.match(m, /原因：改动了受保护路径/);
+  assert.match(m, /🔴 r #12（改了核心高危配置）/);
   assert.doesNotMatch(m, /\(changes owner paths/);
   assert.doesNotMatch(m, /^Head:/m);
-  assert.match(m, /📌 干了什么\nTightens live risk threshold/);
-  assert.match(m, /📎 体检：检查全过 · 改 23 个文件/);
-  assert.match(m, /🔗 https:\/\/github.com\/o\/r\/pull\/12$/);
+  assert.match(m, /想做什么：Tightens live risk threshold/);
+  assert.match(m, /自动检查全过 · 改 23 个文件 · https:\/\/github\.com\/o\/r\/pull\/12$/);
   const stuck = telegramAlert("issue_comment", ev({ comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" },
     body: "@boss needs a human: no progress (same failure on 3 consecutive pushes).\n\n- **Action / rollback**: Review blockers below and push fix or comment guidance." } }), OWNERS, undefined, "", "zh");
-  assert.match(stuck, /AI 多轮修复没有进展/);
+  assert.match(stuck, /AI 修了多轮没进展/);
   assert.match(stuck, /查看阻塞原因后决定暂缓/);
   // Other commenters, edits and non-escalation comments are ignored.
   assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "someone", type: "User" }, body: card } }), OWNERS), null);
@@ -233,17 +231,17 @@ test("telegramAlert: parses the card Autoland generates, honors login and owner 
     issue: { number: 7, title: "x".repeat(500), pull_request: {}, html_url: "https://github.com/o/r/pull/7" },
     comment: { user: { login, type: "Bot" }, body: card } });
   const m = telegramAlert("issue_comment", ev(), OWNERS, undefined, "", "zh");
-  assert.match(m, /原因：改动了受保护路径/);
-  assert.match(m, /📎 体检：检查全过 · 改 4 个文件/);
-  assert.match(m, /👉 操作：点下方按钮（二步确认）/);
+  assert.match(m, /改了核心高危配置/);
+  assert.match(m, /自动检查全过 · 改 4 个文件/);
+  assert.match(m, /操作：点下方按钮（二步确认）/);
   assert.match(
     telegramAlert("issue_comment", ev("agentops-coordinator[bot]"), OWNERS, "agentops-coordinator", "", "zh"),
-    /需要你拍板 · r #7/,
+    /🔴 r #7（改了核心高危配置）/,
     "COORDINATOR_LOGIN without [bot] matches GitHub bot login",
   );
   assert.match(
     telegramAlert("issue_comment", ev("agentops-coordinator[bot]"), OWNERS, "agentops-coordinator[bot]", "", "en"),
-    /Action needed · r #7/,
+    /🔴 r #7 \(edits sensitive core settings\)/,
     "COORDINATOR_LOGIN with [bot] matches GitHub bot login",
   );
   assert.equal(

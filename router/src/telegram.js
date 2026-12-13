@@ -12,16 +12,16 @@ const INITIAL_TTL_SEC = 72 * 3600;
 const CONFIRM_TTL_SEC = 5 * 60;
 
 const REASON_MAP = [
-  [/changes the coordinator itself/i, { en: "Modifies Autoland coordinator itself (core governance)", zh: "改动了 Autoland 自身（治理核心）" }],
-  [/merging this repository deploys/i, { en: "Merging triggers a production deployment", zh: "合并后会直接触发部署" }],
-  [/changes owner paths/i, { en: "Touches protected trust-root / governance paths", zh: "改动了受保护路径（治理规则 / 权限 / 认证等）" }],
-  [/GitHub refused the merge with 403|must merge manually/i, { en: "GitHub refused automated merge (manual merge needed)", zh: "GitHub 拒绝了自动合并（需手工合并）" }],
-  [/\.github\/workflows/i, { en: "Modifies privileged workflow (secrets / env / write scope)", zh: "改动了有特权的 workflow（密钥 / 环境 / 写权限）" }],
-  [/risk-gate/i, { en: "Risk gate requires explicit owner approval", zh: "风险门禁要求你明确批准" }],
-  [/no progress/i, { en: "Agent fix loop made no progress", zh: "AI 多轮修复没有进展，需要你介入" }],
-  [/waiting too long/i, { en: "Timed out waiting for required checks or review", zh: "等待超时" }],
-  [/private gate missing/i, { en: "Repository is missing its private check config; cannot auto-merge", zh: "该仓库缺少私有自动检查配置，系统无法自动放行" }],
-  [/Dependabot/i, { en: "Dependabot update requires owner decision", zh: "Dependabot 更新需要你决定" }],
+  [/changes the coordinator itself/i, { en: "edits auto-approval system", zh: "改了自动审批系统自身" }],
+  [/merging this repository deploys/i, { en: "merges straight to live", zh: "合入后会直接发布上线" }],
+  [/changes owner paths/i, { en: "edits sensitive core settings", zh: "改了核心高危配置" }],
+  [/GitHub refused the merge with 403|must merge manually/i, { en: "needs manual merge on GitHub", zh: "需去网页手动合并" }],
+  [/\.github\/workflows/i, { en: "edits automation rules", zh: "改了自动化流程" }],
+  [/risk-gate/i, { en: "high-risk change needs approval", zh: "高危改动，需你确认" }],
+  [/no progress/i, { en: "AI got stuck after retries", zh: "AI 修了多轮没进展" }],
+  [/waiting too long/i, { en: "timed out waiting for checks", zh: "等待检查超时" }],
+  [/private gate missing/i, { en: "missing repo check config", zh: "仓库缺配置，不能自动合" }],
+  [/Dependabot/i, { en: "major dependency upgrade", zh: "依赖大版本升级" }],
 ];
 
 const ACTION_MAP = [
@@ -209,38 +209,37 @@ function cleanBriefPart(text) {
   return String(text || "")
     .replace(/`/g, "")
     .replace(/^\d+\s*[)）.、.]\s*/, "")
-    .replace(/^(?:干了什么|行为变更|改动|主要改动|最大风险|敏感边界|风险|建议|建议操作|测试\/回滚|注意|What it does|Change|Biggest risk|Risk|Recommendation|Note)\s*[:：]\s*/i, "")
+    .replace(/^(?:想做什么|干了什么|行为变更|改动|主要改动|最坏后果|最大风险|敏感边界|风险|建议你点|建议|建议操作|测试\/回滚|注意|What it does|Change|Worst downside|Biggest risk|Risk|Suggested click|Recommendation|Note)\s*[:：]\s*/i, "")
     .trim();
 }
 
-function formatBriefSections(brief, locale) {
+function formatBriefLines(brief, locale) {
   const parts = String(brief || "").split(/[;；]+/).map(cleanBriefPart).filter(Boolean);
-  const headers = locale === "zh"
-    ? ["📌 干了什么", "⚠️ 最大风险", "💡 建议"]
-    : ["📌 What it does", "⚠️ Biggest risk", "💡 Recommendation"];
+  const labels = locale === "zh"
+    ? ["想做什么：", "最坏后果：", "建议你点："]
+    : ["What: ", "Risk: ", "Click: "];
   if (parts.length >= 2) {
-    return parts.slice(0, 3).map((p, i) => `${headers[i]}\n${clip(p, 140)}`);
+    return parts.slice(0, 3).map((p, i) => `${labels[i]}${clip(p, 120)}`);
   }
-  return [`${headers[0]}\n${clip(cleanBriefPart(brief), 220)}`];
+  return [`${labels[0]}${clip(cleanBriefPart(brief), 180)}`];
 }
 
-function formatCheckupLine(ci, scope, locale) {
+function formatFooterLine(ci, scope, url, locale) {
   const bits = [];
   if (ci) {
+    const m = ci.match(/(\d+)\s*passed,\s*(\d+)\s*failed/i);
     if (locale === "zh") {
-      const m = ci.match(/(\d+)\s*passed,\s*(\d+)\s*failed/i);
-      bits.push(m ? (Number(m[2]) > 0 ? `检查有 ${m[2]} 项未过` : Number(m[1]) > 0 ? "检查全过" : "暂无检查记录") : /no CI/i.test(ci) ? "暂无检查记录" : `检查：${ci}`);
+      bits.push(m ? (Number(m[2]) > 0 ? `有 ${m[2]} 项检查未过` : Number(m[1]) > 0 ? "自动检查全过" : "暂无自动检查") : /no CI/i.test(ci) ? "暂无自动检查" : ci);
     } else {
-      const m = ci.match(/(\d+)\s*passed,\s*(\d+)\s*failed/i);
-      bits.push(m ? (Number(m[2]) > 0 ? `${m[2]} check(s) failed` : Number(m[1]) > 0 ? "All checks passed" : "No CI checks") : ci);
+      bits.push(m ? (Number(m[2]) > 0 ? `${m[2]} check(s) failed` : Number(m[1]) > 0 ? "All checks passed" : "No checks") : ci);
     }
   }
   if (scope) {
     const f = scope.match(/^(\d+)\s*file\(s\)/i);
     bits.push(locale === "zh" ? (f ? `改 ${f[1]} 个文件` : scope) : scope);
   }
-  if (!bits.length) return "";
-  return `${locale === "zh" ? "📎 体检：" : "📎 Checks: "}${bits.join(" · ")}`;
+  if (url) bits.push(url);
+  return bits.join(" · ");
 }
 
 export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGIN, localeRaw = "en", interactive = false) {
@@ -256,6 +255,7 @@ export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINAT
   const t = COPY[locale];
   const reason = head[1];
   const mappedReason = pick(REASON_MAP, reason, locale, t.fallbackReason);
+  const reasonTag = mappedReason === t.fallbackReason ? clip(reason, 60) : mappedReason;
   const action = cardField(body, "Action / rollback");
   const repo = p.repository.full_name;
   const shortRepo = repo.split("/").pop() || repo;
@@ -263,26 +263,19 @@ export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINAT
   const canApprove = /Add `owner-approved`/i.test(action);
   const indepBrief = cardField(body, "Independent diff brief");
   const authorNote = cardField(body, "Author note") || cardField(body, "Decision summary");
-  const checkup = formatCheckupLine(cardField(body, "CI checks"), cardField(body, "Diff scope"), locale);
-  const blocks = [
-    [
-      `🔴 ${t.needOwner} · ${shortRepo} #${issue.number}`,
-      `${locale === "zh" ? "原因：" : "Why: "}${mappedReason}${mappedReason === t.fallbackReason ? ` (${clip(reason, 120)})` : ""}`,
-    ].join("\n"),
-  ];
-  if (indepBrief) {
-    blocks.push(...formatBriefSections(indepBrief, locale));
-  } else {
-    const summary = authorNote ? cleanBriefPart(authorNote) : clip(issue.title || "-", 120);
-    blocks.push(`${locale === "zh" ? "📌 干了什么" : "📌 Summary"}\n${clip(summary, 180)}`);
-  }
-  const footer = [];
-  if (checkup) footer.push(checkup);
+  const titleLine = locale === "zh"
+    ? `🔴 ${shortRepo} #${issue.number}（${reasonTag}）`
+    : `🔴 ${shortRepo} #${issue.number} (${reasonTag})`;
+  const bodyLines = indepBrief
+    ? formatBriefLines(indepBrief, locale)
+    : [`${locale === "zh" ? "想做什么：" : "What: "}${clip(authorNote ? cleanBriefPart(authorNote) : (issue.title || "-"), 160)}`];
+  const footerLines = [];
   if (!interactive || !meta || /must merge manually/i.test(action)) {
-    footer.push(`${locale === "zh" ? "👉 操作：" : "👉 Next: "}${pick(ACTION_MAP, action, locale, t.fallbackAction)}`);
+    footerLines.push(`${locale === "zh" ? "操作：" : "Next: "}${pick(ACTION_MAP, action, locale, t.fallbackAction)}`);
   }
-  if (issue.html_url) footer.push(`🔗 ${issue.html_url}`);
-  if (footer.length) blocks.push(footer.join("\n"));
+  const footer = formatFooterLine(cardField(body, "CI checks"), cardField(body, "Diff scope"), issue.html_url || "", locale);
+  if (footer) footerLines.push(footer);
+  const blocks = [titleLine, bodyLines.join("\n"), ...(footerLines.length ? [footerLines.join("\n")] : [])];
   return {
     text: blocks.join("\n\n"),
     meta: meta || null,
@@ -333,14 +326,14 @@ function parseMessageTarget(text) {
   if (!repo || !pr) return null;
   const head = raw.match(/^Head:\s*([0-9a-f]{40})$/m);
   const urlMatch = raw.match(/https:\/\/github\.com\/[^\s]+/);
-  const deploy = /deploy|部署|治理核心|coordinator/i.test(raw);
+  const deploy = /deploy|发布上线|部署|自动审批系统|治理核心|coordinator|straight to live/i.test(raw);
   return {
     repo,
     pr,
     headSha: head ? head[1] : "",
     url: urlMatch ? urlMatch[0] : `https://github.com/${repo}/pull/${pr}`,
     deploy,
-    canApprove: !/must merge manually|手工合并|多轮修复没有进展|no progress|private gate missing|缺少私有自动检查|阻塞原因|Review blockers/i.test(raw),
+    canApprove: !/must merge manually|手动合并|手工合并|修了多轮没进展|got stuck|no progress|private gate missing|不能自动合|missing repo check|阻塞原因|Review blockers/i.test(raw),
   };
 }
 

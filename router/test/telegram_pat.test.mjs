@@ -48,8 +48,8 @@ test("buildDecisionCardPayload keeps next-step guidance when interactive buttons
   };
   const nonInteractive = buildDecisionCardPayload(payload, "cgl-agent-coordinator", "zh", false);
   const interactive = buildDecisionCardPayload(payload, "cgl-agent-coordinator", "zh", true);
-  assert.match(nonInteractive.text, /👉 操作：/);
-  assert.doesNotMatch(interactive.text, /👉 操作：/);
+  assert.match(nonInteractive.text, /操作：/);
+  assert.doesNotMatch(interactive.text, /操作：/);
   assert.doesNotMatch(interactive.text, /^Head:/m);
 });
 
@@ -74,12 +74,12 @@ test("buildDecisionCardPayload translates private gate missing, strips numbering
     },
   };
   const card = buildDecisionCardPayload(payload, "cgl-agent-coordinator", "zh", true);
-  assert.match(card.text, /原因：该仓库缺少私有自动检查配置/);
+  assert.match(card.text, /🔴 RepoOne #9（仓库缺配置，不能自动合）/);
   assert.doesNotMatch(card.text, /private gate missing/);
-  assert.match(card.text, /📌 干了什么\n给仓库加一条防呆检查/);
-  assert.match(card.text, /⚠️ 最大风险\n正常混合提交可能被误拦/);
-  assert.match(card.text, /💡 建议\n无法直接批准，建议关闭/);
-  assert.match(card.text, /📎 体检：检查全过 · 改 2 个文件/);
+  assert.match(card.text, /想做什么：给仓库加一条防呆检查/);
+  assert.match(card.text, /最坏后果：正常混合提交可能被误拦/);
+  assert.match(card.text, /建议你点：无法直接批准，建议关闭/);
+  assert.match(card.text, /自动检查全过 · 改 2 个文件 · https:\/\/github\.com\/OrgAlpha\/RepoOne\/pull\/9/);
   assert.doesNotMatch(card.text, /429/);
-  assert.doesNotMatch(card.text, /👉 操作：/);
+  assert.doesNotMatch(card.text, /操作：/);
 });

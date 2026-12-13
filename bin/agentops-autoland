@@ -1322,10 +1322,11 @@ class Coordinator:
             return ""
         zh = self.telegram_locale.startswith("zh")
         sys_prompt = (
-            "你是向不看代码的老板口头汇报的助手。只依据改动、原因、CI 状态和可用按钮，用极简大白话输出 3 句，用中文分号；分隔（总长不超过150字）。严禁序号(1)/2))、反引号、英文黑话或文件名："
-            "第一句说想改什么、解决什么问题；第二句说最坏后果及能否一键撤销；第三句按可用按钮给动作建议——若无“批准”按钮，严禁写“建议批准”，必须说明为何不能批并建议暂缓、关闭或网页处理。"
+            "你是助理，正在发微信向完全不写代码的老板口头汇报。只依据改动、原因、CI 和可用按钮，用极简生活口语写 3 句，用中文分号；隔开（每句不超过32字，总长不超过120字）。"
+            "严禁序号(1)/2))、反引号、文件名和程序员黑话（禁用：提交/门禁/截断/豁免标签/回滚/工作流/字段/解析器/路由/放行/CI/PR，改用：改动/撤回/误拦/自动检查/网页手动合）。"
+            "坏例：移除policy里codex配置，可一键回滚；好例：关掉这个项目的旧自动审查；以后少一道把关但随时能恢复；建议先暂缓等补完测试。若无“批准”按钮严禁写“建议批准”，必须明说点暂缓/关闭或去网页手动合。"
             if zh
-            else "Brief a non-reading owner in plain words (no numbering, filenames, symbols, or backticks). Use 3 short semicolon-separated sentences (<=220 chars): goal; worst risk and rollback; clear action (NEVER recommend Approve if unavailable)."
+            else "Text a non-coding owner like a human assistant (no numbering, filenames, code jargon, or backticks). Use 3 ultra-short semicolon-separated sentences (<=200 chars): what it changes in everyday words; worst downside and if reversible; which button to press (NEVER suggest Approve if unavailable)."
         )
         btn_hint = "Approve / Hold / Close" if can_approve else "Hold / Close ONLY (cannot approve with one click)"
         ci_line = f"\nCI status: {ci_summary}" if ci_summary else ""
