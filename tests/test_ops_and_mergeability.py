@@ -255,23 +255,26 @@ class OpsAndMergeabilityTests(unittest.TestCase):
             coord_missing.policy(fake_missing, REPO, "main")
         self.assertNotIn(private_repo, str(ctx.exception))
 
-        # Duplicate case-insensitive repo key fails closed without printing repo name.
-        fake_dup = FakeGitHub({
-            f"/repos/{private_repo}/contents/autoland/policy-overrides.json?ref=HEAD": b64json({
-                "Acme/App": {"merge_deploys": True},
-                "acme/app": {"merge_deploys": False},
-            }),
-        })
-        coord_dup = al.Coordinator(
-            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_POLICY_OVERRIDES_REPO": private_repo},
-            token_fn=lambda role, _o: role,
-            client=lambda _tok: fake_dup,
-            out=lambda *_: None,
-        )
-        with self.assertRaises(SystemExit) as ctx_dup:
-            coord_dup.policy(fake_dup, REPO, "main")
-        self.assertIn("duplicate", str(ctx_dup.exception))
-        self.assertNotIn(private_repo, str(ctx_dup.exception))
+        # Exact identical AND case-insensitive duplicate repo keys fail closed during decode.
+        for raw_dup in (
+            '{"acme/app":{"merge_deploys":true},"acme/app":{"merge_deploys":false}}',
+            '{"Acme/App":{"merge_deploys":true},"acme/app":{"merge_deploys":false}}',
+        ):
+            fake_dup = FakeGitHub({
+                f"/repos/{private_repo}/contents/autoland/policy-overrides.json?ref=HEAD": {
+                    "content": base64.b64encode(raw_dup.encode()).decode(),
+                },
+            })
+            coord_dup = al.Coordinator(
+                {"AGENTOPS_OWNERS": "acme", "AGENTOPS_POLICY_OVERRIDES_REPO": private_repo},
+                token_fn=lambda role, _o: role,
+                client=lambda _tok: fake_dup,
+                out=lambda *_: None,
+            )
+            with self.assertRaises(SystemExit) as ctx_dup:
+                coord_dup.policy(fake_dup, REPO, "main")
+            self.assertIn("duplicate", str(ctx_dup.exception))
+            self.assertNotIn(private_repo, str(ctx_dup.exception))
 
         # Missing coordinator token fails closed.
         coord_notok = al.Coordinator(

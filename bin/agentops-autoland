@@ -430,12 +430,27 @@ class Coordinator:
             self.out(f"warning: {method} {path} returned {status}")
         return status, data
 
-    def file_json(self, gh, repo, path, ref):
+    def file_json(self, gh, repo, path, ref, *, strict_unique_keys=False):
         data = gh.get(f"/repos/{repo}/contents/{path}?ref={urllib.parse.quote(ref, safe='')}")
         if not data or "content" not in data:
             return None
         try:
-            return json.loads(base64.b64decode(data["content"]))
+            raw = base64.b64decode(data["content"])
+            if not strict_unique_keys:
+                return json.loads(raw)
+
+            def _unique_pairs(pairs):
+                out = {}
+                seen = set()
+                for k, v in pairs:
+                    low = k.lower()
+                    if low in seen:
+                        raise ValueError("duplicate JSON object key")
+                    seen.add(low)
+                    out[k] = v
+                return out
+
+            return json.loads(raw, object_pairs_hook=_unique_pairs)
         except ValueError:
             return None
 
@@ -448,17 +463,14 @@ class Coordinator:
         gh = self.api(owner)
         if gh is None:
             raise SystemExit("AGENTOPS_POLICY_OVERRIDES_REPO configured but coordinator token unavailable")
-        data = self.file_json(gh, self.overrides_repo, self.overrides_path, "HEAD")
+        data = self.file_json(gh, self.overrides_repo, self.overrides_path, "HEAD", strict_unique_keys=True)
         if not isinstance(data, dict):
-            raise SystemExit("AGENTOPS_POLICY_OVERRIDES_REPO file missing or not a JSON object")
+            raise SystemExit("AGENTOPS_POLICY_OVERRIDES_REPO file missing, malformed, or has duplicate keys")
         normalized: dict[str, dict] = {}
         for k, v in data.items():
             if not isinstance(k, str) or not isinstance(v, dict):
                 raise SystemExit("AGENTOPS_POLICY_OVERRIDES_REPO entries must map repo strings to JSON objects")
-            low = k.lower()
-            if low in normalized:
-                raise SystemExit("AGENTOPS_POLICY_OVERRIDES_REPO contains duplicate repository entries")
-            normalized[low] = v
+            normalized[k.lower()] = v
         self._remote_overrides = normalized
         return normalized
 
