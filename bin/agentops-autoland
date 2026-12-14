@@ -1205,9 +1205,10 @@ class Coordinator:
             if not outdated:
                 if first or st.get("ai_wait_noted") != sha:
                     st["ai_wait_noted"] = sha
+                    deadline = iso(parse_iso(st["ai_since"]) + timedelta(minutes=pol["ai_review_wait_minutes"]))
                     self.save_state(
                         gh, repo, n, cid, st,
-                        f"waiting: advisory AI review window ({int(pol['ai_review_wait_minutes'])}m max; checks passed)",
+                        f"waiting: advisory AI review window ({int(pol['ai_review_wait_minutes'])}m max; until {deadline})",
                     )
                 return "wait"
         if ms == "behind" and not dependabot:
@@ -2484,26 +2485,45 @@ class Coordinator:
             if rej:
                 return self.escalate(gh, repo, n, labels, cid, st, rej, context=ctx)
             return self.waiting(gh, repo, n, labels, cid, st, pol, "Dependabot rebase for this head")
+        if st.get("dependabot_update_head") == sha:
+            # Already succeeded in issuing update-branch for this head; wait for GitHub to push the merge commit.
+            return self.waiting(gh, repo, n, labels, cid, st, pol, "Dependabot branch update for this head")
         # Prefer GitHub's native update-branch API for clean behind-base Dependabot PRs:
         # Dependabot rejects bot-authored `@dependabot rebase` comments ("only users with push access"),
         # whereas Coordinator's update-branch creates a verified web-flow base merge and re-triggers CI.
-        if not dirty and st.get("dependabot_update_head") != sha:
-            upd_status, _ = self.act(
+        if not dirty and st.get("dependabot_conflict_head") != sha:
+            upd_status, upd_data = self.act(
                 gh, "PUT", f"/repos/{repo}/pulls/{n}/update-branch", {"expected_head_sha": sha}
             )
-            st["dependabot_update_head"] = sha
             if upd_status < 300:
+                st["dependabot_update_head"] = sha
                 self.save_state(gh, repo, n, cid, st, f"updated Dependabot branch `{sha[:7]}` with base")
                 return self.say(repo, n, "updated dependabot branch with base")
-            # Fall through to @dependabot rebase once when update-branch cannot cleanly merge (e.g. 422 conflict).
-        elif not dirty and st.get("dependabot_update_head") == sha:
-            # Already issued update-branch for this head; wait for GitHub to push the merge commit.
-            return self.waiting(gh, repo, n, labels, cid, st, pol, "Dependabot branch update for this head")
+            if upd_status == 422:
+                # Merge conflict / cannot cleanly merge: record conflict marker (NOT dependabot_update_head)
+                # and fall through to `@dependabot rebase` once.
+                st["dependabot_conflict_head"] = sha
+            else:
+                err_msg = (upd_data or {}).get("message") if isinstance(upd_data, dict) else ""
+                detail = f"{upd_status} ({err_msg})" if err_msg else str(upd_status)
+                upd_fails = st.setdefault("dependabot_update_failures", {})
+                upd_fails[sha] = upd_fails.get(sha, 0) + 1
+                if upd_fails[sha] >= 3:
+                    return self.escalate(
+                        gh, repo, n, labels, cid, st,
+                        f"failed to update Dependabot branch {upd_fails[sha]} times ({detail})",
+                        context=ctx,
+                    )
+                self.save_state(
+                    gh, repo, n, cid, st,
+                    f"Dependabot branch update failed ({detail}; attempt {upd_fails[sha]}/3)",
+                )
+                return self.waiting(gh, repo, n, labels, cid, st, pol, f"Dependabot branch update failed ({detail})")
 
         status, data = self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": "@dependabot rebase"})
         if status < 300:
             st["dependabot_rebase_head"], st["dependabot_rebase_at"] = sha, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            reason_tag = "merge conflict" if dirty else ("polluted history" if polluted else "update-branch fallback")
+            reason_tag = "merge conflict" if (dirty or st.get("dependabot_conflict_head") == sha) else ("polluted history" if polluted else "update-branch fallback")
             self.save_state(gh, repo, n, cid, st, f"requested `@dependabot rebase` ({reason_tag}) for `{sha[:7]}`")
             return self.say(repo, n, "requested dependabot rebase")
         err_msg = (data or {}).get("message") if isinstance(data, dict) else ""
@@ -2512,6 +2532,10 @@ class Coordinator:
         fails[sha] = fails.get(sha, 0) + 1
         if fails[sha] >= 3:
             return self.escalate(gh, repo, n, labels, cid, st, f"failed to request Dependabot rebase {fails[sha]} times ({detail})", context=ctx)
+        self.save_state(
+            gh, repo, n, cid, st,
+            f"Dependabot rebase comment failed ({detail}; attempt {fails[sha]}/3)",
+        )
         return self.waiting(gh, repo, n, labels, cid, st, pol, f"Dependabot rebase comment failed ({detail})")
 
     def gate_merge(self, gh, repo, n, pr, labels, cid, st, pol, context=None):

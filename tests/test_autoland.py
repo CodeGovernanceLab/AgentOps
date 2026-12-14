@@ -1127,11 +1127,90 @@ class AutolandTests(unittest.TestCase):
         self.assertEqual(res2, "wait")
         self.assertFalse(any(m == "PUT" and p.endswith("/update-branch") for m, p, _ in fake2.writes))
 
-        # 3. When update-branch returns 422 (merge conflict), falls back to @dependabot rebase once instead of immediately escalating.
+        # 3. Transient/non-422 errors (403, 429, 503) do NOT fall back to @dependabot rebase or record dependabot_update_head;
+        #    they increment dependabot_update_failures and wait/retry, escalating after 3 failures.
+        for err_code in (403, 429, 503):
+            with self.subTest(update_status=err_code):
+                r_err = routes(dep_pr, [ok_run], [risk_ok], comments=[], extra={("status", "PUT", f"/repos/{REPO}/pulls/1/update-branch"): err_code})
+                _, fake_err, res_err = run(r_err, cfg)
+                self.assertEqual(res_err, "wait")
+                self.assertFalse(any(w[2] == {"body": "@dependabot rebase"} for w in fake_err.writes))
+                err_state = next(
+                    w[2]["body"] for w in fake_err.writes
+                    if w[0] == "POST" and w[1].endswith("/comments") and "agentops-state" in (w[2] or {}).get("body", "")
+                )
+                self.assertNotIn("dependabot_update_head", err_state)
+                self.assertIn("dependabot_update_failures", err_state)
+
+        # 3b. When update-branch returns 422 (merge conflict), falls back to @dependabot rebase once (no dependabot_update_head).
         r_422 = routes(dep_pr, [ok_run], [risk_ok], comments=[], extra={("status", "PUT", f"/repos/{REPO}/pulls/1/update-branch"): 422})
         _, fake_422, res_422 = run(r_422, cfg)
         self.assertIn("dependabot rebase", res_422)
         self.assertIn(("POST", f"/repos/{REPO}/issues/1/comments", {"body": "@dependabot rebase"}), fake_422.writes)
+
+        # 3c. After a 422, if posting @dependabot rebase fails (e.g. 503), dependabot_update_head is NOT set so retries still work
+        #     and rebase_failures is persisted until 3 failures escalate.
+        r_422_fail = routes(
+            dep_pr, [ok_run], [risk_ok], comments=[],
+            extra={
+                ("status", "PUT", f"/repos/{REPO}/pulls/1/update-branch"): 422,
+                ("status", "POST", f"/repos/{REPO}/issues/1/comments"): 503,
+            },
+        )
+        # Keep state comment POST working while only @dependabot rebase POST returns 503.
+        fake_retry = Fake(r_422_fail)
+        orig_call = fake_retry.call
+
+        def fail_rebase_comment(method, path, body=None, accept=None):
+            if method == "POST" and path.endswith("/comments") and body == {"body": "@dependabot rebase"}:
+                fake_retry.writes.append((method, path.split("?")[0], body))
+                return 503, {"message": "service unavailable"}
+            return orig_call(method, path, body, accept)
+
+        fake_retry.call = fail_rebase_comment
+        coord_retry = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss", "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]", **cfg},
+            token_fn=lambda *_: "t", client=lambda _: fake_retry, out=lambda *_: None,
+        )
+        res_422_1 = coord_retry.evaluate(REPO, 1)
+        self.assertEqual(res_422_1, "wait")
+        st_body_1 = next(
+            w[2]["body"] for w in fake_retry.writes
+            if w[0] == "POST" and w[1].endswith("/comments") and "agentops-state" in (w[2] or {}).get("body", "")
+        )
+        st_1 = json.loads(st_body_1[len(al.STATE_MARK):st_body_1.index(" -->")])
+        self.assertNotIn("dependabot_update_head", st_1)
+        self.assertEqual(st_1.get("dependabot_conflict_head"), SHA)
+        self.assertEqual(st_1.get("rebase_failures", {}).get(SHA), 1)
+        # Second attempt sees dependabot_conflict_head, skips redundant update-branch, retries @dependabot rebase, and persists count=2.
+        r_422_2 = routes(
+            dep_pr, [ok_run], [risk_ok],
+            comments=[{"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}, "body": st_body_1}],
+        )
+        fake_retry_2 = Fake(r_422_2)
+        orig_call_2 = fake_retry_2.call
+
+        def fail_rebase_comment_2(method, path, body=None, accept=None):
+            if method == "POST" and path.endswith("/comments") and body == {"body": "@dependabot rebase"}:
+                fake_retry_2.writes.append((method, path.split("?")[0], body))
+                return 503, {"message": "service unavailable"}
+            return orig_call_2(method, path, body, accept)
+
+        fake_retry_2.call = fail_rebase_comment_2
+        coord_retry_2 = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss", "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]", **cfg},
+            token_fn=lambda *_: "t", client=lambda _: fake_retry_2, out=lambda *_: None,
+        )
+        res_422_2 = coord_retry_2.evaluate(REPO, 1)
+        self.assertEqual(res_422_2, "wait")
+        self.assertFalse(any(m == "PUT" and p.endswith("/update-branch") for m, p, _ in fake_retry_2.writes))
+        self.assertTrue(any(w[2] == {"body": "@dependabot rebase"} for w in fake_retry_2.writes))
+        st_body_2 = next(
+            w[2]["body"] for w in reversed(fake_retry_2.writes)
+            if w[0] == "PATCH" and w[1].endswith("/comments/9") and "agentops-state" in (w[2] or {}).get("body", "")
+        )
+        st_2 = json.loads(st_body_2[len(al.STATE_MARK):st_body_2.index(" -->")])
+        self.assertEqual(st_2.get("rebase_failures", {}).get(SHA), 2)
 
         # 4. Already escalated Dependabot PR (needs-human) returns immediately without update-branch, rebase, or merge.
         dep_human = dict(dep_pr, labels=[{"name": "needs-human"}])
@@ -1259,9 +1338,10 @@ class AutolandTests(unittest.TestCase):
         _, fake, res = run(routes(pr(), [ok_run], [risk_ok], comments=[state_comment]))
         self.assertEqual(res, "wait")
         patches = [w[2]["body"] for w in fake.writes if w[0] == "PATCH" and w[1].endswith("/comments/50")]
-        self.assertTrue(patches, "expected state comment to update once checks passed")
+        self.assertTrue(patches, "expected state comment to update once checks completed")
         self.assertIn("advisory AI review window", patches[-1])
-        self.assertIn("checks passed", patches[-1])
+        self.assertIn("until ", patches[-1])
+        self.assertNotIn("checks passed", patches[-1])
         self.assertNotIn("waiting for checks", patches[-1])
 
     def test_dependabot_needs_fix_never_applies_agent_needs_fix_label(self):

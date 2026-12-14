@@ -176,6 +176,29 @@ class HealthCheckTests(unittest.TestCase):
         self.assertEqual(stale[0]["age_minutes"], 52)
         self.assertEqual(stale[0]["reason"], "advisory_wait_expired")
 
+    def test_dispatch_autoland_backfill_uses_repository_dispatch(self):
+        calls = []
+
+        def fake_req(token, method, path, body=None):
+            calls.append((token, method, path, body))
+            return {}
+
+        res = health.dispatch_autoland_backfill(
+            "coord-tok", "CodeGovernanceLab/AgentOps", "acme/service", 48, request_fn=fake_req
+        )
+        self.assertEqual(res, "dispatched autoland")
+        self.assertEqual(
+            calls,
+            [(
+                "coord-tok",
+                "POST",
+                "/repos/CodeGovernanceLab/AgentOps/dispatches",
+                {"event_type": "autoland", "client_payload": {"repo": "acme/service", "ref": "48"}},
+            )],
+        )
+        with self.assertRaises(RuntimeError):
+            health.dispatch_autoland_backfill("", "CodeGovernanceLab/AgentOps", "acme/service", 48, request_fn=fake_req)
+
 
 if __name__ == "__main__":
     unittest.main()
