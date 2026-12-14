@@ -642,3 +642,34 @@ test("Telegram two-step approval: enforces secret, owner ID, HMAC, TTL, and head
   assert.deepEqual(ghCalls[1], ["PATCH", "/repos/o/r/pulls/42", { state: "closed" }]);
   assert.match(tgCalls.find(([m]) => m === "editMessageText")[1].text, /已关闭 o\/r#42/);
 });
+
+test("non-urgent RED (urgency: daily_digest) suppresses immediate Telegram push; urgent RED pushes", () => {
+  const head = "a".repeat(40);
+  const basePayload = {
+    action: "created",
+    repository: { full_name: "CodeGovernanceLab/AgentOps" },
+    issue: { number: 50, pull_request: {}, html_url: "https://github.com/CodeGovernanceLab/AgentOps/pull/50", title: "Gov config" },
+    comment: {
+      user: { login: "cgl-agent-coordinator[bot]", type: "Bot" },
+      body: [
+        "@Pigbibi needs a human: changes governance code `gates/x.py`.",
+        "",
+        "**Owner Decision Card**",
+        "- **Notification tier**: RED",
+        "- **Action / rollback**: Add `owner-approved` on GitHub.",
+        `<!-- agentops-decision {"repo":"CodeGovernanceLab/AgentOps","pr":50,"head_sha":"${head}","deploy":false,"tier":"RED","urgency":"daily_digest"} -->`,
+      ].join("\n"),
+    },
+  };
+  assert.equal(buildDecisionCardPayload(basePayload, "cgl-agent-coordinator", "zh", true), null);
+
+  const urgentPayload = {
+    ...basePayload,
+    comment: {
+      ...basePayload.comment,
+      body: basePayload.comment.body.replace('"daily_digest"', '"immediate"'),
+    },
+  };
+  const card = buildDecisionCardPayload(urgentPayload, "cgl-agent-coordinator", "zh", true);
+  assert.ok(card && card.tier === "RED" && card.meta?.urgency === "immediate");
+});

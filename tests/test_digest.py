@@ -69,6 +69,94 @@ class DigestTests(unittest.TestCase):
     def test_empty_digest_is_silent(self):
         self.assertEqual(digest.format_digest([], []), "")
 
+    def test_daily_red_digest_batches_matching_heads_and_drops_changed_heads(self):
+        sha_a = "a" * 40
+        sha_b = "b" * 40
+        sha_b_new = "c" * 40
+        sha_u = "d" * 40
+        prs = [
+            {
+                "repo": "Org/RepoA", "number": 10, "state": "open", "draft": False,
+                "title": "Non-urgent governance config",
+                "html_url": "https://github.com/Org/RepoA/pull/10",
+                "labels": [{"name": "needs-human"}],
+                "head": {"sha": sha_a},
+            },
+            {
+                # Head changed after escalation -> MUST be dropped from batch!
+                "repo": "Org/RepoB", "number": 20, "state": "open", "draft": False,
+                "title": "Changed head PR",
+                "html_url": "https://github.com/Org/RepoB/pull/20",
+                "labels": [{"name": "needs-human"}],
+                "head": {"sha": sha_b_new},
+            },
+            {
+                # Immediate/urgent RED -> not batched into daily digest.
+                "repo": "Org/RepoC", "number": 30, "state": "open", "draft": False,
+                "title": "Production deploy",
+                "html_url": "https://github.com/Org/RepoC/pull/30",
+                "labels": [{"name": "needs-human"}],
+                "head": {"sha": sha_u},
+            },
+        ]
+        comments_by_pr = {
+            ("Org/RepoA", 10): [
+                {
+                    "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                    "body": f'<!-- agentops-state {{"card_urgency":"daily_digest","escalated_head":"{sha_a}","escalated":"changes governance code","escalated_can_approve":true}} -->\nstatus',
+                },
+                # Forged non-coordinator comment attempting to override must be ignored.
+                {
+                    "user": {"login": "attacker", "type": "User"},
+                    "body": f'<!-- agentops-state {{"card_urgency":"immediate","escalated_head":"{sha_a}"}} -->',
+                },
+            ],
+            ("Org/RepoB", 20): [
+                {
+                    "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                    "body": f'<!-- agentops-state {{"card_urgency":"daily_digest","escalated_head":"{sha_b}","escalated":"changes owner path"}} -->\nstatus',
+                },
+            ],
+            ("Org/RepoC", 30): [
+                {
+                    "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                    "body": f'<!-- agentops-state {{"card_urgency":"immediate","escalated_head":"{sha_u}","escalated":"production deploy"}} -->\nstatus',
+                },
+            ],
+        }
+        items = digest.select_daily_red_digest_items(
+            prs,
+            comments_fn=lambda r, n: comments_by_pr.get((r, n), []),
+            coordinator_login="cgl-agent-coordinator",
+        )
+        self.assertEqual([(i["repo"], i["number"]) for i in items], [("Org/RepoA", 10)])
+        msgs = digest.build_daily_red_digest_messages(items, locale="zh")
+        self.assertEqual(len(msgs), 1)
+        text = msgs[0]
+        self.assertIsInstance(text, str)
+        self.assertIn("[1] Org/RepoA#10 [head:aaaaaaaaaaaa]", text)
+        self.assertIn("https://github.com/Org/RepoA/pull/10", text)
+
+    def test_oversized_digest_chunks_plain_text_under_limit(self):
+        many = [
+            {
+                "repo": f"Org/VeryLongRepositoryName{i:02d}",
+                "number": 100 + i,
+                "title": f"Governance config update #{i}",
+                "url": f"https://github.com/Org/VeryLongRepositoryName{i:02d}/pull/{100 + i}",
+                "head_sha": f"{i:040x}",
+                "reason": "changes governance code/path `.github/governance/rules.json` requiring non-urgent owner review",
+            }
+            for i in range(1, 31)
+        ]
+        msgs = digest.build_daily_red_digest_messages(many, locale="en")
+        self.assertGreater(len(msgs), 1, "30-item digest must split across multiple messages")
+        total_items = 0
+        for text in msgs:
+            self.assertLessEqual(len(text), 3800)
+            total_items += text.count("https://github.com/")
+        self.assertEqual(total_items, 30)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -183,7 +183,8 @@ export function parseDecisionMeta(body) {
     if (!Number.isSafeInteger(obj.pr) || obj.pr < 1) return null;
     if (typeof obj.head_sha !== "string" || !/^[0-9a-f]{40}$/.test(obj.head_sha)) return null;
     const tier = obj.tier !== undefined ? normalizeTier(obj.tier) : "RED";
-    return { repo: obj.repo, pr: obj.pr, head_sha: obj.head_sha, deploy: Boolean(obj.deploy), tier };
+    const urgency = obj.urgency === "daily_digest" ? "daily_digest" : "immediate";
+    return { repo: obj.repo, pr: obj.pr, head_sha: obj.head_sha, deploy: Boolean(obj.deploy), tier, urgency };
   } catch {
     return null;
   }
@@ -283,6 +284,8 @@ export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINAT
   const tier = rawTierField ? normalizeTier(rawTierField.split(/\s+/)[0]) : (meta?.tier ? normalizeTier(meta.tier) : "RED");
   // GREEN PRs never send Owner decision cards (weekly report only).
   if (tier === "GREEN") return null;
+  // Non-urgent RED PRs batch into the plain-text daily digest instead of immediate Telegram cards.
+  if (tier === "RED" && meta?.urgency === "daily_digest") return null;
   const canApprove = /Add `owner-approved`/i.test(action);
   const indepBrief = cardField(body, "Independent diff brief");
   const authorNote = cardField(body, "Author note") || cardField(body, "Decision summary");

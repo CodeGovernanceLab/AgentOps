@@ -4,14 +4,153 @@
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
 BIN_DIR = Path(__file__).resolve().parent
 API = "https://api.github.com"
+TELEGRAM_API = "https://api.telegram.org"
+STATE_MARK = "<!-- agentops-state "
+
+
+def norm_login(login: str) -> str:
+    s = str(login or "").strip().lower()
+    if s.startswith("app/"):
+        s = s[4:]
+    return s[:-5] if s.endswith("[bot]") else s
+
+
+def parse_coordinator_state(comments: list[dict], coordinator_login: str) -> dict:
+    """Extract the newest Coordinator-bot-authored state JSON from PR comments."""
+    coord = norm_login(coordinator_login)
+    for c in reversed(comments or []):
+        if not isinstance(c, dict):
+            continue
+        user = c.get("user") or {}
+        if user.get("type") != "Bot" or norm_login(user.get("login") or "") != coord:
+            continue
+        body = str(c.get("body") or "")
+        if body.startswith(STATE_MARK) and " -->" in body:
+            try:
+                obj = json.loads(body[len(STATE_MARK):body.index(" -->")])
+                if isinstance(obj, dict):
+                    return obj
+            except ValueError:
+                return {}
+    return {}
+
+
+def select_daily_red_digest_items(
+    prs: list[dict],
+    *,
+    comments_fn,
+    coordinator_login: str = "cgl-agent-coordinator",
+) -> list[dict]:
+    """Select open non-urgent RED PRs whose live head SHA still matches escalated_head.
+
+    A changed head SHA drops the item from the batch so stale approvals cannot be queued.
+    """
+    items: list[dict] = []
+    for pr in prs or []:
+        if pr.get("state", "open").lower() != "open" or pr.get("draft"):
+            continue
+        labels = {
+            (lbl.get("name") if isinstance(lbl, dict) else str(lbl))
+            for lbl in (pr.get("labels") or [])
+        }
+        if "needs-human" not in labels or "do-not-merge/hold" in labels or "owner-approved" in labels:
+            continue
+        repo = str(pr.get("repo") or "")
+        num = pr.get("number")
+        head_sha = str(((pr.get("head") or {}).get("sha")) or "").strip().lower()
+        if not repo or not isinstance(num, int) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+            continue
+        comments = comments_fn(repo, num) or []
+        st = parse_coordinator_state(comments, coordinator_login)
+        if st.get("card_urgency") != "daily_digest":
+            continue
+        esc_head = str(st.get("escalated_head") or "").strip().lower()
+        if not esc_head or esc_head != head_sha:
+            continue
+        items.append({
+            "repo": repo,
+            "number": num,
+            "title": str(pr.get("title") or "").strip(),
+            "url": str(pr.get("html_url") or f"https://github.com/{repo}/pull/{num}"),
+            "head_sha": head_sha,
+            "reason": str(st.get("escalated") or "non-urgent RED owner decision"),
+        })
+    items.sort(key=lambda it: (it["repo"], it["number"]))
+    return items
+
+
+def build_daily_red_digest_messages(
+    items: list[dict],
+    *,
+    locale: str = "en",
+    max_chars: int = 3800,
+) -> list[str]:
+    """Format daily RED digest items into bounded plain-text Telegram messages with links only."""
+    if not items:
+        return []
+    zh = str(locale or "en").lower().startswith("zh")
+    header_budget = 96
+    chunks: list[list[dict]] = []
+    cur: list[dict] = []
+    cur_len = header_budget
+    for item in items:
+        head12 = item["head_sha"][:12]
+        reason = item["reason"][:100] + ("..." if len(item["reason"]) > 100 else "")
+        block_len = len(f"[999] {item['repo']}#{item['number']} [head:{head12}] — {reason}\n{item['url']}\n")
+        if cur and (cur_len + block_len > max_chars):
+            chunks.append(cur)
+            cur = [item]
+            cur_len = header_budget + block_len
+        else:
+            cur.append(item)
+            cur_len += block_len
+    if cur:
+        chunks.append(cur)
+
+    messages: list[str] = []
+    total_parts = len(chunks)
+    for part_no, chunk in enumerate(chunks, 1):
+        part_suffix = f" ({part_no}/{total_parts})" if total_parts > 1 else ""
+        header = (
+            f"🗓️ [RED 每日汇总{part_suffix}] 非紧急待审批 ({len(chunk)}/{len(items)} 项，请点链接审批)"
+            if zh else
+            f"🗓️ [RED Daily Digest{part_suffix}] Non-urgent approvals ({len(chunk)}/{len(items)} item(s); open links to review)"
+        )
+        lines = [header, ""]
+        for idx, item in enumerate(chunk, 1):
+            head12 = item["head_sha"][:12]
+            reason = item["reason"][:100] + ("..." if len(item["reason"]) > 100 else "")
+            lines.append(f"[{idx}] {item['repo']}#{item['number']} [head:{head12}] — {reason}")
+            lines.append(item["url"])
+        messages.append("\n".join(lines))
+    return messages
+
+
+def send_telegram_digest(token: str, chat_id: str, text: str) -> bool:
+    if not token or not chat_id or not text:
+        return False
+    payload: dict = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+    req = urllib.request.Request(
+        f"{TELEGRAM_API}/bot{token}/sendMessage",
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": "agentops-digest/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return 200 <= resp.status < 300
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False
 
 
 def parse_iso(ts: str):
@@ -153,11 +292,36 @@ def main() -> int:
         print("AGENTOPS_OWNERS is empty", file=sys.stderr)
         return 1
     stalled_hours = int(os.environ.get("AGENTOPS_STALLED_HOURS", "24"))
+    coordinator_login = os.environ.get("AGENTOPS_COORDINATOR_LOGIN", "cgl-agent-coordinator").strip()
+    locale = os.environ.get("AGENTOPS_TELEGRAM_LOCALE", "en").strip().lower()
+    dry_run = os.environ.get("AGENTOPS_DRY_RUN", "").lower() in ("1", "true", "yes")
     all_prs = []
+    owner_tokens: dict[str, str] = {}
     for owner in owners:
+        owner_tokens[owner.lower()] = token_for(owner)
         all_prs.extend(list_owner_open_prs(owner))
     needs_human, stalled = classify_prs(all_prs, stalled_hours=stalled_hours)
     body = format_digest(needs_human, stalled, stalled_hours=stalled_hours)
+
+    def fetch_comments(repo: str, num: int) -> list[dict]:
+        tok = owner_tokens.get(repo.split("/")[0].lower())
+        if not tok:
+            return []
+        try:
+            return gh_get_pages(tok, f"/repos/{repo}/issues/{num}/comments?per_page=100")
+        except urllib.error.HTTPError:
+            return []
+
+    daily_red_items = select_daily_red_digest_items(
+        all_prs, comments_fn=fetch_comments, coordinator_login=coordinator_login,
+    )
+    tg_token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    tg_chat = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
+    if daily_red_items and tg_token and tg_chat and not dry_run:
+        for tg_text in build_daily_red_digest_messages(daily_red_items, locale=locale):
+            if not send_telegram_digest(tg_token, tg_chat, tg_text):
+                print("warning: daily RED digest Telegram delivery failed", file=sys.stderr)
+
     if not body:
         print("No actionable exceptions.")
         return 0
