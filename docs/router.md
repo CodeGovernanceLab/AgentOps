@@ -3,7 +3,7 @@
 The coordinator role runs in this repository, not on a development host:
 
 ```
-GitHub (checks done, review receipt comment, label) --webhook--> agentops-router (Cloudflare Worker)
+GitHub (checks done, review receipt comment, label, ops issue) --webhook--> agentops-router (Cloudflare Worker)
     --repository_dispatch "autoland" {repo, ref}---------> Autoland workflow --> merge or leave a note
     --repository_dispatch "builder-autofix" {repo, pr}---> Builder autofix workflow (on agent:needs-fix)
     --Telegram alert-------------------------------------> Owner (decision cards & non-PR workflow failures)
@@ -37,14 +37,15 @@ agentops-router Cron Trigger (every 30 minutes)
    `TELEGRAM_BOT_TOKEN`, and `TELEGRAM_CHAT_ID`.
 4. **`router-production` environment** (deployment branch `main` only, no required
    reviewer: the router PR was already reviewed):
-   secrets `CLOUDFLARE_API_TOKEN` (Workers Scripts: Edit), `CLOUDFLARE_ACCOUNT_ID`,
+   secrets `CLOUDFLARE_API_TOKEN` (single-account Cloudflare Account API Token,
+   `Workers Scripts: Edit`), `CLOUDFLARE_ACCOUNT_ID`,
    `ROUTER_WEBHOOK_SECRET` (random), `ROUTER_COORDINATOR_PRIVATE_KEY`, and
    optionally `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
 5. **Deploy**: a merge to `main` that touches `router/` deploys automatically; run the
    "Deploy webhook router" workflow by hand for the first deploy or a redeploy. The log
    shows the `workers.dev` URL.
 6. **Webhook** on the Coordinator App: active, URL = router, secret =
-   `ROUTER_WEBHOOK_SECRET`, events *Check suite*, *Issue comments*,
+   `ROUTER_WEBHOOK_SECRET`, events *Check suite*, *Issues*, *Issue comments*,
    *Pull request*, *Pull request review*, *Status*, *Workflow run*.
 7. **Repository rules**: do not require conversation resolution (review gating
    uses head-bound receipts).
@@ -89,9 +90,11 @@ in Telegram without opening GitHub:
 2. **`router-production` environment secrets**:
    - `TELEGRAM_WEBHOOK_SECRET`: random secret token sent by Telegram in
      `X-Telegram-Bot-Api-Secret-Token` and used to HMAC-sign inline button payloads
-   - `OWNER_APPROVAL_PAT`: fine-grained personal access token scoped **only** to
-     `Pull requests: Read and write` and `Issues: Read and write` on governed
-     repositories (no `Contents: write`, no `Workflows`, no `Administration`)
+   - `OWNER_APPROVAL_PATS`: JSON object mapping each governed GitHub owner/org to
+     its own org-isolated fine-grained personal access token scoped **only** to
+     `Pull requests: Read and write` and `Issues: Read and write` (no
+     `Contents: write`, no `Workflows`, no `Administration`; singular
+     `OWNER_APPROVAL_PAT` is legacy fallback only)
 3. **`coordinator` environment secrets**:
    - `AGENTOPS_BRIEF_API_KEY`: existing API key for the read-only brief/fallback model
    - Cross-environment secrets (`OPENCODE_API_KEY` from `builder`; `OPENAI_API_KEY`,
