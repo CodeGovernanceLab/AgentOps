@@ -47,7 +47,8 @@ jobs:
     environment: builder
     env:
       AGENTOPS_OWNERS: ${{ vars.AGENTOPS_OWNERS }}
-      AGENTOPS_BUILDER_APP_ID: ${{ vars.AGENTOPS_BUILDER_APP_ID }}
+      AGENTOPS_AUTOFIX_APP_ID: ${{ vars.AGENTOPS_AUTOFIX_APP_ID }}
+      AGENTOPS_AUTOFIX_LOGIN: ${{ vars.AGENTOPS_AUTOFIX_LOGIN || 'agentops-autofix[bot]' }}
       AGENTOPS_BUILDER_LOGIN: ${{ vars.AGENTOPS_BUILDER_LOGIN }}
       AGENTOPS_AUTHORS: ${{ vars.AGENTOPS_AUTHORS }}
       AGENTOPS_COORDINATOR_LOGIN: ${{ vars.AGENTOPS_COORDINATOR_LOGIN }}
@@ -63,11 +64,11 @@ jobs:
       - name: Check autofix configuration
         id: guard
         env:
-          BUILDER_PRIVATE_KEY: ${{ secrets.BUILDER_PRIVATE_KEY }}
+          AUTOFIX_APP_PRIVATE_KEY: ${{ secrets.AUTOFIX_APP_PRIVATE_KEY }}
         run: |
           set -euo pipefail
           missing=""
-          for v in AGENTOPS_OWNERS AGENTOPS_BUILDER_APP_ID AGENTOPS_FIX_RUNNER BUILDER_PRIVATE_KEY; do
+          for v in AGENTOPS_OWNERS AGENTOPS_AUTOFIX_APP_ID AGENTOPS_FIX_RUNNER AUTOFIX_APP_PRIVATE_KEY; do
             if [ -z "${!v}" ]; then
               missing="${missing:+$missing, }$v"
             fi
@@ -78,10 +79,10 @@ jobs:
             exit 0
           fi
           echo "ready=true" >> "$GITHUB_OUTPUT"
-      - name: Configure builder identity
+      - name: Configure autofix identity
         if: steps.guard.outputs.ready == 'true'
         env:
-          BUILDER_PRIVATE_KEY: ${{ secrets.BUILDER_PRIVATE_KEY }}
+          AUTOFIX_APP_PRIVATE_KEY: ${{ secrets.AUTOFIX_APP_PRIVATE_KEY }}
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/agentops"
@@ -89,15 +90,17 @@ jobs:
           mkdir -p "$dir" "$work"
           chmod 700 "$dir"
           ( umask 077
-            printf '%s\n' "$BUILDER_PRIVATE_KEY" > "$dir/builder.pem"
+            printf '%s\n' "$AUTOFIX_APP_PRIVATE_KEY" > "$dir/autofix.pem"
             {
-              echo "AGENTOPS_ROLES=\"workstation\""
+              echo "AGENTOPS_ROLES=\"autofix\""
               echo "AGENTOPS_AGENT=actions-autofix@github"
               echo "AGENTOPS_OWNERS=\"$AGENTOPS_OWNERS\""
-              echo "AGENTOPS_BUILDER_APP_ID=$AGENTOPS_BUILDER_APP_ID"
-              echo "AGENTOPS_BUILDER_KEY=$dir/builder.pem"
+              echo "AGENTOPS_AUTOFIX_APP_ID=$AGENTOPS_AUTOFIX_APP_ID"
+              echo "AGENTOPS_AUTOFIX_KEY=$dir/autofix.pem"
+              echo "AGENTOPS_FIX_TOKEN_ROLE=autofix"
               echo "AGENTOPS_AGENT_DIR=$work"
               echo "AGENTOPS_FIX_STATE_DIR=$dir/state"
+              [ -z "$AGENTOPS_AUTOFIX_LOGIN" ] || echo "AGENTOPS_AUTOFIX_LOGIN=$AGENTOPS_AUTOFIX_LOGIN"
               [ -z "$AGENTOPS_BUILDER_LOGIN" ] || echo "AGENTOPS_BUILDER_LOGIN=$AGENTOPS_BUILDER_LOGIN"
               [ -z "$AGENTOPS_AUTHORS" ] || echo "AGENTOPS_AUTHORS=\"$AGENTOPS_AUTHORS\""
               [ -z "$AGENTOPS_COORDINATOR_LOGIN" ] || echo "AGENTOPS_COORDINATOR_LOGIN=$AGENTOPS_COORDINATOR_LOGIN"
@@ -105,7 +108,7 @@ jobs:
               [ -z "$AGENTOPS_FIX_TIMEOUT" ] || echo "AGENTOPS_FIX_TIMEOUT=$AGENTOPS_FIX_TIMEOUT"
             } > "$dir/config" )
           echo "AGENTOPS_CONFIG=$dir/config" >> "$GITHUB_ENV"
-          AGENTOPS_CONFIG="$dir/config" bin/agentops git-setup builder --dir "$work"
+          AGENTOPS_CONFIG="$dir/config" bin/agentops git-setup autofix --dir "$work"
       - name: Install pinned OpenCode CLI (optional)
         if: steps.guard.outputs.ready == 'true' && vars.OPENCODE_CLI_VERSION != ''
         env:

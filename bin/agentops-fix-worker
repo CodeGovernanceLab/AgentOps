@@ -92,9 +92,17 @@ def repo_slug(repo: str) -> str:
     return repo.replace("/", "__")
 
 
-def parse_claim_comment(comment: dict, builder: str) -> dict | None:
+def _claim_bot_logins(builder) -> tuple[str, ...]:
+    if isinstance(builder, str):
+        return (builder,) if builder.strip() else ()
+    return tuple(str(b).strip() for b in (builder or ()) if str(b).strip())
+
+
+def parse_claim_comment(comment: dict, builder) -> dict | None:
     body = comment.get("body") or ""
-    if not al.is_bot(comment.get("user") or {}, builder) or not body.startswith(tasks_mod.CLAIM_MARK):
+    user = comment.get("user") or {}
+    bots = _claim_bot_logins(builder)
+    if not any(al.is_bot(user, b) for b in bots) or not body.startswith(tasks_mod.CLAIM_MARK):
         return None
     try:
         claim = json.loads(body[len(tasks_mod.CLAIM_MARK):body.index(" -->")])
@@ -107,7 +115,7 @@ def parse_claim_comment(comment: dict, builder: str) -> dict | None:
         return None
 
 
-def head_claim_attempts(comments: list[dict], builder: str, head_sha: str) -> tuple[int, bool]:
+def head_claim_attempts(comments: list[dict], builder, head_sha: str) -> tuple[int, bool]:
     """Return (attempt_count_for_head, has_active_claim_for_head)."""
     short = head_sha[:12]
     count = 0
@@ -124,8 +132,8 @@ def head_claim_attempts(comments: list[dict], builder: str, head_sha: str) -> tu
     return count, active
 
 
-def won_claim_race(comments: list[dict], builder: str, my_comment_id: int, head_sha: str) -> bool:
-    """Deterministic tie-breaker: lowest comment ID among active Builder claims for this head wins."""
+def won_claim_race(comments: list[dict], builder, my_comment_id: int, head_sha: str) -> bool:
+    """Deterministic tie-breaker: lowest comment ID among active Builder/Autofix claims for this head wins."""
     current = al.now()
     short = head_sha[:12]
     active_ids: list[int] = []
@@ -292,6 +300,15 @@ def is_eligible_pr(repo: str, pr_obj: dict) -> tuple[bool, str]:
     return True, "ok"
 
 
+def _resolve_fix_token_role(cfg: dict) -> str:
+    explicit = (cfg.get("AGENTOPS_FIX_TOKEN_ROLE") or "").strip().lower()
+    if explicit:
+        return explicit
+    if (cfg.get("AGENTOPS_AUTOFIX_APP_ID") or "").strip() and not (cfg.get("AGENTOPS_BUILDER_APP_ID") or "").strip():
+        return "autofix"
+    return "builder"
+
+
 class FixWorker:
     def __init__(
         self,
@@ -314,6 +331,9 @@ class FixWorker:
         self.me = (cfg.get("AGENTOPS_AGENT") or "").strip()
         self.owners = (cfg.get("AGENTOPS_OWNERS") or "").split()
         self.builder = al.norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN") or "cgl-agent-builder")
+        self.autofix = al.norm_login(cfg.get("AGENTOPS_AUTOFIX_LOGIN") or "agentops-autofix")
+        self.claim_bots = tuple(dict.fromkeys(b for b in (self.builder, self.autofix) if b))
+        self.token_role = _resolve_fix_token_role(cfg)
         self.coordinator = al.norm_login(cfg.get("AGENTOPS_COORDINATOR_LOGIN") or "cgl-agent-coordinator")
         self.authors = (cfg.get("AGENTOPS_AUTHORS") or "").split() or [f"{self.builder}[bot]"]
         self.reviewers = {al.norm_login(r) for r in (cfg.get("AGENTOPS_REVIEWER_LOGINS") or "").split() if r.strip()}
@@ -332,7 +352,7 @@ class FixWorker:
     def api(self, owner: str):
         key = owner.lower()
         if key not in self.gh:
-            tok = self.token_fn("builder", owner)
+            tok = self.token_fn(self.token_role, owner)
             self.gh[key] = self.client(tok) if tok else None
         return self.gh[key]
 
@@ -367,7 +387,7 @@ class FixWorker:
             return "error", f"claim failed (HTTP {status})"
         my_id = data["id"]
         fresh_comments = gh.pages(f"/repos/{repo}/issues/{n}/comments")
-        if not won_claim_race(fresh_comments, self.builder, my_id, head_sha):
+        if not won_claim_race(fresh_comments, self.claim_bots, my_id, head_sha):
             # Delete losing claim so it neither blocks other hosts nor consumes per-head retry budget.
             del_status, _ = gh.call("DELETE", f"/repos/{repo}/issues/comments/{my_id}")
             if del_status not in (200, 204, 404):
@@ -425,7 +445,7 @@ class FixWorker:
         if not ok:
             return "skipped", f"{repo}#{n}: skipped ({reason})"
         comments = gh.pages(f"/repos/{repo}/issues/{n}/comments")
-        status, _ = tasks_mod.classify(self.me, pr_obj, comments, self.builder, self.coordinator)
+        status, _ = tasks_mod.classify(self.me, pr_obj, comments, self.claim_bots, self.coordinator)
         if status not in ("mine", "claimable"):
             return "skipped", f"{repo}#{n}: skipped ({status})"
         head = pr_obj["head"]
@@ -434,7 +454,7 @@ class FixWorker:
         budget_err = batch_cleanup_budget_violation(pr_obj)
         if budget_err:
             return "skipped", f"{repo}#{n}: skipped ({budget_err})"
-        attempts, active_for_head = head_claim_attempts(comments, self.builder, head_sha)
+        attempts, active_for_head = head_claim_attempts(comments, self.claim_bots, head_sha)
         if active_for_head:
             return "skipped", f"{repo}#{n}: skipped (active claim on {head_sha[:7]})"
         effective_max_attempts = (

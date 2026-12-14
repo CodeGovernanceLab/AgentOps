@@ -28,7 +28,7 @@ Unattended agents (no coordinator session in the loop) must not get an automatic
 - QPK: `src/quant_platform_kit/common/` (execution state, pilot reservations, cap port), `risk/`, `ibkr/`.
 - QRS: runtime control, halt, account facts receivers.
 - Frozen items: `v2_policy_v1.json`, `FuseControl/goldens/`, trading switches.
-Such PRs are labelled `needs-human` and carry a risk card. (Coordinator-supervised work keeps the current rule: Codex review + coordinator acceptance, Autoland `agent-approved`.)
+Such PRs are labelled `needs-human` and carry a `[RED]` risk card. Enforcing this boundary uses a separate `agentops-autofix` GitHub App for `builder-autofix` (keeping the Builder App key exclusively in `AgentOpsBroker`) plus positive GitHub `/repos/{owner}/{repo}/activity` push-actor verification: a funds-path PR stays `GREEN` (merging via `agent-approved` after CI, with advisory AI review) **only** when the push actor of `head_sha` is the Builder App or Owner and no later commit was pushed by `agentops-autofix[bot]` or `qsl-ai-fixer[bot]`; missing or ambiguous activity data fails closed to `RED`.
 
 ## Budget and models
 Level 1 uses the cheap gateway models; the monthly cross-model audit is the only flagship-API use. Each agent run is bounded: one issue, one PR, a fixed token/time budget; no retries beyond one.

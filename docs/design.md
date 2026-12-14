@@ -47,8 +47,11 @@ opened ──> checks + review ──> green ───────────�
 - `agent:needs-fix`: the Coordinator comments what blocks (check names, log
   excerpt, blocking findings) and labels the PR. The author agent fixes on the
   same branch with new commits.
-- `needs-human`: the PR is assigned to the owner and the owner is mentioned in
-  a comment, so GitHub notifies them. Nothing else notifies.
+- `needs-human`: the PR is assigned to the owner and Autoland posts an Owner
+  Decision Card comment tagged `[RED]` or `[YELLOW]`. `agentops-router` forwards
+  that comment as a Telegram decision card (and also alerts Telegram on critical
+  non-PR workflow failures and watchdog alarms). `GREEN` PRs never send a card
+  and appear only in the weekly report.
 - `do-not-merge/hold`: set by a person; the Coordinator never merges a held PR.
 - Autoland acts for the authors in `AGENTOPS_AUTHORS` (default: the Builder
   App). Adding a user account covers pull requests agents opened under it before
@@ -59,8 +62,8 @@ opened ──> checks + review ──> green ───────────�
 
 - The PR body names the owner agent: `Agent: <tool>@<host>`.
 - At session start every agent runs `agentops tasks`, which lists PRs labelled
-  `agent:needs-fix` that it owns, and claims one with `agentops claim <pr>`
-  (a claim comment with a lease expiry).
+  `agent:needs-fix` that it owns, and claims one with
+  `agentops tasks claim <owner/repo> <pr>` (a claim comment with a lease expiry).
 - If the owner agent does not claim within the repository's `lease_hours`, the
   PR becomes claimable by any developer agent on any host. No host or agent
   product is designated as a fallback; `agentops tasks` shows claimable work to
@@ -162,7 +165,9 @@ GitHub limits label names to 50 characters. For a longer file name, use the bare
 `agentops:run`, `agentops:disable` or `agentops:enable` and list the files in the issue
 body, one `agentops-workflow: <file>.yml` line each. The same allowlists apply.
 
-The reconcile pass picks these issues up (Builder-authored, open), removes each
+`agentops-router` dispatches `issues` webhooks immediately to `ops:<number>`
+(and the 2-hour `autoland-reconcile` pass catches any missed issues as a
+fallback). Autoland picks up open Builder-authored ops issues, removes each
 label, acts once, comments the result, and closes the issue when every action
 succeeded. A failed action is not retried; the agent asks again. The lists are read
 from the default branch's policy (an owner path) or the owner's
@@ -196,17 +201,29 @@ unreadable policy, or unknown keys), Autoland **defaults to `RED`**.
 
 | Tier | Scope | Handling | Notification |
 | --- | --- | --- | --- |
-| **RED** | Money/trading (live switches, limits, approval files, frozen items `v2_policy_v1.json` / `FuseControl/goldens/`, risk tier, and **unattended** AI changes to the funds-path deny-list from `docs/ai-maintenance.md`), production deploys (`merge_deploys`, deploy workflows/infra), secrets/IAM, any change that loosens a safety or governance rule, changes to the Coordinator repository itself, or uncertain classification | Always the Owner (`owner-approved`); an independent AI pre-audit writes the plain-language brief while the decision stays human | Immediate single Owner Decision Card showing `[RED]` |
+| **RED** | Money/trading (live switches, limits, approval files, frozen items `v2_policy_v1.json` / `FuseControl/goldens/`, risk tier, and any funds-path deny-list change from `docs/ai-maintenance.md` that lacks positive GitHub push-activity proof from the Builder App or Owner, or triggers any unattended signal), production deploys (`merge_deploys`, deploy workflows/infra), secrets/IAM, any change that loosens a safety or governance rule, changes to the Coordinator repository itself, or uncertain classification | Always the Owner (`owner-approved`); an independent AI pre-audit writes the plain-language brief while the decision stays human | Immediate single Owner Decision Card showing `[RED]` |
 | **YELLOW** | Governance changes that strictly tighten rules or only touch docs (without weakening mandatory rules), SHA-only pin bumps of trusted actions (`CodeGovernanceLab/PrGovernance`, `actions/*`, `github/*`, or default-branch configured `trusted_actions`), workflow version bumps, or adding an unprivileged read-only CI workflow | Auto-approve and merge without a card when CI is green **and** two independent AI reviewers from different vendors (Vendor A = Codex connector `openai`; Vendor B = first available non-OpenAI reviewer in order: OpenCode `review_cross` → OpenCode `review_primary` → Anthropic/Gemini via QuantAIService roster + budget admission → `AGENTOPS_BRIEF_*`, with runtime vendor derived from the resolved model id on every run) both report no HIGH/blocking finding on the same head. **Never loop** and **capped** (at most 1 review per vendor per `head_sha`, daily YELLOW cap, monthly budget ceiling; hitting any cap escalates immediately without queueing or retries) | No card when auto-approved (listed in weekly report); immediate single card showing `[YELLOW]` if either reviewer reports HIGH/blocking, they disagree, 2 distinct vendors cannot be verified, or a cap is hit (upgraded to `[RED]` if a reviewer flags `should_be_red`) |
-| **GREEN** | Ordinary code, ordinary docs, verified patch/minor dependency updates, and Coordinator-supervised business PRs (including IB/QPK funds-path code that merges via `agent-approved` after CI + AI review receipt, provided they do not touch live switches, limits, frozen/approval files, risk tier, deploys, secrets/IAM, or rule loosening) | Existing Autoland auto-merge once CI and policy checks pass | No card; listed in the weekly merge report (`bin/agentops-weekly-report`, `.github/workflows/weekly-report.yml`) |
+| **GREEN** | Ordinary code, ordinary docs, verified patch/minor dependency updates, and Coordinator-supervised business PRs (including IB/QPK funds-path code with positive GitHub push-activity proof from the Builder App or Owner and no unattended signal, which merge via `agent-approved` after CI passes; AI review remains advisory by default) | Existing Autoland auto-merge once CI and policy checks pass | No card; listed in the weekly merge report (`bin/agentops-weekly-report`, `.github/workflows/weekly-report.yml`) |
 
-Separating Coordinator-supervised vs. unattended funds-path PRs uses only
-governance-native GitHub signals (`detect_unattended_agent` in
-`gates/notification_tier.py`):
-- Author bot identity (`qsl-ai-fixer[bot]`), OR
-- Head branch prefix (`ai-fix/`, `autofix/`, `builder-autofix/`, `chore/weekly-cleanup-`), OR
-- PR labels (`ai-fix`, `builder-autofix`, `unattended-ai`, `batch-hygiene`), OR
-- Builder-bot-authored `<!-- agentops-claim {"agent":"actions-autofix@github",...} -->` comment from hosted `builder-autofix`.
+Hardened funds-path supervision proof (`verify_supervised_push_proof` and
+`detect_unattended_agent` in `gates/notification_tier.py`):
+- `Builder autofix` runs under its own dedicated `agentops-autofix` GitHub App
+  (`AUTOFIX_APP_PRIVATE_KEY` in the `builder` environment), while the Builder
+  App key stays exclusively inside `AgentOpsBroker` (supervised workstation
+  sessions).
+- A PR touching the funds-path deny-list can be `GREEN` **only** when GitHub's
+  native `/repos/{owner}/{repo}/activity` push data positively proves that the
+  push actor of the current `head_sha` is the Builder App (`AGENTOPS_BUILDER_LOGIN`)
+  or the Owner (`AGENTOPS_OWNER_LOGIN`), and no later commit on the PR was
+  pushed by the autofix App (`AGENTOPS_AUTOFIX_LOGIN`) or `qsl-ai-fixer[bot]`.
+- Missing, unreadable, or ambiguous `/activity` data fails closed to `RED`. PR
+  text, labels, and branch names are never treated as supervision proof.
+- Existing unattended signals remain active as additional `RED` triggers:
+  unattended author bot (`agentops-autofix[bot]`, `qsl-ai-fixer[bot]`), branch
+  prefix (`ai-fix/`, `autofix/`, `builder-autofix/`, `chore/weekly-cleanup-`),
+  PR label (`ai-fix`, `builder-autofix`, `unattended-ai`, `batch-hygiene`), or
+  Builder/Autofix-bot-authored `<!-- agentops-claim {"agent":"actions-autofix@github",...} -->`
+  comment.
 
 Post-merge assurance: the **monthly multi-model audit** (`bin/agentops-monthly-audit`,
 `.github/workflows/monthly-audit.yml`) stays in `AgentOps` (to keep cross-org
@@ -247,14 +264,35 @@ on the card.
   (`AGENTOPS_REVIEWER_LOGINS`; empty means nothing counts). Commit statuses such
   as `ai-review` are not evidence for Autoland, because any workflow can post
   them as `github-actions[bot]`.
+- Review trigger & resilience model: `agentops-router` sends `repository_dispatch`
+  and evaluates immediately on PR, review receipt (`issue_comment`), and CI
+  (`check_suite` / `status`) webhooks; the router Cron Trigger (`7,37 * * * *`)
+  drives `autoland-health` every 30 minutes (`:07`/`:37`) and `autoland-reconcile`
+  fallback + watchdog every 2 hours (`:07` UTC even hours), while
+  `.github/workflows/autoland-health.yml` keeps a 6-hour schedule fallback
+  (`17 */6 * * *`).
+- When GitHub returns `mergeable_state=unknown`, Autoland retries with backoff
+  `(5s, 10s, 15s)` (`DEFAULT_MERGEABLE_RETRY_DELAYS`, configurable via
+  `AGENTOPS_MERGEABLE_RETRY_DELAYS`) before waiting so transient GitHub
+  recomputations do not stall merges.
+- Telegram fallbacks: when `AGENTOPS_BRIEF_*` is unset or fails, Owner Decision
+  Cards fall back cleanly to the PR author note; when interactive Telegram
+  secrets are unset, cards retain plain-text next-step instructions; when
+  `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` are unset or Telegram returns an
+  error, delivery fails open without blocking Autoland state updates.
+- `owner_approval_paths` in repository policies cover trust roots only; business
+  and funds-path PRs outside those paths clear via `agent-approved` after CI
+  passes (subject to the positive supervision proof above).
 - Top-level `ai_review` defaults to `advisory`. The first evaluation of each
-  head starts a 30-minute wait, including time spent running checks. On the
-  next evaluation after a receipt or the deadline, Autoland follows the
-  existing checks, risk gate and approval rules. The Owner Decision Card
-  reports the count and highest severity or flags a missing receipt. AI
-  feedback alone never triggers a fix request in this mode.
-- Set `ai_review_wait_minutes` in organization Autoland defaults or Owner
-  overrides (zero skips the wait). The repository `autoland` block also
+  head starts a 30-minute wait (`ai_review_wait_minutes`), including time spent
+  running checks. On the next evaluation after a receipt or the deadline,
+  Autoland follows the existing checks, risk gate and approval rules. The Owner
+  Decision Card reports the count and highest severity or flags a missing
+  receipt. AI findings alone never block or trigger fix requests in advisory
+  mode.
+- Set `ai_review_wait_minutes` in organization Autoland defaults, the private
+  policy-overrides repository (`AGENTOPS_POLICY_OVERRIDES_REPO`), or emergency
+  Owner overrides (`0` skips the wait). The repository `autoland` block also
   accepts this setting where the repository policy schema permits it.
 - With no reviewer bot listed in `AGENTOPS_REVIEWER_LOGINS`, no receipt can
   arrive, so the advisory wait is skipped.
@@ -267,8 +305,10 @@ on the card.
   tightening-only or docs-only edits are `YELLOW` (requiring green CI plus two
   independent cross-vendor AI reviewers on the same head, with no fix-and-re-review
   loop).
-- State comments count only from the Coordinator bot account. Claims are posted
-  by the Builder bot and coordinate cooperating agents; they are not a security
+- State comments (`<!-- agentops-state ... -->`, including `yellow_review_log`
+  and `yellow_escalated`) count **only** from the Coordinator bot account;
+  forged copies from any other user or bot are ignored. Claims are posted by the
+  Builder or Autofix bot to coordinate cooperating agents and are not a security
   boundary.
 - Pull requests that change this repository (the Coordinator itself) always go
   to the owner.

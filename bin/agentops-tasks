@@ -35,10 +35,18 @@ def pr_agent(body: str) -> str:
     return m.group(1) if m else ""
 
 
+def _bot_logins(builder) -> tuple[str, ...]:
+    if isinstance(builder, str):
+        return (builder,) if builder.strip() else ()
+    return tuple(str(b).strip() for b in (builder or ()) if str(b).strip())
+
+
 def active_claim(comments, builder):
+    bots = _bot_logins(builder)
     for c in reversed(comments):
         body = c.get("body") or ""
-        if al.is_bot(c.get("user") or {}, builder) and body.startswith(CLAIM_MARK):
+        user = c.get("user") or {}
+        if any(al.is_bot(user, b) for b in bots) and body.startswith(CLAIM_MARK):
             try:
                 claim = json.loads(body[len(CLAIM_MARK):body.index(" -->")])
                 active = al.parse_iso(claim["until"]) > al.now()

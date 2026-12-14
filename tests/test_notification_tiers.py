@@ -120,18 +120,130 @@ class NotificationTierClassifierTests(unittest.TestCase):
             ("qrs-halt", make_file("src/quant_runtime_settings/halt_receiver.py", "@@ -1,1 +1,1 @@\n-x = 1\n+x = 2\n")),
         ]
 
-        # 1) Coordinator-supervised business PR (Builder App, ordinary feature branch, no unattended label/claim) -> GREEN!
+        # 1) Coordinator-supervised business PR WITH positive GitHub push-activity proof -> GREEN!
         supervised_pr = {
             "changed_files": 1,
             "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
-            "head": {"ref": "feat/ib-rebalance-rounding"},
+            "head": {"sha": SHA, "ref": "feat/ib-rebalance-rounding"},
             "labels": [],
         }
+        builder_push = [{
+            "id": 1001,
+            "activity_type": "branch_creation",
+            "ref": "refs/heads/feat/ib-rebalance-rounding",
+            "before": "0" * 40,
+            "after": SHA,
+            "timestamp": "2026-12-14T10:00:00Z",
+            "actor": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+        }]
+        owner_push = [{
+            "id": 1002,
+            "activity_type": "push",
+            "ref": "refs/heads/feat/ib-rebalance-rounding",
+            "before": "0" * 40,
+            "after": SHA,
+            "timestamp": "2026-12-14T10:00:00Z",
+            "actor": {"login": "boss", "type": "User"},
+        }]
         for label, fobj in funds_files:
-            with self.subTest(mode="supervised", case=label):
-                res = classify_pr_tier(repo=REPO, pr=supervised_pr, pr_files=[fobj], pol={})
+            with self.subTest(mode="supervised-builder", case=label):
+                res = classify_pr_tier(
+                    repo=REPO, pr=supervised_pr, pr_files=[fobj], pol={},
+                    push_activity=builder_push, owner_login="boss",
+                )
                 self.assertEqual(res["tier"], TIER_GREEN, res)
                 self.assertFalse(res["unattended"])
+                self.assertTrue(res["supervision_proof"]["verified"])
+        res_owner = classify_pr_tier(
+            repo=REPO, pr=supervised_pr, pr_files=[funds_files[0][1]], pol={},
+            push_activity=owner_push, owner_login="boss",
+        )
+        self.assertEqual(res_owner["tier"], TIER_GREEN, res_owner)
+        self.assertEqual(res_owner["supervision_proof"]["actor"], "boss")
+
+        # 1b) Builder-identity push WITHOUT supervision proof (missing/empty/ambiguous/wrong-actor activity) -> RED!
+        for case_name, bad_activity in [
+            ("missing-none", None),
+            ("empty-list", []),
+            ("head-not-in-activity", [{
+                "id": 1001, "activity_type": "push", "ref": "refs/heads/feat/ib-rebalance-rounding",
+                "after": "d" * 40, "timestamp": "2026-12-14T10:00:00Z",
+                "actor": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+            }]),
+            ("ambiguous-missing-actor", [{
+                "id": 1001, "activity_type": "push", "ref": "refs/heads/feat/ib-rebalance-rounding",
+                "after": SHA, "timestamp": "2026-12-14T10:00:00Z", "actor": None,
+            }]),
+            ("conflicting-actors", [
+                {
+                    "id": 1001, "activity_type": "push", "ref": "refs/heads/feat/ib-rebalance-rounding",
+                    "after": SHA, "timestamp": "2026-12-14T10:00:00Z",
+                    "actor": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+                },
+                {
+                    "id": 1002, "activity_type": "push", "ref": "refs/heads/feat/ib-rebalance-rounding",
+                    "after": SHA, "timestamp": "2026-12-14T10:01:00Z",
+                    "actor": {"login": "agentops-autofix[bot]", "type": "Bot"},
+                },
+            ]),
+            ("non-supervised-actor", [{
+                "id": 1001, "activity_type": "push", "ref": "refs/heads/feat/ib-rebalance-rounding",
+                "after": SHA, "timestamp": "2026-12-14T10:00:00Z",
+                "actor": {"login": "random-collaborator", "type": "User"},
+            }]),
+        ]:
+            with self.subTest(mode="missing-proof", case=case_name):
+                res_bad = classify_pr_tier(
+                    repo=REPO, pr=supervised_pr, pr_files=[funds_files[0][1]], pol={},
+                    push_activity=bad_activity, owner_login="boss",
+                )
+                self.assertEqual(res_bad["tier"], TIER_RED, res_bad)
+                self.assertFalse(res_bad["supervision_proof"]["verified"])
+
+        # 1c) Autofix commit pushed on top of a supervised PR (no claim/label/prefix) -> RED!
+        autofix_on_top = [
+            {
+                "id": 1001,
+                "activity_type": "branch_creation",
+                "ref": "refs/heads/feat/ib-rebalance-rounding",
+                "before": "0" * 40,
+                "after": "d" * 40,
+                "timestamp": "2026-12-14T10:00:00Z",
+                "actor": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+            },
+            {
+                "id": 1002,
+                "activity_type": "push",
+                "ref": "refs/heads/feat/ib-rebalance-rounding",
+                "before": "d" * 40,
+                "after": SHA,
+                "timestamp": "2026-12-14T10:05:00Z",
+                "actor": {"login": "agentops-autofix[bot]", "type": "Bot"},
+            },
+        ]
+        res_af_top = classify_pr_tier(
+            repo=REPO, pr=supervised_pr, pr_files=[funds_files[0][1]], pol={},
+            push_activity=autofix_on_top, owner_login="boss",
+        )
+        self.assertEqual(res_af_top["tier"], TIER_RED, res_af_top)
+        self.assertIn("agentops-autofix[bot]", res_af_top["reasons"][0])
+
+        # 1d) Later unattended push after supervised head_sha push -> RED!
+        later_unattended = builder_push + [{
+            "id": 1005,
+            "activity_type": "push",
+            "ref": "refs/heads/feat/ib-rebalance-rounding",
+            "before": SHA,
+            "after": "e" * 40,
+            "timestamp": "2026-12-14T10:10:00Z",
+            "actor": {"login": "qsl-ai-fixer[bot]", "type": "Bot"},
+        }]
+        res_later = classify_pr_tier(
+            repo=REPO, pr=supervised_pr, pr_files=[funds_files[0][1]], pol={},
+            push_activity=later_unattended, owner_login="boss",
+        )
+        self.assertEqual(res_later["tier"], TIER_RED, res_later)
+        self.assertIn("qsl-ai-fixer[bot]", res_later["reasons"][0])
 
         # 2) Unattended QuantAIService ai-fix PR (author qsl-ai-fixer[bot] + branch ai-fix/issue-42) -> RED!
         ai_fix_pr = {
@@ -758,12 +870,22 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
             "src/interactive_brokers_platform/application/rebalance.py",
             "@@ -1,1 +1,1 @@\n-round_step = 1\n+round_step = 2\n",
         )
-        # 1) Coordinator-supervised business PR -> GREEN, labels agent-approved (no card!).
+        # 1) Coordinator-supervised business PR WITH positive GitHub /activity proof -> GREEN, labels agent-approved (no card!).
+        supervised_activity = [{
+            "id": 5001,
+            "activity_type": "branch_creation",
+            "ref": "refs/heads/feat/ib-rebalance-step",
+            "before": "0" * 40,
+            "after": SHA,
+            "timestamp": "2026-12-14T10:00:00Z",
+            "actor": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+        }]
         fake_sup = FakeRefGitHub(self._base_routes(
             pr_files=[ib_file],
             comments=[self._codex_comment()],
             pr_over={"head": {"sha": SHA, "ref": "feat/ib-rebalance-step", "repo": {"full_name": REPO}}},
             extra={
+                f"/repos/{REPO}/activity": supervised_activity,
                 f"/repos/{REPO}/commits/{SHA}/statuses": [{
                     "context": "risk-gate", "state": "failure",
                     "description": "R2: needs agent-approved or owner-approved",
@@ -785,6 +907,67 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
         self.assertEqual(res_sup, "labeled agent-approved")
         card_comments = [w[2]["body"] for w in fake_sup.writes if w[0] == "POST" and w[1].endswith("/comments") and "Owner Decision Card" in w[2]["body"]]
         self.assertEqual(card_comments, [])
+
+        # 1b) Builder-identity funds-path PR WITHOUT supervision proof (missing /activity) -> RED card!
+        fake_no_proof = FakeRefGitHub(self._base_routes(
+            pr_files=[ib_file],
+            comments=[self._codex_comment()],
+            pr_over={"head": {"sha": SHA, "ref": "feat/ib-rebalance-step", "repo": {"full_name": REPO}}},
+        ))
+        res_no_proof = al.Coordinator(
+            {
+                "AGENTOPS_OWNERS": "acme",
+                "AGENTOPS_OWNER_LOGIN": "boss",
+                "AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot]",
+            },
+            token_fn=lambda *_: "t",
+            client=lambda _: fake_no_proof,
+            out=lambda *_: None,
+        ).evaluate(REPO, 1)
+        self.assertIn("needs human (RED)", res_no_proof)
+        self.assertIn("lacks supervision proof", res_no_proof)
+        self.assertFalse(any(w[0] == "PUT" and w[1].endswith("/merge") for w in fake_no_proof.writes))
+
+        # 1c) Autofix commit pushed on top of a supervised funds-path PR (no claim/label/prefix) -> RED card!
+        autofix_activity = [
+            {
+                "id": 5001,
+                "activity_type": "branch_creation",
+                "ref": "refs/heads/feat/ib-rebalance-step",
+                "before": "0" * 40,
+                "after": "d" * 40,
+                "timestamp": "2026-12-14T10:00:00Z",
+                "actor": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+            },
+            {
+                "id": 5002,
+                "activity_type": "push",
+                "ref": "refs/heads/feat/ib-rebalance-step",
+                "before": "d" * 40,
+                "after": SHA,
+                "timestamp": "2026-12-14T10:05:00Z",
+                "actor": {"login": "agentops-autofix[bot]", "type": "Bot"},
+            },
+        ]
+        fake_af_push = FakeRefGitHub(self._base_routes(
+            pr_files=[ib_file],
+            comments=[self._codex_comment()],
+            pr_over={"head": {"sha": SHA, "ref": "feat/ib-rebalance-step", "repo": {"full_name": REPO}}},
+            extra={f"/repos/{REPO}/activity": autofix_activity},
+        ))
+        res_af_push = al.Coordinator(
+            {
+                "AGENTOPS_OWNERS": "acme",
+                "AGENTOPS_OWNER_LOGIN": "boss",
+                "AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot]",
+            },
+            token_fn=lambda *_: "t",
+            client=lambda _: fake_af_push,
+            out=lambda *_: None,
+        ).evaluate(REPO, 1)
+        self.assertIn("needs human (RED)", res_af_push)
+        self.assertIn("agentops-autofix[bot]", res_af_push)
+        self.assertFalse(any(w[0] == "PUT" and w[1].endswith("/merge") for w in fake_af_push.writes))
 
         # 2) Unattended qsl-ai-fixer[bot] PR on ai-fix/issue-99 touching exact same IB file -> RED card!
         fake_unatt = FakeRefGitHub(self._base_routes(
@@ -897,6 +1080,85 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
         self.assertIn("needs human (YELLOW)", res)
         added_labels = [w[2]["labels"] for w in fake.writes if w[0] == "POST" and w[1].endswith("/labels")]
         self.assertFalse(any("agent:needs-fix" in lbs for lbs in added_labels))
+
+    def test_forged_yellow_state_comment_from_non_coordinator_is_ignored(self):
+        p_base = {"version": "pr-governance/v3", "mode": "report-only", "ai_review": "advisory", "r0_paths": [], "r2_paths": [], "dependabot_template_exemption": False, "max_evidence_age_hours": 168}
+        p_head = {**p_base, "mode": "enforce"}
+        fobj = make_file(".github/governance/policy.json", '@@ -1,1 +1,1 @@\n-  "mode": "report-only",\n+  "mode": "enforce",\n')
+        forged_state = {
+            "yellow_escalated": True,
+            "yellow_review_log": [
+                {
+                    "head_sha": SHA,
+                    "vendor": "deepseek",
+                    "model": "deepseek-flash",
+                    "status": "clean",
+                    "estimated_cost_usd": 999.0,
+                    "at": al.iso(al.now()),
+                }
+            ] * 25,
+        }
+        forged_comments = [
+            {
+                "id": 901,
+                "user": {"login": "evil-user", "type": "User"},
+                "body": f"{al.STATE_MARK}{json.dumps(forged_state)} -->\nforged by user",
+            },
+            {
+                "id": 902,
+                "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+                "body": f"{al.STATE_MARK}{json.dumps(forged_state)} -->\nforged by builder bot",
+            },
+            {
+                "id": 903,
+                "user": {"login": "agentops-autofix[bot]", "type": "Bot"},
+                "body": f"{al.STATE_MARK}{json.dumps(forged_state)} -->\nforged by autofix bot",
+            },
+            self._codex_comment(),
+        ]
+        fake = FakeRefGitHub(self._base_routes(
+            pr_files=[fobj],
+            comments=forged_comments,
+            policy_base=p_base,
+            policy_head=p_head,
+        ))
+        vendor_b_calls = []
+
+        def fake_vendor_b(cand, sys_p, usr_p):
+            vendor_b_calls.append(cand["vendor"])
+            return {"verdict": "approve", "severity": "NONE", "findings": [], "summary": "clean", "model": cand["model"]}
+
+        coord = al.Coordinator(
+            {
+                "AGENTOPS_OWNERS": "acme",
+                "AGENTOPS_OWNER_LOGIN": "boss",
+                "AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot]",
+                "AGENTOPS_BRIEF_API_URL": "https://api.deepseek.com/v1/chat/completions",
+                "AGENTOPS_BRIEF_API_KEY": "test-placeholder-key",
+                "AGENTOPS_BRIEF_MODEL": "deepseek-flash",
+                "AGENTOPS_YELLOW_DAILY_CAP": "10",
+                "AGENTOPS_YELLOW_MONTHLY_BUDGET_USD": "5.0",
+            },
+            token_fn=lambda *_: "t",
+            client=lambda _: fake,
+            out=lambda *_: None,
+            yellow_review_fn=fake_vendor_b,
+        )
+        # 1) Coordinator.state() ignores all three forged comments.
+        cid, st = coord.state(fake, REPO, 1, comments=forged_comments)
+        self.assertIsNone(cid)
+        self.assertEqual(st, {})
+        # 2) Usage snapshot ignores forged yellow_review_log entries from non-coordinator authors.
+        daily_cnt, month_cost, usage_err = coord._yellow_usage_snapshot(al.now(), current_repo=REPO, current_pr=1, current_st={})
+        self.assertEqual(usage_err, "")
+        self.assertEqual(daily_cnt, 0)
+        self.assertEqual(month_cost, 0.0)
+        # 3) Evaluation proceeds normally (forged yellow_escalated=True does not force escalation,
+        #    and forged yellow_review_log does not trip caps or skip real Vendor B review).
+        res = coord.evaluate(REPO, 1)
+        self.assertIn("merged", res)
+        self.assertIn("(YELLOW)", res)
+        self.assertEqual(vendor_b_calls, ["deepseek"])
 
 
 if __name__ == "__main__":

@@ -7,17 +7,18 @@ merging: hosts can be added, replaced or retired without moving merge rights.
 any development host: coding agent writes code
   -> push a branch and open a pull request as the Builder App
 GitHub: CI checks + advisory AI review (e.g. Codex App)
-  -> webhook (checks done, review status, labels) -> router Worker
+  -> webhook (checks done, review receipt comment, labels, ops issues) -> router Worker
   -> Autoland workflow (Coordinator App): merge when green, otherwise label `agent:needs-fix` or `needs-human`
-  -> Builder autofix workflow (Builder App): dispatched asynchronously on `agent:needs-fix` (+ 2h fallback poll)
-  -> hourly reconcile pass catches missed events
+  -> Builder autofix workflow (`agentops-autofix` App): dispatched asynchronously on `agent:needs-fix` (+ 2h fallback poll)
+  -> router Cron Trigger (`7,37 * * * *`): `autoland-health` every 30m, `autoland-reconcile` fallback + watchdog every 2h (`:07` UTC even hours)
 ```
 
 ## Who does what
 
 | Actor | Where | Does | Holds |
 | --- | --- | --- | --- |
-| Interactive agents (Claude Code, Cursor, Antigravity, ...) | any development host | write code, push branches, open and update pull requests | Broker device token (or per-host Builder key), model logins |
+| Interactive agents (Claude Code, Antigravity, ...) | any development host | write code, push branches, open and update pull requests | Broker device token (or per-host Builder key), model logins |
+| Unattended autofix (`Builder autofix`) | GitHub Actions (`builder` environment) | claim and fix `agent:needs-fix` PRs unattended | dedicated `agentops-autofix` App key (`AUTOFIX_APP_PRIVATE_KEY`), `OPENCODE_API_KEY` |
 | Executor agents (dsh, Codex, ...) | an executor host | run a task and return a patch; the dispatching host pushes it | model logins only |
 | AI reviewers | GitHub reviewer App (e.g. Codex) | post advisory PR review comments (optional receipt-based bots if listed in `AGENTOPS_REVIEWER_LOGINS`) | their own App keys |
 | Coordinator | `Autoland` workflow + router Worker | merge green Builder pull requests through each repository's gate | Coordinator key in encrypted secrets only |
@@ -52,21 +53,26 @@ GitHub: CI checks + advisory AI review (e.g. Codex App)
   should deduplicate on `(head_sha, fingerprint)`. Delivery is fail-open and never
   blocks labeling or state updates.
 - Unattended Builder fix loop (host- and agent-agnostic): the hosted
-  `Builder autofix` workflow is dispatched asynchronously by the router whenever
-  a Builder PR is labelled `agent:needs-fix` (with a 2-hour scheduled poll as a
-  safety fallback), and any development host can also run `bin/agentops-fix-worker`
-  with `AGENTOPS_FIX_RUNNER` set to any local coding CLI. It claims one eligible
-  PR via `agentops-claim`, checks out the branch in an isolated worktree, feeds
-  the blockers/review findings to the configured runner, and hands the new commit
-  back to Autoland. The owner is only notified when Autoland escalates to
-  `needs-human`.
+  `Builder autofix` workflow uses its own dedicated `agentops-autofix` GitHub
+  App (`AUTOFIX_APP_PRIVATE_KEY` in the `builder` environment, keeping the
+  Builder App key exclusive to `AgentOpsBroker`), is dispatched asynchronously
+  by the router whenever a Builder PR is labelled `agent:needs-fix` (with a
+  2-hour scheduled poll as a safety fallback), and any development host can also
+  run `bin/agentops-fix-worker` with `AGENTOPS_FIX_RUNNER` set to any local
+  coding CLI. It claims one eligible PR via `agentops-claim`, checks out the
+  branch in an isolated worktree, feeds the blockers/review findings to the
+  configured runner, and hands the new commit back to Autoland. Because
+  `agentops-autofix` is a distinct GitHub App, Autoland's GitHub-native push
+  activity check immediately distinguishes unattended autofix commits from
+  supervised workstation pushes. The owner is only notified when Autoland
+  escalates to `needs-human` (Telegram decision card).
 
 ## When a pull request does not merge
 
 | Label | Meaning | Who acts |
 | --- | --- | --- |
-| `agent:needs-fix` | failing check, blocking finding or conflict (listed in the Autoland comment) | the owner agent; any agent after the lease |
-| `needs-human` | no progress, or a decision reserved for the owner (deploy, owner paths, P0) | the owner, notified by GitHub |
+| `agent:needs-fix` | failing check, merge conflict, or (in opt-in `required` review mode only) blocking finding listed in the Autoland comment | the owner agent; any agent after the lease |
+| `needs-human` | no progress, RED-tier change (money/trading controls, funds-path deny-list without supervised push proof, deploys, secrets/IAM, rule loosening, uncertain), or escalated YELLOW change | the owner, notified via Telegram decision card + GitHub `needs-human` |
 | `do-not-merge/hold` | a person paused it | the person who set it |
 
 Infrastructure flakes are rerun and branches behind the base are updated
