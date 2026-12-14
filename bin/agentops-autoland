@@ -978,7 +978,7 @@ class Coordinator:
             return False
         return login in self.reviewers  # empty list: no review is trusted
 
-    def waiting(self, gh, repo, n, labels, cid, st, pol, what):
+    def waiting(self, gh, repo, n, labels, cid, st, pol, what, *, force_save: bool = False):
         """Waiting is fine, but not forever: past stuck.max_hours it becomes needs-human."""
         sha = st.get("_head", "")
         if st.get("waiting_head") != sha:
@@ -989,6 +989,8 @@ class Coordinator:
         limit = timedelta(hours=float(pol["stuck"].get("max_hours", 72)))
         if now() - parse_iso(st["waiting_since"]) > limit:
             return self.escalate(gh, repo, n, labels, cid, st, f"waiting too long: {what}")
+        if force_save:
+            self.save_state(gh, repo, n, cid, st, f"waiting: {what}")
         self.say(repo, n, f"waiting: {what}")
         return "wait"
 
@@ -2514,11 +2516,11 @@ class Coordinator:
                         f"failed to update Dependabot branch {upd_fails[sha]} times ({detail})",
                         context=ctx,
                     )
-                self.save_state(
-                    gh, repo, n, cid, st,
+                return self.waiting(
+                    gh, repo, n, labels, cid, st, pol,
                     f"Dependabot branch update failed ({detail}; attempt {upd_fails[sha]}/3)",
+                    force_save=True,
                 )
-                return self.waiting(gh, repo, n, labels, cid, st, pol, f"Dependabot branch update failed ({detail})")
 
         status, data = self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": "@dependabot rebase"})
         if status < 300:
@@ -2532,11 +2534,11 @@ class Coordinator:
         fails[sha] = fails.get(sha, 0) + 1
         if fails[sha] >= 3:
             return self.escalate(gh, repo, n, labels, cid, st, f"failed to request Dependabot rebase {fails[sha]} times ({detail})", context=ctx)
-        self.save_state(
-            gh, repo, n, cid, st,
+        return self.waiting(
+            gh, repo, n, labels, cid, st, pol,
             f"Dependabot rebase comment failed ({detail}; attempt {fails[sha]}/3)",
+            force_save=True,
         )
-        return self.waiting(gh, repo, n, labels, cid, st, pol, f"Dependabot rebase comment failed ({detail})")
 
     def gate_merge(self, gh, repo, n, pr, labels, cid, st, pol, context=None):
         code, err = load_private_gate(

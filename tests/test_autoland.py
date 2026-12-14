@@ -1152,12 +1152,9 @@ class AutolandTests(unittest.TestCase):
         #     and rebase_failures is persisted until 3 failures escalate.
         r_422_fail = routes(
             dep_pr, [ok_run], [risk_ok], comments=[],
-            extra={
-                ("status", "PUT", f"/repos/{REPO}/pulls/1/update-branch"): 422,
-                ("status", "POST", f"/repos/{REPO}/issues/1/comments"): 503,
-            },
+            extra={("status", "PUT", f"/repos/{REPO}/pulls/1/update-branch"): 422},
         )
-        # Keep state comment POST working while only @dependabot rebase POST returns 503.
+        # Simulate only the @dependabot rebase comment POST returning 503 while state comment writes succeed.
         fake_retry = Fake(r_422_fail)
         orig_call = fake_retry.call
 
@@ -1174,10 +1171,12 @@ class AutolandTests(unittest.TestCase):
         )
         res_422_1 = coord_retry.evaluate(REPO, 1)
         self.assertEqual(res_422_1, "wait")
-        st_body_1 = next(
+        st_writes_1 = [
             w[2]["body"] for w in fake_retry.writes
             if w[0] == "POST" and w[1].endswith("/comments") and "agentops-state" in (w[2] or {}).get("body", "")
-        )
+        ]
+        self.assertEqual(len(st_writes_1), 1, "expected single state comment write on failure")
+        st_body_1 = st_writes_1[0]
         st_1 = json.loads(st_body_1[len(al.STATE_MARK):st_body_1.index(" -->")])
         self.assertNotIn("dependabot_update_head", st_1)
         self.assertEqual(st_1.get("dependabot_conflict_head"), SHA)
