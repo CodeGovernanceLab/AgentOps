@@ -15,6 +15,7 @@ as signals.
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
 from typing import Any
@@ -230,12 +231,38 @@ def _norm_login_key(login: str) -> str:
     return s[:-5] if s.endswith("[bot]") else s
 
 
+def _parse_iso_utc(raw: Any) -> dt.datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def _claim_head_matches(claim_head: Any, pr_head_sha: str) -> bool:
+    if not isinstance(claim_head, str) or not isinstance(pr_head_sha, str):
+        return False
+    ch = claim_head.strip().lower()
+    ph = pr_head_sha.strip().lower()
+    if len(ch) < 7 or not re.fullmatch(r"[0-9a-f]{7,40}", ch):
+        return False
+    if len(ph) < 7 or not re.fullmatch(r"[0-9a-f]{7,40}", ph):
+        return False
+    return ph.startswith(ch) or ch.startswith(ph)
+
+
 def detect_unattended_agent(
     pr: dict | None,
     comments: list[dict] | None = None,
     *,
     builder_login: str = "cgl-agent-builder",
     pol: dict | None = None,
+    now_dt: dt.datetime | None = None,
+    pr_commits: list[dict] | None = None,
 ) -> tuple[bool, list[str]]:
     """Detect unattended AI PRs/edits using governance-native GitHub signals only.
 
@@ -244,11 +271,13 @@ def detect_unattended_agent(
       1. Author identity: GitHub App bot login (e.g. `qsl-ai-fixer[bot]`).
       2. Head branch prefix: `ai-fix/`, `autofix/`, `builder-autofix/`, `chore/weekly-cleanup-`.
       3. PR labels: `ai-fix`, `builder-autofix`, `unattended-ai`, `batch-hygiene`.
-      4. Builder-bot-authored `<!-- agentops-claim {"agent": "actions-autofix@github", ...} -->`
-         comment showing `builder-autofix` claimed and edited the PR unattended.
+      4. Active (non-expired, current-head) builder-bot-authored `agentops-claim`
+         comment showing `builder-autofix` holds an active lease on this head.
+      5. Commit authorship/committer identity matching an unattended autofix App.
     """
     pr = pr if isinstance(pr, dict) else {}
     pol = pol if isinstance(pol, dict) else {}
+    ref_now = (now_dt or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
     signals: list[str] = []
 
     authors = {
@@ -277,7 +306,9 @@ def detect_unattended_agent(
     if user.get("type") == "Bot" and _norm_login_key(login) in authors:
         signals.append(f"author:{login}")
 
-    head_ref = str((pr.get("head") or {}).get("ref") or "").strip()
+    head_info = pr.get("head") or {}
+    head_ref = str(head_info.get("ref") or "").strip()
+    head_sha = str(head_info.get("sha") or "").strip()
     low_ref = head_ref.lower()
     for prefix in branch_prefixes:
         if low_ref.startswith(prefix):
@@ -290,6 +321,19 @@ def detect_unattended_agent(
             sig = f"label:{name}"
             if sig not in signals:
                 signals.append(sig)
+
+    for commit in pr_commits or []:
+        if not isinstance(commit, dict):
+            continue
+        for actor_key in ("author", "committer"):
+            actor = commit.get(actor_key)
+            if not isinstance(actor, dict):
+                continue
+            clogin = str(actor.get("login") or "").strip()
+            if clogin and _norm_login_key(clogin) in authors:
+                sig = f"commit:{clogin}"
+                if sig not in signals:
+                    signals.append(sig)
 
     builder_key = _norm_login_key(builder_login)
     for c in comments or []:
@@ -305,11 +349,20 @@ def detect_unattended_agent(
             payload = json.loads(body[len(_CLAIM_MARK):body.index(" -->")])
         except ValueError:
             continue
-        agent = str((payload or {}).get("agent") or "").strip()
-        if agent and any(agent.lower().startswith(p) for p in claim_prefixes):
-            sig = f"claim:{agent}"
-            if sig not in signals:
-                signals.append(sig)
+        if not isinstance(payload, dict):
+            continue
+        agent = str(payload.get("agent") or "").strip()
+        if not (agent and any(agent.lower().startswith(p) for p in claim_prefixes)):
+            continue
+        # Ignore stale claims for older heads or expired leases (e.g. QPK #911).
+        if not _claim_head_matches(payload.get("head"), head_sha):
+            continue
+        until_dt = _parse_iso_utc(payload.get("until"))
+        if until_dt is None or until_dt <= ref_now:
+            continue
+        sig = f"claim:{agent}"
+        if sig not in signals:
+            signals.append(sig)
 
     return bool(signals), signals
 
@@ -1002,6 +1055,8 @@ def classify_pr_tier(
     head_contents: dict[str, str | None] | None = None,
     verify_sha_targets_fn=None,
     allowlisted_gate_sync_ok: bool = False,
+    now_dt: dt.datetime | None = None,
+    pr_commits: list[dict] | None = None,
 ) -> dict:
     """Classify a PR into RED / YELLOW / GREEN from governance-native paths and diffs.
 
@@ -1012,7 +1067,7 @@ def classify_pr_tier(
     statuses = statuses or {}
     trusted_actions = tuple(pol.get("trusted_actions") or DEFAULT_TRUSTED_ACTIONS)
     is_unattended, unattended_signals = detect_unattended_agent(
-        pr, comments=comments, builder_login=builder_login, pol=pol
+        pr, comments=comments, builder_login=builder_login, pol=pol, now_dt=now_dt, pr_commits=pr_commits
     )
 
     tier = TIER_GREEN

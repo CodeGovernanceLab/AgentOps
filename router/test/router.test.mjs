@@ -642,3 +642,30 @@ test("Telegram two-step approval: enforces secret, owner ID, HMAC, TTL, and head
   assert.deepEqual(ghCalls[1], ["PATCH", "/repos/o/r/pulls/42", { state: "closed" }]);
   assert.match(tgCalls.find(([m]) => m === "editMessageText")[1].text, /已关闭 o\/r#42/);
 });
+
+test("pull_request labeled owner-approved dispatches Autoland even for non-builder PR authors", () => {
+  const payload = {
+    action: "labeled",
+    label: { name: "owner-approved" },
+    repository: { full_name: "CodeGovernanceLab/PrGovernance" },
+    pull_request: { number: 116, draft: false, user: { login: "external-human" } },
+  };
+  assert.deepEqual(
+    targets("pull_request", payload, "agentops-builder[bot]", "CodeGovernanceLab"),
+    [{ repo: "CodeGovernanceLab/PrGovernance", ref: "116" }],
+  );
+  const draftPayload = { ...payload, pull_request: { ...payload.pull_request, draft: true } };
+  assert.deepEqual(targets("pull_request", draftPayload, "agentops-builder[bot]", "CodeGovernanceLab"), []);
+  assert.equal(
+    telegramAlert(
+      "workflow_run",
+      {
+        action: "completed",
+        repository: { full_name: "CodeGovernanceLab/AgentOps" },
+        workflow_run: { name: "Production Deploy", event: "dynamic", conclusion: "failure", head_branch: "main" },
+      },
+      "CodeGovernanceLab",
+    ),
+    null,
+  );
+});

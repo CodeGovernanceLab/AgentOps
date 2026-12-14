@@ -19,11 +19,12 @@ const TELEGRAM_API = "https://api.telegram.org";
 const UA = "agentops-router";
 const enc = new TextEncoder();
 const NEEDS_FIX_LABEL = "agent:needs-fix";
+const OWNER_APPROVED_LABEL = "owner-approved";
 const OPS_LABEL_RE = /^agentops:(?:run|disable|enable)(?:\/[\w.-]+\.ya?ml)?$/;
 const DISPATCH_STATUS_CONTEXTS = new Set(["risk-gate", "ai-review", "clearing-label"]);
 const DISPATCH_SUITE_CONCLUSIONS = new Set(["success", "failure", "cancelled", "timed_out"]);
 const ALERT_WORKFLOW_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure"]);
-const IGNORED_ALERT_WORKFLOW_EVENTS = new Set(["pull_request", "pull_request_target"]);
+const IGNORED_ALERT_WORKFLOW_EVENTS = new Set(["pull_request", "pull_request_target", "dynamic"]);
 // Background best-effort workers and routine hygiene runs never page the owner directly;
 // unresolved PRs escalate through Autoland's Owner Decision Card instead.
 const IGNORED_ALERT_WORKFLOW_NAMES = new Set([
@@ -72,11 +73,14 @@ export function targets(event, p, builderLogin, allowedOwners = "", reviewerLogi
   const reviewers = String(reviewerLogins || "").split(/[\s,]+/).filter(Boolean);
   const fromBuilder = (pr) => authors.includes(pr?.user?.login);
   switch (event) {
-    case "pull_request":
+    case "pull_request": {
       if (!["opened", "reopened", "ready_for_review", "labeled", "unlabeled"].includes(p.action)) return [];
       if (p.action === "labeled" && p.label?.name === NEEDS_FIX_LABEL) return [];
-      if (p.pull_request?.draft || !fromBuilder(p.pull_request)) return [];
+      if (p.pull_request?.draft) return [];
+      const ownerApprovedLabel = p.action === "labeled" && p.label?.name === OWNER_APPROVED_LABEL;
+      if (!ownerApprovedLabel && !fromBuilder(p.pull_request)) return [];
       return [{ repo, ref: String(p.pull_request.number) }];
+    }
     case "pull_request_review":
       if (p.action !== "submitted" || !fromBuilder(p.pull_request)) return [];
       return [{ repo, ref: String(p.pull_request.number) }];
