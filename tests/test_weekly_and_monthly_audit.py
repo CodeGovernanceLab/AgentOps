@@ -129,6 +129,16 @@ class WeeklyReportTests(unittest.TestCase):
         self.assertIn("汇总RED 1", tg_zh)
         self.assertIn("YELLOW升级 1", tg_zh)
 
+        # Ordinary workflow edits mentioning "beyond trusted SHA/version pin bumps" classify as workflow_edit, not pin_bump.
+        self.assertEqual(
+            weekly.classify_card_reason("modifies workflow `.github/workflows/ci.yml` beyond trusted SHA/version pin bumps (non-uses line modified)"),
+            "workflow_edit",
+        )
+        self.assertEqual(
+            weekly.classify_card_reason("SHA-only pin bump of trusted action(s) in `.github/workflows/risk-gate.yml`"),
+            "pin_bump",
+        )
+
 
 class MonthlyAuditTests(unittest.TestCase):
     def test_stratified_deterministic_sampling_prioritizes_yellow(self):

@@ -22,12 +22,27 @@ CARD_HEAD_RE = re.compile(r"^@\S+ needs a human: (.+?)\.?\s*$", re.M)
 CARD_TIER_RE = re.compile(r"^- \*\*Notification tier\*\*:\s*([A-Za-z]+)", re.M)
 
 REASON_CLASSIFIERS = (
-    ("pin_bump", re.compile(r"pin\b|PrGovernance|SHA\b|version bump", re.I)),
     ("money_trading", re.compile(r"live switch|trading|funds-path|approval/frozen|unattended AI|money|limits?", re.I)),
     ("production_deploy", re.compile(r"\bdeploy|production|release\b", re.I)),
     ("secrets_iam", re.compile(r"secret|iam\b|oidc|auth", re.I)),
     ("rule_loosening", re.compile(r"loosen|bypass|deletes or renames|skip directive", re.I)),
     ("yellow_review", re.compile(r"\bYELLOW\b|cross-vendor|disagreed|cap reached|budget ceiling", re.I)),
+    (
+        "workflow_edit",
+        re.compile(
+            r"beyond trusted SHA/version pin bumps|mixes workflow pin/version bump|"
+            r"adds (?:privileged |unprivileged )?workflow|modifies workflow\b",
+            re.I,
+        ),
+    ),
+    (
+        "pin_bump",
+        re.compile(
+            r"SHA-only pin bump|workflow version bump|pins untrusted action|"
+            r"SHA pin verification failed|pin provenance failed|PrGovernance.*pin",
+            re.I,
+        ),
+    ),
     ("workflow_edit", re.compile(r"workflow|\.github/workflows", re.I)),
     ("governance_config", re.compile(r"governance|policy|CODEOWNERS|owner path|coordinator|risk-gate", re.I)),
     ("dependabot", re.compile(r"Dependabot", re.I)),
