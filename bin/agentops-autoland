@@ -21,6 +21,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -30,6 +31,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+TELEGRAM_API = "https://api.telegram.org"
+DEFAULT_MERGEABLE_RETRY_DELAYS = (5.0, 10.0, 15.0)
 STATE_MARK = "<!-- agentops-state "
 HOLD, NEEDS_FIX, NEEDS_HUMAN, CLEAR, OWNER_OK = (
     "do-not-merge/hold", "agent:needs-fix", "needs-human", "agent-approved", "owner-approved")
@@ -322,15 +325,58 @@ def mint(role: str, owner: str) -> str | None:
     return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else None
 
 
+def parse_retry_delays(raw: str | None, default: tuple[float, ...] = DEFAULT_MERGEABLE_RETRY_DELAYS) -> tuple[float, ...]:
+    if raw is None:
+        return default
+    text = str(raw).strip()
+    if not text or text == "0":
+        return ()
+    out = []
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            val = float(part)
+        except ValueError:
+            return default
+        if val < 0:
+            return default
+        out.append(val)
+    return tuple(out)
+
+
+def send_telegram_alert(token: str, chat_id: str, text: str) -> bool:
+    if not token or not chat_id or not text:
+        return False
+    req = urllib.request.Request(
+        f"{TELEGRAM_API}/bot{token}/sendMessage",
+        data=json.dumps({"chat_id": chat_id, "text": text, "disable_web_page_preview": True}).encode("utf-8"),
+        method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": "agentops-autoland/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return 200 <= resp.status < 300
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False
+
+
 class Coordinator:
-    def __init__(self, cfg: dict, token_fn=mint, client=GitHub, dry=False, out=print, callback_fn=None, brief_fn=None):
+    def __init__(self, cfg: dict, token_fn=mint, client=GitHub, dry=False, out=print,
+                 callback_fn=None, brief_fn=None, sleep_fn=time.sleep, notify_fn=None):
         self.cfg, self.token_fn, self.client, self.dry, self.out = cfg, token_fn, client, dry, out
         self.callback_fn = callback_fn
         self.brief_fn = brief_fn
+        self._sleep = sleep_fn
+        self.notify_fn = notify_fn
         self.brief_api_url = (cfg.get("AGENTOPS_BRIEF_API_URL") or "").strip()
         self.brief_api_key = (cfg.get("AGENTOPS_BRIEF_API_KEY") or "").strip()
         self.brief_model = (cfg.get("AGENTOPS_BRIEF_MODEL") or "deepseek-flash").strip()
         self.telegram_locale = (cfg.get("AGENTOPS_TELEGRAM_LOCALE") or "en").strip().lower()
+        self.telegram_token = (cfg.get("AGENTOPS_TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+        self.telegram_chat_id = (cfg.get("AGENTOPS_TELEGRAM_CHAT_ID") or os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
+        self.mergeable_retry_delays = parse_retry_delays(cfg.get("AGENTOPS_MERGEABLE_RETRY_DELAYS"))
         self.fix_callback_url = (cfg.get("AGENTOPS_FIX_CALLBACK_URL") or "").strip()
         self.fix_callback_secret = (cfg.get("AGENTOPS_FIX_CALLBACK_SECRET") or "").strip()
         try:
@@ -816,8 +862,23 @@ class Coordinator:
             if name.startswith(RUN_LABEL):
                 self.agent_run(gh, repo, n, pr, labels, pol, name)
         sha, ms = pr["head"]["sha"], pr.get("mergeable_state", "unknown")
+        if ms == "unknown" and self.mergeable_retry_delays:
+            for delay in self.mergeable_retry_delays:
+                if delay > 0:
+                    self._sleep(delay)
+                refreshed = gh.get(f"/repos/{repo}/pulls/{n}")
+                if not refreshed or refreshed.get("state") != "open" or refreshed.get("draft"):
+                    return "skip"
+                pr = refreshed
+                labels = {lb["name"] for lb in pr.get("labels", [])}
+                if HOLD in labels:
+                    return "hold"
+                sha, ms = pr["head"]["sha"], pr.get("mergeable_state", "unknown")
+                if ms != "unknown":
+                    break
         advisory = pol["ai_review"] == "advisory"
         if ms == "unknown" and not advisory:
+            self.say(repo, n, "waiting: mergeability unknown")
             return "wait"
         comments = gh.pages(f"/repos/{repo}/issues/{n}/comments")
         cid, st = self.state(gh, repo, n, comments=comments)
@@ -840,6 +901,7 @@ class Coordinator:
                 labels.discard(NEEDS_FIX)
             if first:
                 self.save_state(gh, repo, n, cid, st, "waiting for mergeability")
+            self.say(repo, n, "waiting: mergeability unknown")
             return "wait"
 
         runs, statuses = self.checks(gh, repo, sha)
@@ -1083,12 +1145,43 @@ class Coordinator:
                 ok = status < 300
                 done = done and ok
                 lines.append(f"- `{action} {wf}` on `{branch}`: {'done' if ok else f'failed ({status})'}")
+                if action == "disable" and ok:
+                    self._notify_ops_disable(repo, n, wf, issue)
         if not lines:
             return "skip"
         self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": "Autoland:\n" + "\n".join(lines)})
         if done:
             self.act(gh, "PATCH", f"/repos/{repo}/issues/{n}", {"state": "closed", "state_reason": "completed"})
         return self.say(repo, n, "ops request: " + "; ".join(line[2:] for line in lines))
+
+    def _notify_ops_disable(self, repo: str, n: int, wf: str, issue: dict) -> bool:
+        if self.dry:
+            return False
+        actor = (issue.get("user") or {}).get("login") or "unknown"
+        url = issue.get("html_url") or f"https://github.com/{repo}/issues/{n}"
+        zh = self.telegram_locale.startswith("zh")
+        text = (
+            f"⚠️ [AgentOps] 监控/定时 Workflow 已被禁用\n"
+            f"- 仓库: {repo}\n"
+            f"- Workflow: {wf}\n"
+            f"- 触发方: {actor} (#{n})\n"
+            f"- 详情: {url}"
+            if zh else
+            f"⚠️ [AgentOps] Workflow disabled via ops_toggle\n"
+            f"- Repo: {repo}\n"
+            f"- Workflow: {wf}\n"
+            f"- Requested by: {actor} (#{n})\n"
+            f"- Issue: {url}"
+        )
+        if self.notify_fn is not None:
+            return bool(self.notify_fn(text))
+        if not self.telegram_token or not self.telegram_chat_id:
+            self.out(f"warning: {repo}#{n}: telegram disable alert skipped (missing credentials)")
+            return False
+        ok = send_telegram_alert(self.telegram_token, self.telegram_chat_id, text)
+        if not ok:
+            self.out(f"warning: {repo}#{n}: telegram disable alert failed")
+        return ok
 
     def has_coordinator_merge_pollution(self, commits) -> bool:
         """True when a Dependabot PR has coordinator/branch-update merge commits mixed in."""
@@ -1927,6 +2020,20 @@ class Coordinator:
     def targeted(self, repo: str, ref: str):
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
             raise SystemExit("invalid repo")
+        ops_m = re.fullmatch(r"ops:(\d+)", ref)
+        if ops_m:
+            gh = self.api(repo.split("/")[0]) if self.owned(repo) else None
+            if not gh:
+                return []
+            issue_num = int(ops_m.group(1))
+            try:
+                issue = gh.get(f"/repos/{repo}/issues/{issue_num}")
+            except (ApiError, urllib.error.URLError, TimeoutError) as err:
+                self.out(f"{repo}#{issue_num}: GitHub API error ({err}); skipping ops dispatch")
+                return []
+            if not issue:
+                return []
+            return [self.ops_request(repo, issue)]
         if re.fullmatch(r"\d+", ref):
             return [self.evaluate(repo, int(ref))]
         if not re.fullmatch(r"[0-9a-f]{40}", ref):
