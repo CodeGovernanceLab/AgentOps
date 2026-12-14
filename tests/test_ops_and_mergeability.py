@@ -1,0 +1,213 @@
+"""Unit tests for targeted ops dispatch, disable Telegram alerts, and mergeable_state retry."""
+
+from __future__ import annotations
+
+import base64
+import importlib.machinery
+import importlib.util
+import json
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LOADER = importlib.machinery.SourceFileLoader("agentops_autoland_ops", str(ROOT / "bin/agentops-autoland"))
+SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
+al = importlib.util.module_from_spec(SPEC)
+LOADER.exec_module(al)
+
+REPO = "acme/app"
+SHA = "a" * 40
+
+
+def b64json(obj: dict) -> dict:
+    return {"content": base64.b64encode(json.dumps(obj).encode()).decode()}
+
+
+class FakeGitHub:
+    def __init__(self, routes: dict):
+        self.routes = dict(routes)
+        self.writes = []
+
+    def get(self, path: str):
+        val = self.routes.get(path)
+        if callable(val):
+            return val()
+        return val
+
+    def pages(self, path: str, key=None):
+        val = self.get(path)
+        if val is None:
+            return []
+        return val.get(key, []) if key else val
+
+    def call(self, method: str, path: str, body=None):
+        self.writes.append((method, path, body))
+        return self.routes.get((method, path), 200), {}
+
+
+class OpsAndMergeabilityTests(unittest.TestCase):
+    def test_targeted_ops_issue_dispatches_and_notifies_only_on_disable(self):
+        def run_ops(label: str, wf: str, *, disable_status: int = 204, dry: bool = False):
+            issue = {
+                "number": 42,
+                "state": "open",
+                "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+                "labels": [{"name": label}],
+                "body": f"agentops-workflow: {wf}\n",
+                "html_url": f"https://github.com/{REPO}/issues/42",
+            }
+            pol = {"ops_dispatch": ["guard.yml"], "ops_toggle": ["heartbeat.yml"]}
+            fake = FakeGitHub({
+                f"/repos/{REPO}": {"default_branch": "main"},
+                f"/repos/{REPO}/issues/42": issue,
+                f"/repos/{REPO}/contents/.github/governance/autoland.json?ref=main": b64json(pol),
+            })
+            ci = FakeGitHub({
+                ("PUT", f"/repos/{REPO}/actions/workflows/{wf}/disable"): disable_status,
+                ("PUT", f"/repos/{REPO}/actions/workflows/{wf}/enable"): 204,
+                ("POST", f"/repos/{REPO}/actions/workflows/{wf}/dispatches"): 204,
+            })
+            alerts: list[str] = []
+            coord = al.Coordinator(
+                {"AGENTOPS_OWNERS": "acme", "AGENTOPS_TELEGRAM_LOCALE": "zh"},
+                token_fn=lambda role, _o: role,
+                client=lambda tok: {"coordinator": fake, "ci": ci}[tok],
+                dry=dry,
+                out=lambda *_: None,
+                notify_fn=lambda text: alerts.append(text) or True,
+            )
+            res = coord.targeted(REPO, "ops:42")
+            return res, ci.writes, alerts
+
+        res, ci_writes, alerts = run_ops("agentops:disable", "heartbeat.yml")
+        self.assertEqual(len(res), 1)
+        self.assertIn("disable heartbeat.yml", res[0])
+        self.assertIn(("PUT", f"/repos/{REPO}/actions/workflows/heartbeat.yml/disable", None), ci_writes)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("heartbeat.yml", alerts[0])
+        self.assertIn(REPO, alerts[0])
+
+        # Enable and run must NOT trigger disable alert.
+        _, _, alerts_enable = run_ops("agentops:enable", "heartbeat.yml")
+        self.assertEqual(alerts_enable, [])
+        _, _, alerts_run = run_ops("agentops:run", "guard.yml")
+        self.assertEqual(alerts_run, [])
+
+        # Failed disable or dry-run must NOT trigger disable alert.
+        _, _, alerts_fail = run_ops("agentops:disable", "heartbeat.yml", disable_status=500)
+        self.assertEqual(alerts_fail, [])
+        _, _, alerts_dry = run_ops("agentops:disable", "heartbeat.yml", dry=True)
+        self.assertEqual(alerts_dry, [])
+
+    def test_mergeable_state_unknown_retries_until_resolved(self):
+        pr_states = [
+            {
+                "state": "open", "draft": False,
+                "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+                "labels": [], "base": {"ref": "main", "repo": {"default_branch": "main"}},
+                "mergeable_state": "unknown",
+                "head": {"sha": SHA, "ref": "feat/x", "repo": {"full_name": REPO}},
+            },
+            {
+                "state": "open", "draft": False,
+                "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+                "labels": [], "base": {"ref": "main", "repo": {"default_branch": "main"}},
+                "mergeable_state": "clean",
+                "head": {"sha": SHA, "ref": "feat/x", "repo": {"full_name": REPO}},
+            },
+        ]
+        calls = {"pr": 0}
+
+        def next_pr():
+            idx = min(calls["pr"], len(pr_states) - 1)
+            calls["pr"] += 1
+            return pr_states[idx]
+
+        fake = FakeGitHub({
+            f"/repos/{REPO}/pulls/7": next_pr,
+            f"/repos/{REPO}/contents/.github/governance/autoland.json?ref=main": b64json({"ai_review_wait_minutes": 0}),
+            f"/repos/{REPO}/issues/7/comments": [],
+            f"/repos/{REPO}/commits/{SHA}/check-runs": {"check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]},
+            f"/repos/{REPO}/commits/{SHA}/statuses": [{"context": "risk-gate", "state": "success", "description": "R1: cleared"}],
+            f"/repos/{REPO}/pulls/7/commits": [{"sha": SHA, "author": {"login": "cgl-agent-builder[bot]"}, "commit": {"message": "feat: x"}}],
+            f"/repos/{REPO}/pulls/7/files": [{"filename": "app.py"}],
+            f"/repos/{REPO}/pulls/7/reviews": [],
+            ("PUT", f"/repos/{REPO}/pulls/7/merge"): 200,
+        })
+        sleeps: list[float] = []
+        coord = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_MERGEABLE_RETRY_DELAYS": "1,2"},
+            token_fn=lambda role, _o: role,
+            client=lambda _tok: fake,
+            out=lambda *_: None,
+            sleep_fn=lambda d: sleeps.append(d),
+        )
+        res = coord.evaluate(REPO, 7)
+        self.assertTrue(res.startswith("merged"), res)
+        self.assertEqual(sleeps, [1.0])
+        self.assertEqual(calls["pr"], 2)
+
+    def test_mergeable_state_unknown_exhausted_logs_and_waits(self):
+        pr_unknown = {
+            "state": "open", "draft": False,
+            "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+            "labels": [], "base": {"ref": "main", "repo": {"default_branch": "main"}},
+            "mergeable_state": "unknown",
+            "head": {"sha": SHA, "ref": "feat/x", "repo": {"full_name": REPO}},
+        }
+        fake = FakeGitHub({
+            f"/repos/{REPO}/pulls/8": pr_unknown,
+            f"/repos/{REPO}/issues/8/comments": [],
+        })
+        sleeps: list[float] = []
+        logs: list[str] = []
+        coord = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_MERGEABLE_RETRY_DELAYS": "1,2"},
+            token_fn=lambda role, _o: role,
+            client=lambda _tok: fake,
+            out=lambda msg: logs.append(msg),
+            sleep_fn=lambda d: sleeps.append(d),
+        )
+        res = coord.evaluate(REPO, 8)
+        self.assertEqual(res, "wait")
+        self.assertEqual(sleeps, [1.0, 2.0])
+        self.assertTrue(any("mergeability unknown" in line for line in logs), logs)
+
+    def test_mergeable_state_retry_skips_when_base_retargeted(self):
+        pr_states = [
+            {
+                "state": "open", "draft": False,
+                "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+                "labels": [], "base": {"ref": "main", "repo": {"default_branch": "main"}},
+                "mergeable_state": "unknown",
+                "head": {"sha": SHA, "ref": "feat/x", "repo": {"full_name": REPO}},
+            },
+            {
+                "state": "open", "draft": False,
+                "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+                "labels": [], "base": {"ref": "release", "repo": {"default_branch": "main"}},
+                "mergeable_state": "clean",
+                "head": {"sha": SHA, "ref": "feat/x", "repo": {"full_name": REPO}},
+            },
+        ]
+        calls = {"pr": 0}
+
+        def next_pr():
+            idx = min(calls["pr"], len(pr_states) - 1)
+            calls["pr"] += 1
+            return pr_states[idx]
+
+        fake = FakeGitHub({f"/repos/{REPO}/pulls/9": next_pr})
+        coord = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_MERGEABLE_RETRY_DELAYS": "1"},
+            token_fn=lambda role, _o: role,
+            client=lambda _tok: fake,
+            out=lambda *_: None,
+            sleep_fn=lambda _d: None,
+        )
+        self.assertEqual(coord.evaluate(REPO, 9), "skip")
+        self.assertEqual(fake.writes, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

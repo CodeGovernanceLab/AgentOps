@@ -14,7 +14,7 @@ on:
         required: false
         type: string
       ref:
-        description: "PR number or head commit sha"
+        description: "PR number, ops:<issue>, or head commit sha"
         required: false
         type: string
 
@@ -82,6 +82,8 @@ jobs:
           AGENTOPS_FIX_CALLBACK_URL: ${{ secrets.AGENTOPS_FIX_CALLBACK_URL }}
           AGENTOPS_FIX_CALLBACK_SECRET: ${{ secrets.AGENTOPS_FIX_CALLBACK_SECRET }}
           AGENTOPS_BRIEF_API_KEY: ${{ secrets.AGENTOPS_BRIEF_API_KEY }}
+          AGENTOPS_TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          AGENTOPS_TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           set -euo pipefail
           echo "### Autoland" >> "$GITHUB_STEP_SUMMARY"
