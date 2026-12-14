@@ -388,13 +388,24 @@ class Coordinator:
     def policy(self, gh, repo, branch):
         owner = repo.split("/")[0]
         merged = json.loads(json.dumps(DEFAULTS))
-        layers = [self.file_json(gh, f"{owner}/.github", "governance/autoland.json", "HEAD") or {}]
+        org_autoland = (
+            self.file_json(gh, f"{owner}/.github", ".github/governance/autoland.json", "HEAD")
+            or self.file_json(gh, f"{owner}/.github", "governance/autoland.json", "HEAD")
+            or {}
+        )
+        layers = [org_autoland]
         private_policy = self.file_json(gh, repo, "governance/policy.json", branch)
         public_policy = self.file_json(gh, repo, ".github/governance/policy.json", branch)
         repo_policy = (private_policy or public_policy) or {}
         if isinstance(repo_policy.get("blocking_severity"), str) and repo_policy["blocking_severity"].upper() in SEVERITY:
             layers.append({"blocking_severity": repo_policy["blocking_severity"].upper()})
         layers.append(repo_policy.get("autoland", {}))
+        repo_autoland = (
+            self.file_json(gh, repo, "governance/autoland.json", branch)
+            if private_policy is not None
+            else self.file_json(gh, repo, ".github/governance/autoland.json", branch)
+        ) or {}
+        layers.append(repo_autoland)
         layers.append(self.overrides.get(repo.lower(), {}))
         for i, layer in enumerate(layers):
             for k, v in (layer or {}).items():
