@@ -183,7 +183,12 @@ def parse_decision_cards(
     return cards
 
 
-def summarize_decision_cards(cards: list[dict]) -> dict:
+def summarize_decision_cards(
+    cards: list[dict],
+    *,
+    incomplete: bool = False,
+    failed_fetches: int = 0,
+) -> dict:
     """Aggregate decision cards by tier bucket and reason category."""
     by_tier: dict[str, int] = {"RED_IMMEDIATE": 0, "RED_DAILY_DIGEST": 0, "YELLOW_ESCALATED": 0}
     by_reason: dict[str, int] = {}
@@ -193,10 +198,13 @@ def summarize_decision_cards(cards: list[dict]) -> dict:
         rc = str(card.get("reason_category") or "other")
         by_reason[rc] = by_reason.get(rc, 0) + 1
     sorted_reasons = dict(sorted(by_reason.items(), key=lambda kv: (-kv[1], kv[0])))
+    is_incomplete = bool(incomplete) or int(failed_fetches or 0) > 0
     return {
         "total": len(cards or []),
         "by_tier": by_tier,
         "by_reason": sorted_reasons,
+        "incomplete": is_incomplete,
+        "failed_fetches": int(failed_fetches or 0),
     }
 
 
@@ -258,10 +266,12 @@ def format_weekly_markdown(
     days: int = 7,
     locale: str = "en",
     card_summary: dict | None = None,
+    redact_private: bool = True,
 ) -> str:
     total = sum(len(v) for v in groups.values())
     card_total = int((card_summary or {}).get("total") or 0)
-    if total == 0 and card_total == 0:
+    is_incomplete = bool((card_summary or {}).get("incomplete"))
+    if total == 0 and card_total == 0 and not is_incomplete:
         return ""
     zh = str(locale or "en").lower().startswith("zh")
     lines = [
@@ -277,12 +287,20 @@ def format_weekly_markdown(
             f"\n- 🔴 Owner-approved merges: {len(groups['OWNER_APPROVED'])}"
         ),
     ]
+    if is_incomplete:
+        failed_n = int((card_summary or {}).get("failed_fetches") or 0)
+        lines.append("")
+        lines.append(
+            f"> ⚠️ **INCOMPLETE REPORT**: {failed_n} comment/API fetch(es) failed; counts below are partial."
+            if not zh else
+            f"> ⚠️ **报告不完整**：有 {failed_n} 次评论/API 读取失败，以下统计为不完整结果。"
+        )
     if card_summary is not None:
         bt = card_summary.get("by_tier") or {}
         br = card_summary.get("by_reason") or {}
         lines.append("")
         lines.append(
-            f"#### {'审批卡片统计' if zh else 'Decision Cards Sent'} ({card_total})"
+            f"#### {'审批卡片统计' if zh else 'Decision Cards Sent'} ({card_total}{' · INCOMPLETE' if is_incomplete else ''})"
         )
         if zh:
             lines.append(
@@ -299,25 +317,35 @@ def format_weekly_markdown(
         if br:
             reason_str = ", ".join(f"{k}={v}" for k, v in br.items())
             lines.append(f"- {'按原因' if zh else 'By reason'}: {reason_str}")
-    if groups["GREEN"]:
-        lines.append(f"\n#### 🟢 GREEN ({len(groups['GREEN'])})")
-        for it in groups["GREEN"]:
+
+    def append_md_group(heading: str, items: list[dict], mode: str) -> None:
+        if not items:
+            return
+        lines.append(f"\n#### {heading} ({len(items)})")
+        private_count = 0
+        for it in items:
+            if redact_private and it.get("private"):
+                private_count += 1
+                continue
             ref = f"{it['repo']}#{it['number']}"
             link = f"[{ref}]({it['url']})" if it["url"] else ref
-            lines.append(f"- {link}: {it['title']} ({it['merged_at'][:10]})")
-    if groups["YELLOW_AUTO"]:
-        lines.append(f"\n#### 🟡 YELLOW Auto-Approved ({len(groups['YELLOW_AUTO'])})")
-        for it in groups["YELLOW_AUTO"]:
-            ref = f"{it['repo']}#{it['number']}"
-            link = f"[{ref}]({it['url']})" if it["url"] else ref
-            vendors = ", ".join(it.get("review_vendors") or []) or "2 vendors"
-            lines.append(f"- {link}: {it['title']} [{vendors}] ({it['merged_at'][:10]})")
-    if groups["OWNER_APPROVED"]:
-        lines.append(f"\n#### 🔴 Owner-Approved ({len(groups['OWNER_APPROVED'])})")
-        for it in groups["OWNER_APPROVED"]:
-            ref = f"{it['repo']}#{it['number']}"
-            link = f"[{ref}]({it['url']})" if it["url"] else ref
-            lines.append(f"- {link} [{it['tier']}]: {it['title']} ({it['merged_at'][:10]})")
+            if mode == "yellow":
+                vendors = ", ".join(it.get("review_vendors") or []) or "2 vendors"
+                lines.append(f"- {link}: {it['title']} [{vendors}] ({it['merged_at'][:10]})")
+            elif mode == "owner":
+                lines.append(f"- {link} [{it['tier']}]: {it['title']} ({it['merged_at'][:10]})")
+            else:
+                lines.append(f"- {link}: {it['title']} ({it['merged_at'][:10]})")
+        if private_count:
+            lines.append(
+                f"- 私有仓库：{private_count} 个已合入 PR（已脱敏，不输出仓库名、标题与链接）"
+                if zh else
+                f"- Private repositories: {private_count} merged PR(s) (redacted)"
+            )
+
+    append_md_group("🟢 GREEN", groups["GREEN"], "green")
+    append_md_group("🟡 YELLOW Auto-Approved", groups["YELLOW_AUTO"], "yellow")
+    append_md_group("🔴 Owner-Approved", groups["OWNER_APPROVED"], "owner")
     return "\n".join(lines)
 
 
@@ -331,7 +359,8 @@ def format_weekly_telegram(
 ) -> str:
     total = sum(len(v) for v in groups.values())
     card_total = int((card_summary or {}).get("total") or 0)
-    if total == 0 and card_total == 0:
+    is_incomplete = bool((card_summary or {}).get("incomplete"))
+    if total == 0 and card_total == 0 and not is_incomplete:
         return ""
     zh = str(locale or "en").lower().startswith("zh")
     lines = [
@@ -342,6 +371,13 @@ def format_weekly_telegram(
             f"🟢 GREEN: {len(groups['GREEN'])} · 🟡 YELLOW auto: {len(groups['YELLOW_AUTO'])} · 🔴 Owner: {len(groups['OWNER_APPROVED'])}"
         ),
     ]
+    if is_incomplete:
+        failed_n = int((card_summary or {}).get("failed_fetches") or 0)
+        lines.append(
+            f"⚠️ 报告不完整：{failed_n} 次评论/API 读取失败"
+            if zh else
+            f"⚠️ INCOMPLETE: {failed_n} comment/API fetch(es) failed"
+        )
     if card_summary is not None:
         bt = card_summary.get("by_tier") or {}
         br = card_summary.get("by_reason") or {}
@@ -489,7 +525,8 @@ def collect_weekly_card_events(
     now_dt: dt.datetime | None = None,
     token_fn=token_for,
     get_pages_fn=gh_get_pages,
-) -> list[dict]:
+    return_status: bool = False,
+) -> list[dict] | tuple[list[dict], bool, int]:
     """Collect Coordinator decision cards posted during the last `days` across open, merged, and closed PRs."""
     now_dt = now_dt or dt.datetime.now(dt.timezone.utc)
     cutoff = now_dt - dt.timedelta(days=days)
@@ -497,10 +534,15 @@ def collect_weekly_card_events(
     cards: list[dict] = []
     seen_prs: set[tuple[str, int]] = set()
     seen_comment_ids: set[int] = set()
+    failed_fetches = 0
     for owner in owners:
         token = token_fn(owner)
         q = f"is:pr user:{owner} updated:>={since_date}"
-        items = get_pages_fn(token, f"/search/issues?q={urllib.parse.quote(q)}", key="items")
+        try:
+            items = get_pages_fn(token, f"/search/issues?q={urllib.parse.quote(q)}", key="items")
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+            failed_fetches += 1
+            continue
         for it in items:
             repo = str(it.get("repository_url") or "").split("/repos/")[-1]
             num = it.get("number")
@@ -509,7 +551,8 @@ def collect_weekly_card_events(
             seen_prs.add((repo, num))
             try:
                 comments = get_pages_fn(token, f"/repos/{repo}/issues/{num}/comments")
-            except urllib.error.HTTPError:
+            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+                failed_fetches += 1
                 continue
             for card in parse_decision_cards(comments, coordinator_login, repo=repo, pr_number=num, cutoff=cutoff):
                 cid = card.get("id")
@@ -518,6 +561,8 @@ def collect_weekly_card_events(
                         continue
                     seen_comment_ids.add(cid)
                 cards.append(card)
+    if return_status:
+        return cards, failed_fetches > 0, failed_fetches
     return cards
 
 
@@ -533,9 +578,13 @@ def main() -> int:
 
     entries = collect_weekly_entries(owners, days=days, coordinator_login=coordinator_login)
     groups = group_entries(entries)
-    card_events = collect_weekly_card_events(owners, days=days, coordinator_login=coordinator_login)
-    card_summary = summarize_decision_cards(card_events)
-    md = format_weekly_markdown(groups, days=days, locale=locale, card_summary=card_summary)
+    card_events, incomplete, failed_fetches = collect_weekly_card_events(
+        owners, days=days, coordinator_login=coordinator_login, return_status=True,
+    )
+    card_summary = summarize_decision_cards(
+        card_events, incomplete=incomplete, failed_fetches=failed_fetches,
+    )
+    md = format_weekly_markdown(groups, days=days, locale=locale, card_summary=card_summary, redact_private=True)
     if not md:
         print(f"No Autoland merges or decision cards in the past {days} days.")
         return 0

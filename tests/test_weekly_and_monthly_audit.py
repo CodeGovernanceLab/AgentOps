@@ -229,6 +229,65 @@ class MonthlyAuditTests(unittest.TestCase):
         self.assertTrue(res["flagged_should_be_red"])
         self.assertTrue(any("rule-classifier" in f for f in res["flags"]))
 
+    def test_weekly_report_redacts_private_repos_marks_incomplete_and_emits_producer_meta(self):
+        import urllib.error
+        groups = weekly.group_entries([
+            {
+                "repo": "acme/public-app", "number": 1, "title": "Public fix",
+                "url": "https://github.com/acme/public-app/pull/1", "merged_at": "2026-12-14T10:00:00Z",
+                "tier": "GREEN", "auto_approved": True, "review_vendors": [], "private": False,
+            },
+            {
+                "repo": "acme/secret-vault", "number": 9, "title": "Secret internal title",
+                "url": "https://github.com/acme/secret-vault/pull/9", "merged_at": "2026-12-14T11:00:00Z",
+                "tier": "RED", "auto_approved": False, "review_vendors": [], "private": True,
+            },
+        ])
+
+        def flaky_pages(token, path, key=None):
+            if path.startswith("/search/issues"):
+                return [{"repository_url": "https://api.github.com/repos/acme/public-app", "number": 1}]
+            raise urllib.error.HTTPError(path, 503, "unavailable", {}, None)
+
+        cards, incomplete, failed_n = weekly.collect_weekly_card_events(
+            ["acme"],
+            token_fn=lambda _: "t",
+            get_pages_fn=flaky_pages,
+            return_status=True,
+        )
+        self.assertEqual(cards, [])
+        self.assertTrue(incomplete)
+        self.assertEqual(failed_n, 1)
+        summary = weekly.summarize_decision_cards(cards, incomplete=incomplete, failed_fetches=failed_n)
+        md = weekly.format_weekly_markdown(groups, card_summary=summary, redact_private=True)
+        self.assertIn("INCOMPLETE REPORT", md)
+        self.assertIn("acme/public-app#1", md)
+        self.assertNotIn("acme/secret-vault", md)
+        self.assertNotIn("Secret internal title", md)
+        self.assertNotIn("secret-vault/pull/9", md)
+        self.assertIn("Private repositories: 1 merged PR(s) (redacted)", md)
+
+        # Producer writes urgency and categories into agentops-decision meta.
+        al_loader = importlib.machinery.SourceFileLoader("agentops_autoland_109", str(ROOT / "bin" / "agentops-autoland"))
+        al_spec = importlib.util.spec_from_loader(al_loader.name, al_loader)
+        al_mod = importlib.util.module_from_spec(al_spec)
+        al_loader.exec_module(al_mod)
+        card = al_mod.Coordinator.format_decision_card(
+            "boss",
+            "changes governance code",
+            context={
+                "repo": "acme/public-app",
+                "pr_number": 5,
+                "head_sha": "a" * 40,
+                "tier": "RED",
+                "urgency": "daily_digest",
+                "categories": ["governance_code"],
+            },
+        )
+        meta = weekly.parse_decision_meta(card)
+        self.assertEqual(meta.get("urgency"), "daily_digest")
+        self.assertEqual(meta.get("categories"), ["governance_code"])
+
 
 if __name__ == "__main__":
     unittest.main()

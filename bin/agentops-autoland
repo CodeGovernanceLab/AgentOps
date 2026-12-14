@@ -1789,12 +1789,17 @@ class Coordinator:
         repo_name = str(context.get("repo") or "")
         pr_num = context.get("pr_number")
         if re.fullmatch(r"[0-9a-f]{40}", head_sha) and repo_name and isinstance(pr_num, int):
+            raw_urgency = str(context.get("urgency") or "immediate").strip().lower()
+            urgency = raw_urgency if raw_urgency in ("immediate", "daily_digest") else "immediate"
+            categories = [str(c).strip() for c in (context.get("categories") or []) if str(c).strip()]
             meta = {
                 "repo": repo_name,
                 "pr": pr_num,
                 "head_sha": head_sha,
                 "deploy": bool(context.get("deploy")),
                 "tier": tier,
+                "urgency": urgency,
+                "categories": categories,
             }
             lines.append("")
             lines.append(f"<!-- agentops-decision {dump_state(meta)} -->")
