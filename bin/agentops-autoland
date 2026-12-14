@@ -58,13 +58,6 @@ from gates.cross_vendor_review import (
     run_api_reviewer,
 )
 from gates.dependabot_guard import find_dependabot_rebase_rejection
-from gates.dependabot_noise import (
-    PACKAGE_JSON_RE,
-    PYPROJECT_RE,
-    classify_dependabot_major_dev_build,
-    evaluate_dependabot_trusted_action_bump,
-    record_dev_major_failure,
-)
 from gates.notification_tier import (
     CODEOWNERS_PATH_RE,
     DEFAULT_TRUSTED_ACTIONS,
@@ -1172,65 +1165,10 @@ class Coordinator:
             )
 
         dependabot_kind = None
-        if dependabot:
+        if dependabot and not blockers:
             dependabot_kind = self.dependabot_update_type(
                 gh, repo, n, commits=dependabot_commits, base_ref=(pr.get("base") or {}).get("ref"),
             )
-        if dependabot and not blockers:
-            if dependabot_kind is not None:
-                dep_files = gh.pages(f"/repos/{repo}/pulls/{n}/files") or []
-                is_coord_repo = bool(os.environ.get("GITHUB_REPOSITORY")) and (
-                    repo.lower() == os.environ.get("GITHUB_REPOSITORY", "").lower()
-                )
-                wf_head_contents = {}
-                for f in dep_files:
-                    fn = str((f or {}).get("filename") or "")
-                    if WORKFLOW_PATH_RE.match(fn) and sha:
-                        wf_head_contents[fn] = self.file_text(gh, repo, fn, sha)
-                pin_check = evaluate_dependabot_trusted_action_bump(
-                    gh,
-                    repo,
-                    pr,
-                    dep_files,
-                    wf_head_contents,
-                    trusted_actions=pol.get("trusted_actions") or DEFAULT_TRUSTED_ACTIONS,
-                    is_verified_dependabot=True,
-                )
-                if pin_check["eligible"] and not is_coord_repo:
-                    red_rules = list(pol.get("red_paths") or [])
-                    hits_red = any(
-                        any(
-                            str(f.get("filename") or "") == r
-                            or str(f.get("filename") or "").startswith(r.rstrip("/") + "/")
-                            for r in red_rules
-                        )
-                        for f in dep_files
-                    )
-                    if not hits_red:
-                        if advisory and wait_ai:
-                            st["ai_summary"] = "无回执（受信任 action release pin 确定性放行）"
-                        tier_info = {
-                            "tier": TIER_GREEN,
-                            "reasons": [pin_check["reason"]],
-                            "categories": ["dependabot_trusted_action_pin"],
-                            "fast_path": "dependabot_trusted_action_pin",
-                        }
-                        return self.green(
-                            gh, repo, n, pr, labels, cid, st, pol, statuses,
-                            runs=runs, found=None, comments=comments,
-                            dependabot_kind=dependabot_kind, pr_files=dep_files, tier_info=tier_info,
-                        )
-                elif pin_check["matched"] and not pin_check["eligible"]:
-                    tier_info = {
-                        "tier": TIER_RED,
-                        "reasons": [f"Dependabot trusted-action pin unverified: {pin_check['reason']}"],
-                        "categories": ["uncertain"],
-                    }
-                    return self.green(
-                        gh, repo, n, pr, labels, cid, st, pol, statuses,
-                        runs=runs, found=None, comments=comments,
-                        dependabot_kind=dependabot_kind, pr_files=dep_files, tier_info=tier_info,
-                    )
             if dependabot_kind in pol.get("dependabot_auto", []):
                 pr_files = gh.pages(f"/repos/{repo}/pulls/{n}/files") or []
                 tier_info, pr_files = self.classify_pr(
@@ -1252,26 +1190,6 @@ class Coordinator:
                         dependabot_kind=dependabot_kind, pr_files=pr_files, tier_info=tier_info,
                     )
                 # YELLOW Dependabot PR (e.g. trusted action SHA bump) proceeds through normal YELLOW review quorum.
-            elif dependabot_kind == "major":
-                is_dev_major, dev_reason, dep_files = self._is_dependabot_dev_build_major(gh, repo, n, pr, sha)
-                if is_dev_major:
-                    if advisory and wait_ai:
-                        st["ai_summary"] = "无回执（dev/build major CI 已绿）"
-                    tier_info = {
-                        "tier": TIER_GREEN,
-                        "reasons": [f"Dependabot dev/build major update passed CI ({dev_reason})"],
-                        "categories": ["dependabot_dev_major"],
-                    }
-                    return self.green(
-                        gh, repo, n, pr, labels, cid, st, pol, statuses,
-                        runs=runs, found=None, comments=comments,
-                        dependabot_kind=dependabot_kind, pr_files=dep_files, tier_info=tier_info,
-                    )
-                if pol.get("dependabot_major") == "owner" and not self.is_owner_approved(gh, repo, n, sha, labels, statuses):
-                    return self.escalate(
-                        gh, repo, n, labels, cid, st, f"Dependabot {dependabot_kind} update needs the owner",
-                        context={"pr": pr, "runs": runs, "statuses": statuses, "found": None, "tier": TIER_RED},
-                    )
             elif dependabot_kind is not None and pol.get("dependabot_major") == "owner" and not self.is_owner_approved(gh, repo, n, sha, labels, statuses):
                 return self.escalate(
                     gh, repo, n, labels, cid, st, f"Dependabot {dependabot_kind} update needs the owner",
@@ -1342,13 +1260,8 @@ class Coordinator:
                         return self.waiting(gh, repo, n, labels, cid, st, pol, "AI review evidence for this head")
 
         if blockers:
-            return self.needs_fix(
-                gh, repo, n, pr, labels, cid, st, pol, blockers,
-                context={
-                    "pr": pr, "runs": runs, "statuses": statuses, "found": found,
-                    "dependabot_kind": dependabot_kind,
-                },
-            )
+            return self.needs_fix(gh, repo, n, pr, labels, cid, st, pol, blockers,
+                                  context={"pr": pr, "runs": runs, "statuses": statuses, "found": found})
         if found:
             tier_info, pr_files = self.classify_pr(
                 gh, repo, n, pr, pol, statuses, dependabot_kind=dependabot_kind, comments=comments
@@ -1560,16 +1473,6 @@ class Coordinator:
             return "unknown"
         return update_type_from_commit(((dep_commits[0].get("commit") or {}).get("message")) or "")
 
-    def _is_dependabot_dev_build_major(self, gh, repo: str, n: int, pr: dict, sha: str, pr_files=None):
-        files = pr_files if pr_files is not None else (gh.pages(f"/repos/{repo}/pulls/{n}/files") or [])
-        head_contents: dict[str, str | None] = {}
-        for f in files:
-            fn = str((f or {}).get("filename") or "")
-            if (PACKAGE_JSON_RE.match(fn) or PYPROJECT_RE.match(fn)) and sha:
-                head_contents[fn] = self.file_text(gh, repo, fn, sha)
-        ok, reason = classify_dependabot_major_dev_build(pr, files, head_contents)
-        return ok, reason, files
-
     def needs_fix(self, gh, repo, n, pr, labels, cid, st, pol, blockers, context=None):
         sha = pr["head"]["sha"]
         fp = hashlib.sha256("\n".join(sorted(re.sub(r"[0-9a-f]{7,40}|\d+", "#", b) for b in blockers)).encode()).hexdigest()[:16]
@@ -1581,39 +1484,11 @@ class Coordinator:
             st["lease_until"] = iso(now() + timedelta(hours=pol["lease_hours"]))  # renewed per push
         st.setdefault("first_fix", iso(now()))
         st.setdefault("lease_until", iso(now() + timedelta(hours=pol["lease_hours"])))
-        is_dependabot = (pr.get("user") or {}).get("login") == DEPENDABOT
-        dep_kind = (context or {}).get("dependabot_kind")
-        if is_dependabot and dep_kind == "major":
-            is_dev_major, dev_reason, _ = self._is_dependabot_dev_build_major(gh, repo, n, pr, sha)
-            if is_dev_major:
-                fail_count, to_digest = record_dev_major_failure(st, sha, fp, threshold=2)
-                lines = "\n".join(f"- {b}" for b in blockers)
-                if not to_digest:
-                    st.pop("escalated", None)
-                    st.pop("urgency", None)
-                    self.label(gh, repo, n, labels, add=[NEEDS_FIX], remove=[NEEDS_HUMAN])
-                    self._maybe_notify_fix(repo, n, pr, sha, fp, st, blockers)
-                    self.save_state(
-                        gh, repo, n, cid, st,
-                        f"`{sha[:7]}` (Dependabot dev/build major, failure {fail_count}/2; {dev_reason}) "
-                        f"assigned to unattended maintenance agent (`{NEEDS_FIX}`):\n\n{lines}",
-                    )
-                    return self.say(repo, n, f"dev/build major needs fix ({fail_count}/2)")
-                self.label(gh, repo, n, labels, add=[NEEDS_HUMAN], remove=[NEEDS_FIX])
-                st["tier"] = TIER_RED
-                st["urgency"] = "daily_digest"
-                st["digest_reason"] = "dev_major_failed_twice"
-                st["escalated"] = f"Dependabot dev/build major failed {fail_count} times ({dev_reason})"
-                st["escalated_head"] = sha
-                self.save_state(
-                    gh, repo, n, cid, st,
-                    f"`{sha[:7]}` (Dependabot dev/build major) failed {fail_count} times; queued for daily digest (no individual card):\n\n{lines}",
-                )
-                return self.say(repo, n, f"dev/build major queued for daily digest ({fail_count} failures)")
         stuck = self.stuck(hist, st, pol["stuck"])
         if stuck:
             return self.escalate(gh, repo, n, labels, cid, st, f"no progress ({stuck})", blockers, context=context)
         st.pop("escalated", None)
+        is_dependabot = (pr.get("user") or {}).get("login") == DEPENDABOT
         if is_dependabot:
             # Dependabot cannot respond to agent:needs-fix; avoid polluting agent task queues
             # while preserving any existing needs-human escalation label.
