@@ -8,9 +8,9 @@ GitHub (checks done, review receipt comment, label) --webhook--> agentops-router
     --repository_dispatch "builder-autofix" {repo, pr}---> Builder autofix workflow (on agent:needs-fix)
     --Telegram alert-------------------------------------> Owner (decision cards & non-PR workflow failures)
 agentops-router Cron Trigger (every 30 minutes)
-    --repository_dispatch "autoland-health"--------------> Autoland health check (every 30m)
-    --Autoland watchdog check----------------------------> Telegram alert if stale or failing (every 2h)
-    --repository_dispatch "autoland-reconcile"-----------> Autoland workflow --> reconcile pass for missed events (every 2h)
+    --repository_dispatch "autoland-health"--------------> Autoland health check (every 30m at :07/:37)
+    --Autoland watchdog check----------------------------> Telegram alert if stale or failing (hourly at :07)
+    --repository_dispatch "autoland-reconcile"-----------> Autoland workflow --> reconcile pass for missed events (hourly at :07)
 ```
 
 ## Owner setup (once)
