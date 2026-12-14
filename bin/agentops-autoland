@@ -861,6 +861,7 @@ class Coordinator:
         for name in sorted(labels):
             if name.startswith(RUN_LABEL):
                 self.agent_run(gh, repo, n, pr, labels, pol, name)
+        base_ref = pr["base"]["ref"]
         sha, ms = pr["head"]["sha"], pr.get("mergeable_state", "unknown")
         if ms == "unknown" and self.mergeable_retry_delays:
             for delay in self.mergeable_retry_delays:
@@ -868,6 +869,12 @@ class Coordinator:
                     self._sleep(delay)
                 refreshed = gh.get(f"/repos/{repo}/pulls/{n}")
                 if not refreshed or refreshed.get("state") != "open" or refreshed.get("draft"):
+                    return "skip"
+                if not self.is_author(refreshed.get("user") or {}):
+                    return "skip"
+                refreshed_base = (refreshed.get("base") or {}).get("ref")
+                default_branch = ((refreshed.get("base") or {}).get("repo") or {}).get("default_branch", refreshed_base)
+                if not refreshed_base or refreshed_base != default_branch or refreshed_base != base_ref:
                     return "skip"
                 pr = refreshed
                 labels = {lb["name"] for lb in pr.get("labels", [])}

@@ -173,6 +173,41 @@ class OpsAndMergeabilityTests(unittest.TestCase):
         self.assertEqual(sleeps, [1.0, 2.0])
         self.assertTrue(any("mergeability unknown" in line for line in logs), logs)
 
+    def test_mergeable_state_retry_skips_when_base_retargeted(self):
+        pr_states = [
+            {
+                "state": "open", "draft": False,
+                "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+                "labels": [], "base": {"ref": "main", "repo": {"default_branch": "main"}},
+                "mergeable_state": "unknown",
+                "head": {"sha": SHA, "ref": "feat/x", "repo": {"full_name": REPO}},
+            },
+            {
+                "state": "open", "draft": False,
+                "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+                "labels": [], "base": {"ref": "release", "repo": {"default_branch": "main"}},
+                "mergeable_state": "clean",
+                "head": {"sha": SHA, "ref": "feat/x", "repo": {"full_name": REPO}},
+            },
+        ]
+        calls = {"pr": 0}
+
+        def next_pr():
+            idx = min(calls["pr"], len(pr_states) - 1)
+            calls["pr"] += 1
+            return pr_states[idx]
+
+        fake = FakeGitHub({f"/repos/{REPO}/pulls/9": next_pr})
+        coord = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_MERGEABLE_RETRY_DELAYS": "1"},
+            token_fn=lambda role, _o: role,
+            client=lambda _tok: fake,
+            out=lambda *_: None,
+            sleep_fn=lambda _d: None,
+        )
+        self.assertEqual(coord.evaluate(REPO, 9), "skip")
+        self.assertEqual(fake.writes, [])
+
 
 if __name__ == "__main__":
     unittest.main()
