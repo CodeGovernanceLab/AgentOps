@@ -1351,21 +1351,31 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
             {"id": 99, "event": "labeled", "label": {"name": "owner-approved"},
              "actor": {"login": "boss", "type": "User"}},
         ]
+        owner_base_pr = {
+            "mergeable_state": "behind",
+            "labels": [{"name": "owner-approved"}],
+            "base": {"ref": "main", "sha": "b" * 40, "repo": {"default_branch": "main"}},
+        }
+        thousand_benign = [
+            {"filename": f"src/f{i}.py", "status": "modified", "sha": "8" * 40, "additions": 1, "deletions": 0}
+            for i in range(1000)
+        ]
         cases = [
             ("normal-truncated", [benign], {"mergeable_state": "behind", "changed_files": 2}, {}),
+            ("normal-missing-changed-files", [benign], {"mergeable_state": "behind", "changed_files": None}, {}),
+            ("normal-bool-changed-files", [benign], {"mergeable_state": "behind", "changed_files": True}, {}),
+            ("normal-zero-changed-files", [benign], {"mergeable_state": "behind", "changed_files": 0}, {}),
+            ("normal-over-1000-cap", thousand_benign, {"mergeable_state": "behind", "changed_files": 1001}, {}),
             ("normal-empty", [], {"mergeable_state": "behind", "changed_files": 1}, {}),
             ("normal-unreadable", None, {"mergeable_state": "behind", "changed_files": 1}, {}),
-            (
-                "owner-approved-truncated",
-                [benign],
-                {
-                    "mergeable_state": "behind",
-                    "changed_files": 2,
-                    "labels": [{"name": "owner-approved"}],
-                    "base": {"ref": "main", "sha": "b" * 40, "repo": {"default_branch": "main"}},
-                },
-                {f"/repos/{REPO}/issues/1/timeline": owner_timeline},
-            ),
+            ("normal-nonstring-filename", [{"filename": 123, "status": "modified", "sha": "8" * 40, "additions": 1, "deletions": 0}], {"mergeable_state": "behind", "changed_files": 1}, {}),
+            ("normal-rename-missing-prev", [{"filename": "src/new.py", "status": "renamed", "sha": "8" * 40, "additions": 0, "deletions": 0}], {"mergeable_state": "behind", "changed_files": 1}, {}),
+            ("normal-rename-nonstring-prev", [{"filename": "src/new.py", "previous_filename": ["src/old.py"], "status": "renamed", "sha": "8" * 40, "additions": 0, "deletions": 0}], {"mergeable_state": "behind", "changed_files": 1}, {}),
+            ("normal-rename-from-funds-path", [{"filename": "src/harmless.py", "previous_filename": "src/interactive_brokers_platform/application/rebalance.py", "status": "renamed", "sha": "8" * 40, "additions": 0, "deletions": 0}], {"mergeable_state": "behind", "changed_files": 1}, {}),
+            ("owner-approved-truncated", [benign], {**owner_base_pr, "changed_files": 2}, {f"/repos/{REPO}/issues/1/timeline": owner_timeline}),
+            ("owner-approved-missing-changed-files", [benign], {**owner_base_pr, "changed_files": None}, {f"/repos/{REPO}/issues/1/timeline": owner_timeline}),
+            ("owner-approved-over-1000-cap", thousand_benign, {**owner_base_pr, "changed_files": 1001}, {f"/repos/{REPO}/issues/1/timeline": owner_timeline}),
+            ("owner-approved-rename-missing-prev", [{"filename": "src/new.py", "status": "renamed", "sha": "8" * 40, "additions": 0, "deletions": 0}], {**owner_base_pr, "changed_files": 1}, {f"/repos/{REPO}/issues/1/timeline": owner_timeline}),
         ]
         for label, files_payload, pr_over, extra in cases:
             with self.subTest(case=label):
