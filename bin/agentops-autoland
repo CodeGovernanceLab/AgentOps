@@ -1225,6 +1225,8 @@ class Coordinator:
                             and self.can_carry_owner_approval(repo, pol, statuses)
                             and self.is_owner_approved(gh, repo, n, sha, labels, statuses)
                         ):
+                            if self._pr_touches_funds_path(gh, repo, n, pol, expected_count=pr.get("changed_files")):
+                                return self._skip_funds_update_branch(gh, repo, n, pr, cid, st, sha)
                             fp = self.pr_files_fingerprint(gh, repo, n, expected_count=pr.get("changed_files"))
                             if fp:
                                 status_code, _ = self.act(
@@ -1255,16 +1257,8 @@ class Coordinator:
                     ai_st = statuses.get("ai-review") or {}
                     base_outdated = ai_st.get("state") == "failure" and "base-outdated" in (ai_st.get("description") or "")
                     if advisory or found == [] or (found is None and (base_outdated or not pol.get("require_review", True))):
-                        if self._pr_touches_funds_path(gh, repo, n, pol):
-                            if st.get("funds_behind_noted") != sha:
-                                st["funds_behind_noted"] = sha
-                                self.save_state(
-                                    gh, repo, n, cid, st,
-                                    f"branch is behind `{pr['base']['ref']}` and touches funds-path files; "
-                                    "skipped automatic update-branch so Builder (workstation via Broker) or Owner "
-                                    "can update the branch while preserving supervised push proof",
-                                )
-                            return self.say(repo, n, "skipped automatic branch update (funds-path; Builder or Owner must update)")
+                        if self._pr_touches_funds_path(gh, repo, n, pol, expected_count=pr.get("changed_files")):
+                            return self._skip_funds_update_branch(gh, repo, n, pr, cid, st, sha)
                         self.act(gh, "PUT", f"/repos/{repo}/pulls/{n}/update-branch", {"expected_head_sha": sha})
                         return self.say(repo, n, "updated branch with base")
                     if found is None:
@@ -2053,13 +2047,30 @@ class Coordinator:
                 return True
         return False
 
-    def _pr_touches_funds_path(self, gh, repo: str, n: int, pol: dict) -> bool:
+    def _skip_funds_update_branch(self, gh, repo: str, n: int, pr: dict, cid, st: dict, sha: str) -> str:
+        if st.get("funds_behind_noted") != sha:
+            st["funds_behind_noted"] = sha
+            self.save_state(
+                gh, repo, n, cid, st,
+                f"branch is behind `{pr['base']['ref']}` and touches funds-path files (or file list could not be fully verified); "
+                "skipped automatic update-branch so Builder (workstation via Broker) or Owner "
+                "can update the branch while preserving supervised push proof",
+            )
+        return self.say(repo, n, "skipped automatic branch update (funds-path; Builder or Owner must update)")
+
+    def _pr_touches_funds_path(self, gh, repo: str, n: int, pol: dict, *, expected_count: int | None = None) -> bool:
         try:
             files = gh.pages(f"/repos/{repo}/pulls/{n}/files")
         except Exception:
             return True  # fail closed: never auto-update if PR files cannot be inspected
-        if not isinstance(files, list):
-            return False
+        if not isinstance(files, list) or not files:
+            return True  # fail closed: empty/unreadable file list cannot prove non-funds-path
+        if isinstance(expected_count, int) and expected_count > 0 and len(files) != expected_count:
+            return True  # fail closed: incomplete/truncated PR file list
+        if len(files) >= 3000:
+            return True  # fail closed: GitHub REST /pulls/{n}/files caps at 3000 entries
+        if not all(isinstance(f, dict) and str(f.get("filename") or "").strip() for f in files):
+            return True
         return self._files_touch_funds_path(files, pol)
 
     def _collect_funds_supervision_evidence(

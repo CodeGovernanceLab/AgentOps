@@ -1307,6 +1307,99 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
         notes = [w[2]["body"] for w in fake.writes if w[0] == "POST" and w[1].endswith("/comments")]
         self.assertTrue(any("skipped automatic update-branch" in body and "Builder" in body and "Owner" in body for body in notes), notes)
 
+    def test_owner_approved_behind_funds_path_pr_skips_auto_update_branch(self):
+        ib_file = make_file("src/interactive_brokers_platform/application/rebalance.py", "@@ -1,1 +1,1 @@\n-round_step = 1\n+round_step = 2\n")
+        ib_file["sha"] = "9" * 40
+        owner_timeline = [
+            {"event": "committed", "sha": SHA},
+            {"id": 99, "event": "labeled", "label": {"name": "owner-approved"},
+             "actor": {"login": "boss", "type": "User"}},
+        ]
+        fake = FakeRefGitHub(self._base_routes(
+            pr_files=[ib_file],
+            comments=[self._codex_comment()],
+            pr_over={
+                "mergeable_state": "behind",
+                "changed_files": 1,
+                "labels": [{"name": "owner-approved"}],
+                "base": {"ref": "main", "sha": "b" * 40, "repo": {"default_branch": "main"}},
+                "head": {"sha": SHA, "ref": "feat/ib-owner-behind", "repo": {"full_name": REPO}},
+            },
+            extra={f"/repos/{REPO}/issues/1/timeline": owner_timeline},
+        ))
+        coord = al.Coordinator(
+            {
+                "AGENTOPS_OWNERS": "acme",
+                "AGENTOPS_OWNER_LOGIN": "boss",
+                "AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot]",
+            },
+            token_fn=lambda *_: "t",
+            client=lambda _: fake,
+            out=lambda *_: None,
+        )
+        res = coord.evaluate(REPO, 1)
+        self.assertIn("skipped automatic branch update", res)
+        self.assertFalse(any(w[0] == "PUT" and w[1].endswith("/update-branch") for w in fake.writes))
+        notes = [w[2]["body"] for w in fake.writes if w[0] == "POST" and w[1].endswith("/comments")]
+        self.assertTrue(any("skipped automatic update-branch" in body and "Builder" in body and "Owner" in body for body in notes), notes)
+
+    def test_behind_pr_with_incomplete_or_unreadable_file_list_skips_update_branch(self):
+        benign = make_file("src/app.py", "@@ -1,1 +1,1 @@\n-x = 1\n+x = 2\n")
+        benign["sha"] = "8" * 40
+        owner_timeline = [
+            {"event": "committed", "sha": SHA},
+            {"id": 99, "event": "labeled", "label": {"name": "owner-approved"},
+             "actor": {"login": "boss", "type": "User"}},
+        ]
+        cases = [
+            ("normal-truncated", [benign], {"mergeable_state": "behind", "changed_files": 2}, {}),
+            ("normal-empty", [], {"mergeable_state": "behind", "changed_files": 1}, {}),
+            ("normal-unreadable", None, {"mergeable_state": "behind", "changed_files": 1}, {}),
+            (
+                "owner-approved-truncated",
+                [benign],
+                {
+                    "mergeable_state": "behind",
+                    "changed_files": 2,
+                    "labels": [{"name": "owner-approved"}],
+                    "base": {"ref": "main", "sha": "b" * 40, "repo": {"default_branch": "main"}},
+                },
+                {f"/repos/{REPO}/issues/1/timeline": owner_timeline},
+            ),
+        ]
+        for label, files_payload, pr_over, extra in cases:
+            with self.subTest(case=label):
+                fake = FakeRefGitHub(self._base_routes(
+                    pr_files=files_payload if files_payload is not None else [benign],
+                    comments=[self._codex_comment()],
+                    pr_over={"head": {"sha": SHA, "ref": f"feat/{label}", "repo": {"full_name": REPO}}, **pr_over},
+                    extra=extra,
+                ))
+                if files_payload is None:
+                    orig_pages = fake.pages
+
+                    def raising_pages(path, key=None, _orig=orig_pages):
+                        if path.endswith("/files"):
+                            raise al.ApiError("500 internal error")
+                        return _orig(path, key)
+
+                    fake.pages = raising_pages
+                coord = al.Coordinator(
+                    {
+                        "AGENTOPS_OWNERS": "acme",
+                        "AGENTOPS_OWNER_LOGIN": "boss",
+                        "AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot]",
+                    },
+                    token_fn=lambda *_: "t",
+                    client=lambda _: fake,
+                    out=lambda *_: None,
+                )
+                res = coord.evaluate(REPO, 1)
+                self.assertIn("skipped automatic branch update", res, label)
+                self.assertFalse(any(w[0] == "PUT" and w[1].endswith("/update-branch") for w in fake.writes), label)
+                notes = [w[2]["body"] for w in fake.writes if w[0] == "POST" and w[1].endswith("/comments")]
+                self.assertTrue(any("skipped automatic update-branch" in body for body in notes), notes)
+
 
 if __name__ == "__main__":
     unittest.main()
