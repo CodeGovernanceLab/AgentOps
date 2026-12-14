@@ -1832,6 +1832,13 @@ class Coordinator:
             card_ctx["urgency"] = urgency
         else:
             urgency = URGENCY_IMMEDIATE
+        prev_head = str(st.get("escalated_head") or "")
+        prev_urgency = str(st.get("card_urgency") or "")
+        first = (
+            st.get("escalated") != reason
+            or (bool(head_sha) and prev_head != head_sha)
+            or prev_urgency != urgency
+        )
         can_approve = True
         if first and self.owner_login:
             self.act(gh, "POST", f"/repos/{repo}/issues/{n}/assignees", {"assignees": [self.owner_login]})

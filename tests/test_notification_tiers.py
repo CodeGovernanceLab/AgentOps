@@ -909,6 +909,59 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
         self.assertEqual(classify_red_urgency(TIER_RED, ["owner_path"], reason="changes owner paths: config/foo.json"), URGENCY_DAILY_DIGEST)
         # Mixed urgent + non-urgent -> immediate (fail closed).
         self.assertEqual(classify_red_urgency(TIER_RED, ["governance_code", "secrets_iam"]), URGENCY_IMMEDIATE)
+        # should_be_red stays immediate.
+        self.assertEqual(classify_red_urgency(TIER_RED, ["should_be_red"]), URGENCY_IMMEDIATE)
+        self.assertEqual(classify_red_urgency(TIER_RED, ["owner_path"], reason="audit should_be_red"), URGENCY_IMMEDIATE)
+
+    def test_urgent_checks_run_before_owner_paths_and_dedupe_by_head_and_urgency(self):
+        from gates.notification_tier import URGENCY_DAILY_DIGEST, URGENCY_IMMEDIATE
+        # A file matching owner_paths that ALSO touches secrets/IAM must classify immediate, not daily_digest.
+        res = classify_pr_tier(
+            repo="Org/App",
+            pr={"head": {"sha": "a" * 40, "ref": "feat/x"}, "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"}},
+            pr_files=[
+                {
+                    "filename": ".github/workflows/ci.yml",
+                    "status": "modified",
+                    "additions": 1,
+                    "deletions": 0,
+                    "changes": 1,
+                    "patch": "@@ -1,1 +1,2 @@\n permissions: read-all\n+env: ${{ secrets.PROD_KEY }}\n",
+                }
+            ],
+            pol={"owner_paths": [".github/workflows/"]},
+            head_contents={".github/workflows/ci.yml": "permissions: read-all\nenv: ${{ secrets.PROD_KEY }}\n"},
+        )
+        self.assertEqual(res["tier"], TIER_RED)
+        self.assertEqual(res["urgency"], URGENCY_IMMEDIATE)
+        self.assertIn("secrets_iam", res["categories"])
+
+        # Dedupe by head_sha + urgency in Coordinator.escalate:
+        posted = []
+        class MiniGH:
+            def call(self, method, path, body=None):
+                if method == "POST" and path.endswith("/comments") and body and "@boss needs a human:" in body.get("body", ""):
+                    posted.append(body["body"])
+                return 200, {}
+            def pages(self, path):
+                return []
+        coord = al.Coordinator({"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss"}, token_fn=lambda *_: "t", client=lambda _: MiniGH(), out=lambda *_: None)
+        gh = MiniGH()
+        st = {}
+        ctx_digest = {"pr": {"head": {"sha": "a" * 40}, "title": "t"}, "pr_files": [], "tier": TIER_RED, "categories": ["owner_path"]}
+        coord.escalate(gh, "acme/app", 1, set(), None, st, "changes owner paths", context=ctx_digest)
+        self.assertEqual(len(posted), 1)
+        # Same reason + same head + same urgency -> deduped.
+        coord.escalate(gh, "acme/app", 1, {"needs-human"}, None, st, "changes owner paths", context=ctx_digest)
+        self.assertEqual(len(posted), 1)
+        # Same reason + same head + urgency upgraded to immediate -> posts fresh card!
+        ctx_imm = {"pr": {"head": {"sha": "a" * 40}, "title": "t"}, "pr_files": [], "tier": TIER_RED, "categories": ["owner_path", "secrets_iam"]}
+        coord.escalate(gh, "acme/app", 1, {"needs-human"}, None, st, "changes owner paths", context=ctx_imm)
+        self.assertEqual(len(posted), 2)
+        # Same reason + new head -> posts fresh card!
+        ctx_new = {"pr": {"head": {"sha": "b" * 40}, "title": "t"}, "pr_files": [], "tier": TIER_RED, "categories": ["owner_path", "secrets_iam"]}
+        coord.escalate(gh, "acme/app", 1, {"needs-human"}, None, st, "changes owner paths", context=ctx_new)
+        self.assertEqual(len(posted), 3)
 
 
 if __name__ == "__main__":

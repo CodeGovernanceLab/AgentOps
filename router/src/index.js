@@ -11,9 +11,7 @@ import {
   normalizeBotLogin,
   resolveLocale,
   signCallback,
-  signDigestCallback,
   verifyCallback,
-  verifyDigestCallback,
 } from "./telegram.js";
 
 const API = "https://api.github.com";
@@ -319,9 +317,7 @@ export {
   normalizeBotLogin,
   resolveLocale,
   signCallback,
-  signDigestCallback,
   verifyCallback,
-  verifyDigestCallback,
 };
 
 export function decisionCardAlert(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGIN, locale = "en", interactive = false) {

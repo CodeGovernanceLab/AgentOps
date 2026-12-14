@@ -228,85 +228,6 @@ export async function verifyCallback(secret, token, repo, pr, headSha, nowSec = 
   return { ok: false, error: "bad_token" };
 }
 
-export async function signDigestCallback(secret, op, idx, repo, pr, headSha, expSec) {
-  const head12 = String(headSha || "").slice(0, 12).toLowerCase();
-  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const msg = `d1|${op}|${idx}|${repo}|${pr}|${head12}|${expSec}`;
-  const mac = hex(await crypto.subtle.sign("HMAC", key, enc.encode(msg))).slice(0, 16);
-  return `d1:${op}:${idx}:${Number(expSec).toString(36)}:${head12}:${mac}`;
-}
-
-export async function verifyDigestCallback(secret, token, repo, pr, nowSec = Math.floor(Date.now() / 1000)) {
-  const parts = String(token || "").split(":");
-  if (parts[0] !== "d1" || parts.length !== 6) return { ok: false, error: "bad_token" };
-  const [, op, idxRaw, exp36, head12, mac] = parts;
-  if (!/^[aAhx]$/.test(op) || !/^\d+$/.test(idxRaw) || !/^[0-9a-z]+$/.test(exp36) || !/^[0-9a-f]{12}$/.test(head12) || !/^[0-9a-f]{16}$/.test(mac)) {
-    return { ok: false, error: "bad_token" };
-  }
-  const idx = Number(idxRaw);
-  const expSec = parseInt(exp36, 36);
-  if (!Number.isSafeInteger(idx) || idx < 1 || !Number.isSafeInteger(expSec)) return { ok: false, error: "bad_token" };
-  const expected = await signDigestCallback(secret, op, idx, repo, pr, head12, expSec);
-  if (!constantTimeEqual(token, expected)) return { ok: false, error: "bad_token" };
-  if (nowSec > expSec) return { ok: false, error: "expired", op, idx };
-  return { ok: true, op, idx, expSec, headRef: head12 };
-}
-
-export function parseDigestItems(text) {
-  const items = [];
-  const raw = String(text || "");
-  const re = /^\[(\d+)\]\s+([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)\s+\[head:([0-9a-f]{12})\][^\n]*$/gm;
-  let m;
-  while ((m = re.exec(raw)) !== null) {
-    items.push({
-      idx: Number(m[1]),
-      repo: m[2],
-      pr: Number(m[3]),
-      head12: m[4].toLowerCase(),
-      url: `https://github.com/${m[2]}/pull/${m[3]}`,
-      deploy: false,
-      canApprove: true,
-    });
-  }
-  return items;
-}
-
-function completedDigestIndices(text, items) {
-  const done = new Set();
-  const raw = String(text || "");
-  for (const item of items || []) {
-    const ref = `${item.repo}#${item.pr}`;
-    const escaped = ref.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const statusRe = new RegExp(`(?:✅\\s*(?:已批准|Approved)|⏸\\s*(?:已暂缓|Placed)|❌\\s*(?:已关闭|Closed)|⚠️\\s*\\[${item.idx}\\])\\s*${escaped}\\b`, "i");
-    if (statusRe.test(raw)) {
-      done.add(item.idx);
-    }
-  }
-  return done;
-}
-
-async function buildDigestKeyboard(items, secret, locale, nowSec, doneIndices = new Set()) {
-  const rows = [];
-  const exp = nowSec + INITIAL_TTL_SEC;
-  const zh = locale === "zh";
-  for (const item of items) {
-    if (doneIndices.has(item.idx)) continue;
-    const shortRepo = item.repo.split("/").pop() || item.repo;
-    const tag = `${shortRepo}#${item.pr}`;
-    rows.push([
-      {
-        text: zh ? `✅ 批准 ${tag}` : `✅ Approve ${tag}`,
-        callback_data: await signDigestCallback(secret, "a", item.idx, item.repo, item.pr, item.head12, exp),
-      },
-      {
-        text: zh ? `⏸ 暂缓 ${tag}` : `⏸ Hold ${tag}`,
-        callback_data: await signDigestCallback(secret, "h", item.idx, item.repo, item.pr, item.head12, exp),
-      },
-    ]);
-  }
-  return { inline_keyboard: rows };
-}
-
 function cleanBriefPart(text) {
   return String(text || "")
     .replace(/`/g, "")
@@ -363,7 +284,7 @@ export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINAT
   const tier = rawTierField ? normalizeTier(rawTierField.split(/\s+/)[0]) : (meta?.tier ? normalizeTier(meta.tier) : "RED");
   // GREEN PRs never send Owner decision cards (weekly report only).
   if (tier === "GREEN") return null;
-  // Non-urgent RED PRs batch into the single daily digest card instead of pushing immediately.
+  // Non-urgent RED PRs batch into the plain-text daily digest instead of immediate Telegram cards.
   if (tier === "RED" && meta?.urgency === "daily_digest") return null;
   const canApprove = /Add `owner-approved`/i.test(action);
   const indepBrief = cardField(body, "Independent diff brief");
@@ -550,18 +471,7 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
   }
 
   const baseText = stripConfirmBanner(cb.message.text || "");
-  const isDigestCb = String(cb.data || "").startsWith("d1:");
-  let target = null;
-  let digestItems = [];
-  let digestIdx = 0;
-  if (isDigestCb) {
-    const rawIdx = Number(String(cb.data || "").split(":")[2] || "0");
-    digestItems = parseDigestItems(baseText);
-    target = digestItems.find((it) => it.idx === rawIdx) || null;
-    digestIdx = rawIdx;
-  } else {
-    target = parseMessageTarget(baseText);
-  }
+  const target = parseMessageTarget(baseText);
   if (!target) {
     await answer(t.errBadToken, true);
     return new Response("ok\n", { status: 200 });
@@ -572,9 +482,7 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
     return new Response("forbidden\n", { status: 403 });
   }
 
-  const verified = isDigestCb
-    ? await verifyDigestCallback(secret, cb.data, target.repo, target.pr, nowSec)
-    : await verifyCallback(secret, cb.data, target.repo, target.pr, target.headSha, nowSec);
+  const verified = await verifyCallback(secret, cb.data, target.repo, target.pr, target.headSha, nowSec);
   if (!verified.ok) {
     await answer(verified.error === "expired" ? t.errExpired : t.errBadToken, true);
     return new Response("ok\n", { status: 200 });
@@ -601,20 +509,14 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
       ...(isApprove && deploy ? [t.confirmDeployWarn] : []),
       isApprove ? t.confirmApproveEffect(ref, shortSha) : t.confirmCloseEffect(ref, shortSha),
     ];
-    const confirmData = isDigestCb
-      ? await signDigestCallback(secret, confirmOp, digestIdx, repo, pr, headRef, confirmExp)
-      : await signCallback(secret, confirmOp, repo, pr, headRef, confirmExp);
-    const cancelData = isDigestCb
-      ? await signDigestCallback(secret, "x", digestIdx, repo, pr, headRef, confirmExp)
-      : await signCallback(secret, "x", repo, pr, headRef, confirmExp);
     const kb = {
       inline_keyboard: [
         [
           {
             text: isApprove ? t.btnConfirmApprove(shortSha) : t.btnConfirmClose(shortSha),
-            callback_data: confirmData,
+            callback_data: await signCallback(secret, confirmOp, repo, pr, headRef, confirmExp),
           },
-          { text: t.btnCancel, callback_data: cancelData },
+          { text: t.btnCancel, callback_data: await signCallback(secret, "x", repo, pr, headRef, confirmExp) },
         ],
         ...(url ? [[{ text: t.btnDiff, url: `${url}/files` }]] : []),
       ],
@@ -624,17 +526,13 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
     return new Response("ok\n", { status: 200 });
   }
 
-  const doneBefore = isDigestCb ? completedDigestIndices(baseText, digestItems) : new Set();
-
-  // Cancel confirmation -> restore initial card and buttons (keeping completed items excluded).
+  // Cancel confirmation -> restore initial card and buttons.
   if (verified.op === "x") {
-    const kb = isDigestCb
-      ? await buildDigestKeyboard(digestItems, secret, locale, nowSec, doneBefore)
-      : await buildInitialKeyboard(
-        { isPr: true, meta: { repo, pr, head_sha: headRef }, url, canApprove: target.canApprove, locale },
-        secret,
-        nowSec,
-      );
+    const kb = await buildInitialKeyboard(
+      { isPr: true, meta: { repo, pr, head_sha: headRef }, url, canApprove: target.canApprove, locale },
+      secret,
+      nowSec,
+    );
     await edit(baseText, kb);
     await answer(t.toastCancelled);
     return new Response("ok\n", { status: 200 });
@@ -652,16 +550,8 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
     await answer(`GitHub API error (${live.status})`, true);
     return new Response("ok\n", { status: 200 });
   }
-  const nextDigestKb = async (excludeIdx) => {
-    if (!isDigestCb) return { inline_keyboard: [] };
-    const nextDone = new Set(doneBefore);
-    nextDone.add(excludeIdx);
-    return buildDigestKeyboard(digestItems, secret, locale, nowSec, nextDone);
-  };
-
   if (live.data.state !== "open") {
-    const note = isDigestCb ? `⚠️ [${digestIdx}] ${ref}: ${t.errNotOpen(live.data.state)}` : t.errNotOpen(live.data.state);
-    await edit(`${baseText}\n\n${note}`, await nextDigestKb(digestIdx));
+    await edit(`${baseText}\n\n${t.errNotOpen(live.data.state)}`, { inline_keyboard: [] });
     await answer(t.errNotOpen(live.data.state), true);
     return new Response("ok\n", { status: 200 });
   }
@@ -669,8 +559,7 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
   const matchesHead = headRef.length === 40 ? liveHead === headRef.toLowerCase() : liveHead.startsWith(headRef.toLowerCase());
   if (!matchesHead) {
     const errText = t.errHeadChanged(liveHead.slice(0, 7) || "unknown");
-    const note = isDigestCb ? `⚠️ [${digestIdx}] ${ref}: ${errText}` : `⚠️ ${errText}`;
-    await edit(`${baseText}\n\n${note}`, await nextDigestKb(digestIdx));
+    await edit(`${baseText}\n\n⚠️ ${errText}`, { inline_keyboard: [] });
     await answer(errText, true);
     return new Response("ok\n", { status: 200 });
   }
@@ -682,7 +571,7 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
       await answer(`GitHub API error (${res.status})`, true);
       return new Response("ok\n", { status: 200 });
     }
-    await edit(`${baseText}\n\n${t.doneHeld(ref)}`, await nextDigestKb(digestIdx));
+    await edit(`${baseText}\n\n${t.doneHeld(ref)}`, { inline_keyboard: [] });
     await answer(t.toastDone);
     return new Response("ok\n", { status: 200 });
   }
@@ -699,7 +588,7 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
     if (existingLabels.has("needs-human")) {
       await ghPat(fetchImpl, "DELETE", `/repos/${repo}/issues/${pr}/labels/needs-human`, pat);
     }
-    await edit(`${baseText}\n\n${t.doneApproved(ref, shortSha)}`, await nextDigestKb(digestIdx));
+    await edit(`${baseText}\n\n${t.doneApproved(ref, shortSha)}`, { inline_keyboard: [] });
     await answer(t.toastDone);
     return new Response("ok\n", { status: 200 });
   }

@@ -2,8 +2,6 @@
 """Daily exception digest: list only needs-human and stalled open PRs across configured owners."""
 
 import datetime as dt
-import hashlib
-import hmac
 import json
 import os
 import re
@@ -18,7 +16,6 @@ BIN_DIR = Path(__file__).resolve().parent
 API = "https://api.github.com"
 TELEGRAM_API = "https://api.telegram.org"
 STATE_MARK = "<!-- agentops-state "
-DIGEST_TTL_SEC = 48 * 3600
 
 
 def norm_login(login: str) -> str:
@@ -46,34 +43,6 @@ def parse_coordinator_state(comments: list[dict], coordinator_login: str) -> dic
             except ValueError:
                 return {}
     return {}
-
-
-def _to_base36(n: int) -> str:
-    alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
-    v = max(0, int(n))
-    if v == 0:
-        return "0"
-    out = []
-    while v > 0:
-        v, rem = divmod(v, 36)
-        out.append(alphabet[rem])
-    return "".join(reversed(out))
-
-
-def sign_digest_callback(
-    secret: str,
-    op: str,
-    idx: int,
-    repo: str,
-    pr_num: int,
-    head_sha: str,
-    exp_sec: int,
-) -> str:
-    """Sign a per-item daily-digest callback token compatible with router/src/telegram.js."""
-    head12 = str(head_sha or "")[:12].lower()
-    msg = f"d1|{op}|{idx}|{repo}|{pr_num}|{head12}|{int(exp_sec)}"
-    mac = hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
-    return f"d1:{op}:{idx}:{_to_base36(int(exp_sec))}:{head12}:{mac}"
 
 
 def select_daily_red_digest_items(
@@ -115,7 +84,6 @@ def select_daily_red_digest_items(
             "url": str(pr.get("html_url") or f"https://github.com/{repo}/pull/{num}"),
             "head_sha": head_sha,
             "reason": str(st.get("escalated") or "non-urgent RED owner decision"),
-            "can_approve": bool(st.get("escalated_can_approve", True)),
         })
     items.sort(key=lambda it: (it["repo"], it["number"]))
     return items
@@ -124,19 +92,13 @@ def select_daily_red_digest_items(
 def build_daily_red_digest_messages(
     items: list[dict],
     *,
-    secret: str = "",
     locale: str = "en",
-    now_sec: int | None = None,
     max_chars: int = 3800,
-) -> list[tuple[str, dict | None]]:
-    """Split daily RED digest items into bounded Telegram messages so every button target stays in-message."""
+) -> list[str]:
+    """Format daily RED digest items into bounded plain-text Telegram messages with links only."""
     if not items:
         return []
     zh = str(locale or "en").lower().startswith("zh")
-    now_ts = int(now_sec if now_sec is not None else dt.datetime.now(dt.timezone.utc).timestamp())
-    exp_sec = now_ts + DIGEST_TTL_SEC
-
-    # First partition items into bounded chunks (leave room for header + Part X/Y).
     header_budget = 96
     chunks: list[list[dict]] = []
     cur: list[dict] = []
@@ -155,60 +117,29 @@ def build_daily_red_digest_messages(
     if cur:
         chunks.append(cur)
 
-    messages: list[tuple[str, dict | None]] = []
+    messages: list[str] = []
     total_parts = len(chunks)
     for part_no, chunk in enumerate(chunks, 1):
         part_suffix = f" ({part_no}/{total_parts})" if total_parts > 1 else ""
         header = (
-            f"🗓️ [RED 每日汇总{part_suffix}] 非紧急待审批 ({len(chunk)}/{len(items)} 项)"
+            f"🗓️ [RED 每日汇总{part_suffix}] 非紧急待审批 ({len(chunk)}/{len(items)} 项，请点链接审批)"
             if zh else
-            f"🗓️ [RED Daily Digest{part_suffix}] Non-urgent approvals ({len(chunk)}/{len(items)} item(s))"
+            f"🗓️ [RED Daily Digest{part_suffix}] Non-urgent approvals ({len(chunk)}/{len(items)} item(s); open links to review)"
         )
         lines = [header, ""]
-        rows: list[list[dict]] = []
         for idx, item in enumerate(chunk, 1):
             head12 = item["head_sha"][:12]
             reason = item["reason"][:100] + ("..." if len(item["reason"]) > 100 else "")
             lines.append(f"[{idx}] {item['repo']}#{item['number']} [head:{head12}] — {reason}")
             lines.append(item["url"])
-            if secret:
-                short_repo = item["repo"].split("/")[-1]
-                tag = f"{short_repo}#{item['number']}"
-                row = []
-                if item.get("can_approve", True):
-                    row.append({
-                        "text": f"✅ 批准 {tag}" if zh else f"✅ Approve {tag}",
-                        "callback_data": sign_digest_callback(secret, "a", idx, item["repo"], item["number"], item["head_sha"], exp_sec),
-                    })
-                row.append({
-                    "text": f"⏸ 暂缓 {tag}" if zh else f"⏸ Hold {tag}",
-                    "callback_data": sign_digest_callback(secret, "h", idx, item["repo"], item["number"], item["head_sha"], exp_sec),
-                })
-                rows.append(row)
-        text = "\n".join(lines)
-        markup = {"inline_keyboard": rows} if rows else None
-        messages.append((text, markup))
+        messages.append("\n".join(lines))
     return messages
 
 
-def build_daily_red_digest_telegram(
-    items: list[dict],
-    *,
-    secret: str = "",
-    locale: str = "en",
-    now_sec: int | None = None,
-) -> tuple[str, dict | None]:
-    """Return the first Telegram daily digest card (backward-compatible wrapper)."""
-    msgs = build_daily_red_digest_messages(items, secret=secret, locale=locale, now_sec=now_sec)
-    return msgs[0] if msgs else ("", None)
-
-
-def send_telegram_digest(token: str, chat_id: str, text: str, reply_markup: dict | None = None) -> bool:
+def send_telegram_digest(token: str, chat_id: str, text: str) -> bool:
     if not token or not chat_id or not text:
         return False
     payload: dict = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
-    if reply_markup:
-        payload["reply_markup"] = reply_markup
     req = urllib.request.Request(
         f"{TELEGRAM_API}/bot{token}/sendMessage",
         data=json.dumps(payload).encode("utf-8"),
@@ -386,12 +317,9 @@ def main() -> int:
     )
     tg_token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
     tg_chat = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
-    tg_secret = (os.environ.get("TELEGRAM_WEBHOOK_SECRET") or "").strip()
     if daily_red_items and tg_token and tg_chat and not dry_run:
-        for tg_text, tg_markup in build_daily_red_digest_messages(
-            daily_red_items, secret=tg_secret, locale=locale,
-        ):
-            if not send_telegram_digest(tg_token, tg_chat, tg_text, reply_markup=tg_markup):
+        for tg_text in build_daily_red_digest_messages(daily_red_items, locale=locale):
+            if not send_telegram_digest(tg_token, tg_chat, tg_text):
                 print("warning: daily RED digest Telegram delivery failed", file=sys.stderr)
 
     if not body:

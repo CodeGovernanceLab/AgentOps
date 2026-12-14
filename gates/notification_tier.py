@@ -36,13 +36,15 @@ URGENT_RED_CATEGORIES = frozenset({
     "coordinator_self",
     "uncertain",
     "incident",
+    "should_be_red",
     "workflow_untrusted_pin",
     "workflow_unverified_pin",
     "workflow_mixed",
 })
 _URGENT_REASON_RE = re.compile(
     r"\b(?:no progress|waiting too long|refused the merge|behind base|incident|failed|"
-    r"deploy|secret|iam|oidc|money|trading|live switch|funds-path|unattended|loosen|bypass)\b",
+    r"deploy|secret|iam|oidc|money|trading|live switch|funds-path|unattended|loosen|bypass|"
+    r"should[_-]?be[_-]?red)\b",
     re.I,
 )
 
@@ -1142,13 +1144,14 @@ def classify_pr_tier(
         changed = added + removed
         is_doc = all(DOC_EXT_RE.search(p) for p in paths)
 
-        # 1. Explicit repo/org owner_paths & always-red paths.
+        # 1. Explicit repo/org always-red paths. Record custom owner_paths without
+        # short-circuiting so urgent checks (money/trading, deploys, secrets/IAM,
+        # rule loosening) ALWAYS run before urgency is decided.
         if any(_matches_rule(p, rule) for p in paths for rule in custom_red_paths):
             mark(TIER_RED, f"touches protected red path `{fname}`", "money_trading")
             continue
         if any(_matches_rule(p, rule) for p in paths for rule in custom_owner_paths):
             mark(TIER_RED, f"changes owner paths: {fname}", "owner_path")
-            continue
 
         # 2. Always-RED money/trading controls (approval/frozen files, live switches, limits, risk tier).
         if any(APPROVAL_PATH_RE.search(_norm_path(p)) or APPROVAL_PATH_RE.search(p) for p in paths):
