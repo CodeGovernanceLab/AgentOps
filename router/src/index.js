@@ -19,6 +19,7 @@ const TELEGRAM_API = "https://api.telegram.org";
 const UA = "agentops-router";
 const enc = new TextEncoder();
 const NEEDS_FIX_LABEL = "agent:needs-fix";
+const OPS_LABEL_RE = /^agentops:(?:run|disable|enable)(?:\/[\w.-]+\.ya?ml)?$/;
 const DISPATCH_STATUS_CONTEXTS = new Set(["risk-gate", "ai-review", "clearing-label"]);
 const DISPATCH_SUITE_CONCLUSIONS = new Set(["success", "failure", "cancelled", "timed_out"]);
 const ALERT_WORKFLOW_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure"]);
@@ -33,7 +34,7 @@ const IGNORED_ALERT_WORKFLOW_NAMES = new Set([
   "pr review signal",
   "governance pin audit",
 ]);
-const CRITICAL_ALERT_WORKFLOW_RE = /\b(deploy(?:ment)?|release|rollback|live|trad(?:e|ing)|prod(?:uction)?|publish|autoland|router)\b/i;
+const CRITICAL_ALERT_WORKFLOW_RE = /\b(deploy(?:ment)?|release|rollback|live|trad(?:e|ing)|prod(?:uction)?|publish|autoland|router|heartbeat|runtime[- ]guard|dead-?man|token[- ]refresh|health[- ]monitor)\b|\brefresh\b.*\btoken\b/i;
 const DEFAULT_MAX_STALE_MINUTES = 150;
 const DEFAULT_ALERT_LOOKBACK_MINUTES = 130;
 
@@ -76,6 +77,18 @@ export function targets(event, p, builderLogin, allowedOwners = "", reviewerLogi
     case "pull_request_review":
       if (p.action !== "submitted" || !fromBuilder(p.pull_request)) return [];
       return [{ repo, ref: String(p.pull_request.number) }];
+    case "issues": {
+      if (!["opened", "labeled"].includes(p.action)) return [];
+      const issue = p.issue;
+      if (!issue || issue.pull_request || issue.number == null) return [];
+      if (issue.state && issue.state !== "open") return [];
+      if (!fromBuilder(issue)) return [];
+      const labels = p.action === "labeled"
+        ? [p.label?.name || ""]
+        : (issue.labels || []).map((lb) => lb?.name || "");
+      if (!labels.some((name) => OPS_LABEL_RE.test(String(name)))) return [];
+      return [{ repo, ref: `ops:${issue.number}` }];
+    }
     case "issue_comment": {
       if (!["created", "edited"].includes(p.action)) return [];
       if (!p.issue?.pull_request || p.issue?.number == null) return [];
