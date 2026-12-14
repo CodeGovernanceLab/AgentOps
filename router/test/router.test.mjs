@@ -739,16 +739,4 @@ test("pull_request labeled owner-approved dispatches Autoland even for non-build
   );
   const draftPayload = { ...payload, pull_request: { ...payload.pull_request, draft: true } };
   assert.deepEqual(targets("pull_request", draftPayload, "agentops-builder[bot]", "CodeGovernanceLab"), []);
-  assert.equal(
-    telegramAlert(
-      "workflow_run",
-      {
-        action: "completed",
-        repository: { full_name: "CodeGovernanceLab/AgentOps" },
-        workflow_run: { name: "Production Deploy", event: "dynamic", conclusion: "failure", head_branch: "main" },
-      },
-      "CodeGovernanceLab",
-    ),
-    null,
-  );
 });

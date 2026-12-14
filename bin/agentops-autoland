@@ -2138,7 +2138,16 @@ class Coordinator:
         commits_unavailable = False
         if any(matches_unattended_funds_deny_list(p, unattended_funds_paths) for p in touched_paths):
             try:
-                pr_commits = gh.pages(f"/repos/{repo}/pulls/{n}/commits") or []
+                fetched_commits = gh.pages(f"/repos/{repo}/pulls/{n}/commits")
+                expected_commits = pr.get("commits")
+                if not isinstance(fetched_commits, list):
+                    pr_commits = None
+                    commits_unavailable = True
+                elif isinstance(expected_commits, int) and expected_commits > 0 and len(fetched_commits) < expected_commits:
+                    pr_commits = None
+                    commits_unavailable = True
+                else:
+                    pr_commits = fetched_commits
             except Exception:
                 pr_commits = None
                 commits_unavailable = True
