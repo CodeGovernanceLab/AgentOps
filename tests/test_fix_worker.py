@@ -541,6 +541,50 @@ class FixWorkerTests(unittest.TestCase):
         self.assertIn("`bin/tool:42`", captured[0])
         self.assertIn("Handle empty payload cleanly", captured[0])
 
+    def test_autofix_token_role_and_autofix_bot_claim_race(self):
+        from unittest import mock
+
+        roles_requested: list[tuple[str, str]] = []
+
+        class AutofixClaimFakeGitHub(FakeGitHub):
+            def call(self, method: str, path: str, body=None, accept=None):
+                self.writes.append((method, path, body))
+                if method == "POST" and path.endswith("/comments"):
+                    self.extra_comments.append({
+                        "id": self.claim_id,
+                        "user": {"login": "agentops-autofix[bot]", "type": "Bot"},
+                        "body": body["body"],
+                    })
+                    return 201, {"id": self.claim_id}
+                return super().call(method, path, body, accept)
+
+        gh = AutofixClaimFakeGitHub({
+            f"/repos/{REPO}/pulls/7": make_pr(body="Summary\n\nAgent: actions-autofix@github\n"),
+            f"/repos/{REPO}/issues/7/comments": [],
+        })
+        w = fw.FixWorker(
+            {
+                "AGENTOPS_AGENT": "actions-autofix@github",
+                "AGENTOPS_AUTOFIX_APP_ID": "9999999",
+                "AGENTOPS_AUTOFIX_LOGIN": "agentops-autofix[bot]",
+                "AGENTOPS_FIX_TOKEN_ROLE": "autofix",
+                "AGENTOPS_FIX_RUNNER": "opencode run",
+            },
+            token_fn=lambda role, owner: (roles_requested.append((role, owner)) or "tok"),
+            client=lambda tok: gh,
+            out=lambda *_: None,
+            run_cmd=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+        )
+        with mock.patch.object(fw.FixWorker, "_prepare_worktree", return_value=(Path("/tmp/m"), Path("/tmp/w"))):
+            with mock.patch.object(fw.FixWorker, "_cleanup_worktree"):
+                outcome, _ = w.process_pr(REPO, 7)
+        self.assertEqual(outcome, "acted")
+        self.assertEqual(roles_requested, [("autofix", "acme")])
+        # Active autofix-authored claim blocks duplicate attempt on the same head.
+        attempts, active = fw.head_claim_attempts(gh.extra_comments, w.claim_bots, SHA1)
+        self.assertEqual(attempts, 1)
+        self.assertTrue(active)
+
 
 if __name__ == "__main__":
     unittest.main()

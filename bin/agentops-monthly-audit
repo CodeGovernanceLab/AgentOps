@@ -56,6 +56,7 @@ from gates.notification_tier import (
     TIER_RED,
     WORKFLOW_PATH_RE,
     classify_pr_tier,
+    collect_cursor_pages,
 )
 
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
@@ -406,6 +407,9 @@ def audit_pr_item(
     pr_obj: dict | None = None,
     comments: list[dict] | None = None,
     builder_login: str = "cgl-agent-builder",
+    owner_login: str = "",
+    autofix_login: str = "agentops-autofix",
+    push_activity: list[dict] | None = None,
     base_contents: dict[str, str | None] | None = None,
     head_contents: dict[str, str | None] | None = None,
     audit_model_fn=None,
@@ -420,6 +424,9 @@ def audit_pr_item(
         pol=pol or {},
         comments=comments,
         builder_login=builder_login,
+        owner_login=owner_login,
+        autofix_login=autofix_login,
+        push_activity=push_activity,
         base_contents=base_contents or {},
         head_contents=head_contents or {},
     )
@@ -589,7 +596,7 @@ def token_for(owner: str) -> str:
     return out
 
 
-def gh_call(token: str, method: str, path: str, body=None):
+def gh_call_with_link(token: str, method: str, path: str, body=None):
     url = path if path.startswith("http") else f"{API}{path}"
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {
@@ -602,8 +609,14 @@ def gh_call(token: str, method: str, path: str, body=None):
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     with urllib.request.urlopen(req, timeout=30) as resp:
+        link = resp.headers.get("Link") or "" if resp.headers else ""
         raw = resp.read().decode("utf-8")
-        return resp.status, (json.loads(raw) if raw else None)
+        return resp.status, (json.loads(raw) if raw else None), link
+
+
+def gh_call(token: str, method: str, path: str, body=None):
+    status, data, _ = gh_call_with_link(token, method, path, body)
+    return status, data
 
 
 def gh_file_text(token: str, repo: str, path: str, ref: str) -> str | None:
@@ -739,6 +752,18 @@ def collect_auto_approved(
     return items
 
 
+def _fetch_pr_push_activity(token: str, item: dict, *, max_pages: int = 10) -> list[dict] | None:
+    head_ref = str(((item.get("_pr") or {}).get("head") or {}).get("ref") or "").strip()
+    if not head_ref:
+        return None
+    first_url = f"/repos/{item['repo']}/activity?ref={urllib.parse.quote(head_ref, safe='')}&per_page=100"
+    return collect_cursor_pages(
+        lambda url: gh_call_with_link(token, "GET", url),
+        first_url,
+        max_pages=max_pages,
+    )
+
+
 def main() -> int:
     owners = os.environ.get("AGENTOPS_OWNERS", "").split()
     if not owners:
@@ -749,6 +774,7 @@ def main() -> int:
     seed = os.environ.get("AGENTOPS_AUDIT_SEED", "").strip() or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m")
     coordinator_login = os.environ.get("AGENTOPS_COORDINATOR_LOGIN", "cgl-agent-coordinator").strip()
     builder_login = os.environ.get("AGENTOPS_BUILDER_LOGIN", "cgl-agent-builder").strip()
+    autofix_login = os.environ.get("AGENTOPS_AUTOFIX_LOGIN", "agentops-autofix").strip()
     owner_login = os.environ.get("AGENTOPS_OWNER_LOGIN", "").strip()
     dry_run = os.environ.get("AGENTOPS_DRY_RUN", "").lower() in ("1", "true", "yes")
     roster = load_monthly_roster()
@@ -776,20 +802,14 @@ def main() -> int:
                     head_contents[fname] = gh_file_text(tokens[owner], item["repo"], fname, item["head_sha"])
                 if f.get("status") == "modified" and item.get("base_sha"):
                     base_contents[fname] = gh_file_text(tokens[owner], item["repo"], fname, item["base_sha"])
+        push_activity = _fetch_pr_push_activity(tokens[owner], item)
         excerpt_bytes = len(build_diff_excerpt(pr_files, redact_fn=redact_diff).encode("utf-8"))
         chosen_models = models_complex if excerpt_bytes >= COMPLEX_EVIDENCE_BYTES else models_standard
-        results.append(
-            audit_pr_item(
-                item,
-                pr_files,
-                chosen_models,
-                pr_obj=item.get("_pr"),
-                comments=item.get("_comments"),
-                builder_login=builder_login,
-                base_contents=base_contents,
-                head_contents=head_contents,
-            )
-        )
+        results.append(audit_pr_item(
+            item, pr_files, chosen_models, pr_obj=item.get("_pr"), comments=item.get("_comments"),
+            builder_login=builder_login, owner_login=owner_login, autofix_login=autofix_login,
+            push_activity=push_activity, base_contents=base_contents, head_contents=head_contents,
+        ))
 
     summary_md = format_audit_report(
         results, total_auto_approved=len(all_auto), models=models_standard, days=days, include_private_details=True

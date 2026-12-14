@@ -8,7 +8,8 @@ over without copying credentials around.
 
 | Role | Does | Runs on | Holds |
 | --- | --- | --- | --- |
-| developer (`workstation`) | coding agents push branches and open pull requests | any development host | Broker device token (or per-host Builder key), model logins |
+| developer (`workstation`) | coding agents push branches and open pull requests | any development host | Broker device token (Builder App key stays in `AgentOpsBroker` only), model logins |
+| autofix (`builder` env) | hosted `Builder autofix` fixes `agent:needs-fix` PRs unattended | the `Builder autofix` workflow (GitHub Actions) | dedicated `agentops-autofix` App key (`AUTOFIX_APP_PRIVATE_KEY`, no Builder/Coordinator keys) |
 | executor | runs coding agents for a developer host and returns patches | any host | model logins only |
 | coordinator | evaluates and merges green Builder pull requests | the `Autoland` workflow (GitHub Actions) | Coordinator key in a main-only environment secret |
 | reviewer | advisory AI review comments (optional receipt-based bots) | GitHub reviewer App (e.g. Codex) | its own keys |

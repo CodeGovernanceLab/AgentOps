@@ -21,7 +21,12 @@ agentops-router Cron Trigger (every 30 minutes)
 2. **Repository variables** (this repository): `AGENTOPS_OWNERS` (space
    separated accounts), `AGENTOPS_OWNER_LOGIN` (who is assigned on
    `needs-human`), `AGENTOPS_COORDINATOR_APP_ID`, `AGENTOPS_CI_APP_ID`,
-   `AGENTOPS_BUILDER_LOGIN` (Builder App bot login),
+   `AGENTOPS_BUILDER_LOGIN` (Builder App bot login; Builder App key stays
+   exclusively in `AgentOpsBroker`),
+   `AGENTOPS_AUTOFIX_APP_ID`, `AGENTOPS_AUTOFIX_LOGIN` (dedicated
+   `agentops-autofix[bot]` App used exclusively by hosted `Builder autofix`),
+   `AGENTOPS_FIX_RUNNER` (required command for hosted `Builder autofix`, e.g.
+   `opencode run`),
    `AGENTOPS_AUTHORS` (space separated PR authors Autoland acts for;
    default: the Builder bot; add a user login to include PRs that agents opened
    under that account), `AGENTOPS_COORDINATOR_LOGIN` (forwarded to both Autoland
@@ -41,15 +46,18 @@ agentops-router Cron Trigger (every 30 minutes)
    `Workers Scripts: Edit`), `CLOUDFLARE_ACCOUNT_ID`,
    `ROUTER_WEBHOOK_SECRET` (random), `ROUTER_COORDINATOR_PRIVATE_KEY`, and
    optionally `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
-5. **Deploy**: a merge to `main` that touches `router/` deploys automatically; run the
+5. **`builder` environment** (deployment branch `main` only): secrets
+   `AUTOFIX_APP_PRIVATE_KEY` (private key of the dedicated `agentops-autofix`
+   GitHub App, **never** the Builder App key) and `OPENCODE_API_KEY`.
+6. **Deploy**: a merge to `main` that touches `router/` deploys automatically; run the
    "Deploy webhook router" workflow by hand for the first deploy or a redeploy. The log
    shows the `workers.dev` URL.
-6. **Webhook** on the Coordinator App: active, URL = router, secret =
+7. **Webhook** on the Coordinator App: active, URL = router, secret =
    `ROUTER_WEBHOOK_SECRET`, events *Check suite*, *Issues*, *Issue comments*,
    *Pull request*, *Pull request review*, *Status*, *Workflow job*, *Workflow run*.
-7. **Repository rules**: do not require conversation resolution (review gating
-   uses head-bound receipts).
-8. Remove Coordinator keys from development hosts.
+8. **Repository rules**: do not require conversation resolution (review gating
+   uses head-bound receipts; AI review defaults to `advisory`).
+9. Remove Coordinator keys from development hosts.
 
 ## Behaviour
 
