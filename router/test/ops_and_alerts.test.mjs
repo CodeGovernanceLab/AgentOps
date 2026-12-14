@@ -122,11 +122,19 @@ test("evaluateRuntimeWorkflowSignal enforces 2-failure threshold (1 for trading)
   // Subsequent success -> silent.
   assert.equal(evaluateRuntimeWorkflowSignal([r5, r4, r3, r2, r1], r6, { repo: "QuantStrategyLab/QuantRuntimeSettings" }).action, "suppress");
 
-  // 2) Trading-path job (threshold = 1): alerts on 1st failure, dedupes same day, recovers once.
-  const t1 = mk(11, "failure", "2026-12-14T14:30:00Z", "Live Trading Rebalance");
-  const t2 = mk(12, "failure", "2026-12-14T17:30:00Z", "Live Trading Rebalance");
-  const t3 = mk(13, "success", "2026-12-14T18:00:00Z", "Live Trading Rebalance");
-  assert.equal(isTradingPathWorkflow("QuantStrategyLab/InteractiveBrokersPlatform", "Live Trading Rebalance"), true);
+  // 2) Trading-path job (explicit registry, threshold = 1): alerts on 1st failure, dedupes same day, recovers once.
+  const mkTrading = (id, conclusion, ts) => ({
+    id,
+    name: "Execution Report Heartbeat",
+    path: ".github/workflows/execution-report-heartbeat.yml",
+    conclusion,
+    event: "schedule",
+    updated_at: ts,
+  });
+  const t1 = mkTrading(11, "failure", "2026-12-14T14:30:00Z");
+  const t2 = mkTrading(12, "failure", "2026-12-14T17:30:00Z");
+  const t3 = mkTrading(13, "success", "2026-12-14T18:00:00Z");
+  assert.equal(isTradingPathWorkflow("QuantStrategyLab/InteractiveBrokersPlatform", ".github/workflows/execution-report-heartbeat.yml"), true);
   assert.equal(evaluateRuntimeWorkflowSignal([], t1, { repo: "QuantStrategyLab/InteractiveBrokersPlatform" }).action, "alert");
   assert.equal(evaluateRuntimeWorkflowSignal([t1], t2, { repo: "QuantStrategyLab/InteractiveBrokersPlatform" }).reason, "deduped_today");
   assert.equal(evaluateRuntimeWorkflowSignal([t2, t1], t3, { repo: "QuantStrategyLab/InteractiveBrokersPlatform" }).action, "recover");

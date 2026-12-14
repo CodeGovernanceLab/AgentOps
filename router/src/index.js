@@ -4,6 +4,12 @@
 // or head sha), and sends repository_dispatch events to the AgentOps repository.
 
 import {
+  PRODUCTION_NON_SCHEDULE_WORKFLOW_FILES,
+  lookupIgnoredWorkflow,
+  lookupTradingPathWorkflow,
+  normalizeWorkflowFile,
+} from "./alert_registries.js";
+import {
   buildDecisionCardPayload,
   buildInitialKeyboard,
   evaluatePatExpiries,
@@ -39,8 +45,9 @@ const IGNORED_ALERT_WORKFLOW_EVENTS = new Set([
   "check_suite",
   "check_run",
 ]);
-// Background best-effort workers, PR CI, docs checks, Dependabot, and analysis runs never page Telegram.
-const IGNORED_ALERT_WORKFLOW_NAMES = new Set([
+// Fallback name filters used ONLY when a synthetic test payload omits `workflow_run.path`.
+// Real GitHub `workflow_run` payloads always carry `path` and use the explicit registries in `./alert_registries.js`.
+const LEGACY_IGNORED_WORKFLOW_NAMES = new Set([
   "builder autofix",
   "daily digest",
   "weekly merge report",
@@ -50,9 +57,8 @@ const IGNORED_ALERT_WORKFLOW_NAMES = new Set([
   "governance pin audit",
   "refresh opencode go models",
 ]);
-const IGNORED_ALERT_WORKFLOW_NAME_RE = /\b(ci|test(?:s|ing)?|lint|actionlint|docs?(?:[- ]?(?:check|acceptance|lint))?|dependabot|codeql|analy[sz](?:e|is)|hygiene|autofix|daily[- ]digest|weekly[- ]?(?:merge[- ]?)?report|monthly[- ]audit|pr[- ]risk[- ]gate|pr[- ]review|pin[- ]audit|structural[- ]ratchet|secret[- ]scan|live[- ]readonly[- ]verify|live[- ]ui[- ]audit)\b/i;
-const TRADING_PATH_WORKFLOW_RE = /\b(trad(?:e|ing)|live[- ]?(?:exec|order|rebalance|run|session|switch)|rebalance|order[- ]?(?:exec|router|sync)|execution|shadow[- ]?v2|v2[- ]?s4|strategy[- ]?run|position[- ]?sync|broker[- ]?(?:exec|sync))\b/i;
-const PRODUCTION_RUNTIME_WORKFLOW_RE = /\b(deploy(?:ment)?|release|rollback|prod(?:uction)?|publish|autoland|router|heartbeat|runtime[- ]?guard|dead-?man|token[- ]?refresh|credential[- ]?(?:refresh|expir\w*|check)|data[- ]?(?:freshness|stale|completeness)|snapshot[- ]?(?:completeness|pipeline)|health[- ]?monitor|schedule[- ]?watchdog)\b|\brefresh\b.*\btoken\b/i;
+const LEGACY_IGNORED_NAME_RE = /\b(ci|test(?:s|ing)?|lint|actionlint|docs?(?:[- ]?(?:check|acceptance|lint))?|dependabot|codeql|analy[sz](?:e|is)|hygiene|autofix|daily[- ]digest|weekly[- ]?(?:merge[- ]?)?report|monthly[- ]audit|pr[- ]risk[- ]gate|pr[- ]review|pin[- ]audit|structural[- ]ratchet|secret[- ]scan|live[- ]?read[- ]?only[- ]?(?:ui[- ]?)?(?:verify|audit)|live[- ]ui[- ]audit)\b/i;
+const LEGACY_NON_SCHEDULE_DEPLOY_RE = /\b(deploy(?:ment)?|release|rollback|autoland|router)\b/i;
 const DEFAULT_MAX_STALE_MINUTES = 150;
 const DEFAULT_ALERT_LOOKBACK_MINUTES = 130;
 const HEALTH_CRON = "7,37 * * * *";
@@ -69,13 +75,8 @@ export function utcDayKey(tsRaw, fallbackMs = Date.now()) {
   return new Date(effective).toISOString().slice(0, 10);
 }
 
-export function isTradingPathWorkflow(repo = "", workflowName = "") {
-  const name = String(workflowName || "").trim();
-  if (!name) return false;
-  if (TRADING_PATH_WORKFLOW_RE.test(name)) return true;
-  const loweredRepo = String(repo || "").toLowerCase();
-  return /\b(interactivebrokers|charlesschwab|firstrade|longbridge|shadowresearch|strategies)\b/.test(loweredRepo)
-    && /\b(run|eod|intraday|session|sync|reconcile)\b/i.test(name);
+export function isTradingPathWorkflow(repo = "", workflowPath = "") {
+  return Boolean(lookupTradingPathWorkflow(repo, workflowPath));
 }
 
 export function evaluateCronSignal(signalKey, failed, nowMs = Date.now(), threshold = 2) {
@@ -409,25 +410,51 @@ export function decisionCardAlert(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGI
   return payload ? payload.text : null;
 }
 
-export function isMonitoredRuntimeWorkflow(run, alertWorkflows = "", defaultBranch = "") {
+export function isMonitoredRuntimeWorkflow(run, alertWorkflows = "", defaultBranch = "", repo = "") {
   if (!run || typeof run !== "object") return false;
-  if (IGNORED_ALERT_WORKFLOW_EVENTS.has(run.event || "")) return false;
+  const event = String(run.event || "");
+  if (IGNORED_ALERT_WORKFLOW_EVENTS.has(event)) return false;
   if (defaultBranch && run.head_branch && run.head_branch !== defaultBranch) return false;
+
+  const workflowPath = String(run.path || run.workflow_path || "").trim();
+  const file = normalizeWorkflowFile(workflowPath);
   const name = String(run.name || "").trim();
-  const lowered = name.toLowerCase();
-  if (!lowered || IGNORED_ALERT_WORKFLOW_NAMES.has(lowered)) return false;
+  const loweredName = name.toLowerCase();
+  if (!file && !loweredName) return false;
+
   const custom = String(alertWorkflows || "")
     .split(/[\n,]+/)
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
-  if (custom.length) return custom.includes(lowered);
-  if (IGNORED_ALERT_WORKFLOW_NAME_RE.test(name)) return false;
-  return TRADING_PATH_WORKFLOW_RE.test(name) || PRODUCTION_RUNTIME_WORKFLOW_RE.test(name);
+  if (custom.length) {
+    return (file && custom.includes(file)) || (loweredName && custom.includes(loweredName));
+  }
+
+  // 1) Explicit trading-path registry (always monitored on default branch, threshold = 1).
+  if (workflowPath && lookupTradingPathWorkflow(repo, workflowPath)) return true;
+
+  // 2) Explicit IGNORE registry (repo + workflow file, plus standard CI/governance filenames).
+  if (workflowPath && lookupIgnoredWorkflow(repo, workflowPath)) return false;
+
+  // 3) Fail-safe rule for default-branch `schedule`: every non-ignored scheduled workflow alerts (threshold = 2).
+  if (event === "schedule") {
+    if (workflowPath) return true;
+    if (LEGACY_IGNORED_WORKFLOW_NAMES.has(loweredName) || LEGACY_IGNORED_NAME_RE.test(name)) return false;
+    return true;
+  }
+
+  // 4) Non-schedule default-branch runs (push / workflow_dispatch / repository_dispatch):
+  //    alert only on explicit production deploy/core-runtime workflows.
+  if (workflowPath) {
+    return PRODUCTION_NON_SCHEDULE_WORKFLOW_FILES.has(file);
+  }
+  if (LEGACY_IGNORED_WORKFLOW_NAMES.has(loweredName) || LEGACY_IGNORED_NAME_RE.test(name)) return false;
+  return LEGACY_NON_SCHEDULE_DEPLOY_RE.test(name);
 }
 
-export function shouldAlertWorkflowRun(run, alertWorkflows = "", defaultBranch = "") {
+export function shouldAlertWorkflowRun(run, alertWorkflows = "", defaultBranch = "", repo = "") {
   if (!run || !ALERT_WORKFLOW_CONCLUSIONS.has(run.conclusion || "")) return false;
-  return isMonitoredRuntimeWorkflow(run, alertWorkflows, defaultBranch);
+  return isMonitoredRuntimeWorkflow(run, alertWorkflows, defaultBranch, repo);
 }
 
 export function evaluateRuntimeWorkflowSignal(runs, currentRun, opts = {}) {
@@ -435,7 +462,8 @@ export function evaluateRuntimeWorkflowSignal(runs, currentRun, opts = {}) {
     return { action: "suppress", reason: "missing_run", threshold: 2 };
   }
   const repo = String(opts.repo || "");
-  const tradingPath = isTradingPathWorkflow(repo, currentRun.name || "");
+  const workflowPath = String(currentRun.path || currentRun.workflow_path || opts.workflowPath || "");
+  const tradingPath = isTradingPathWorkflow(repo, workflowPath);
   const threshold = Number.isInteger(opts.threshold) && opts.threshold >= 1
     ? opts.threshold
     : (tradingPath ? 1 : 2);
@@ -542,11 +570,11 @@ export async function resolveWorkflowRunAlert(
   const owners = String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((o) => o.toLowerCase());
   if (!owners.includes(repo.split("/")[0].toLowerCase())) return null;
   const defaultBranch = p.repository?.default_branch || "";
-  if (!isMonitoredRuntimeWorkflow(run, env.ALERT_WORKFLOWS || "", defaultBranch)) return null;
+  if (!isMonitoredRuntimeWorkflow(run, env.ALERT_WORKFLOWS || "", defaultBranch, repo)) return null;
   const conclusion = String(run.conclusion || "");
   if (conclusion !== "success" && !ALERT_WORKFLOW_CONCLUSIONS.has(conclusion)) return null;
 
-  const tradingPath = isTradingPathWorkflow(repo, run.name || "");
+  const tradingPath = isTradingPathWorkflow(repo, run.path || run.workflow_path || "");
   let runs = null;
   if (env.COORDINATOR_APP_ID && env.COORDINATOR_PRIVATE_KEY && run.workflow_id) {
     try {
@@ -596,7 +624,7 @@ export function telegramAlert(
   if (event === "workflow_run") {
     const run = p.workflow_run;
     const defaultBranch = p.repository?.default_branch || "";
-    if (p.action !== "completed" || !shouldAlertWorkflowRun(run, alertWorkflows, defaultBranch)) return null;
+    if (p.action !== "completed" || !shouldAlertWorkflowRun(run, alertWorkflows, defaultBranch, repo)) return null;
     return formatWorkflowAlert(repo, run, locale);
   }
   // Escalations are announced once, from the decision card Autoland posts with the needs-human label.

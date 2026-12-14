@@ -176,11 +176,13 @@ test("telegramAlert: critical workflow_run failures and Autoland decision cards 
   assert.match(zhMsg, /你要做:/);
   const sfMsg = telegramAlert("workflow_run", wf({ name: "Autoland", event: "repository_dispatch", conclusion: "startup_failure" }), OWNERS, undefined, "", "zh");
   assert.match(sfMsg, /结论: startup_failure/);
-  // Background best-effort workers and routine non-critical workflows stay quiet.
+  // Background best-effort workers and routine ignored workflows stay quiet;
+  // unignored default-branch `schedule` workflows fail safe (monitored at threshold 2).
   assert.equal(telegramAlert("workflow_run", wf({ name: "Builder autofix", event: "repository_dispatch" }), OWNERS), null);
   assert.equal(telegramAlert("workflow_run", wf({ name: "Daily digest", event: "schedule" }), OWNERS), null);
-  assert.equal(telegramAlert("workflow_run", wf({ name: "nightly-sync", event: "schedule" }), OWNERS), null);
-  assert.equal(shouldAlertWorkflowRun({ name: "nightly-sync", event: "schedule", conclusion: "failure" }, "nightly-sync"), true);
+  assert.match(telegramAlert("workflow_run", wf({ name: "nightly-sync", event: "schedule" }), OWNERS), /nightly-sync/);
+  assert.equal(telegramAlert("workflow_run", wf({ name: "nightly-sync", path: ".github/workflows/nightly-sync.yml", event: "workflow_dispatch" }), OWNERS), null);
+  assert.equal(shouldAlertWorkflowRun({ name: "nightly-sync", event: "workflow_dispatch", conclusion: "failure" }, "nightly-sync"), true);
   assert.equal(telegramAlert("workflow_run", wf({ conclusion: "success" }), OWNERS), null);
   assert.equal(telegramAlert("workflow_run", wf({ event: "pull_request" }), OWNERS), null);
   assert.equal(telegramAlert("workflow_run", wf({ event: "pull_request_target" }), OWNERS), null);
@@ -284,14 +286,22 @@ test("sendTelegramAlert and fetch: forwards workflow_run failure without failing
   assert.equal((await worker.fetch(reqQuiet, env)).status, 204);
   assert.equal(calls.length, 0);
 
-  // Trading-path workflow alerts immediately on 1st failure (fail closed even without history lookup).
+  // Trading-path workflow (explicit registry) alerts immediately on 1st failure (fail closed even without history lookup).
+  const envQsl = { ...env, ALLOWED_OWNERS: `${OWNERS},QuantStrategyLab` };
   const body = JSON.stringify({
     action: "completed",
-    repository: repo,
-    workflow_run: { name: "Live Trading Execution", event: "schedule", conclusion: "failure", head_branch: "main", html_url: "https://github.com/o/r/actions/runs/3" },
+    repository: { full_name: "QuantStrategyLab/CharlesSchwabPlatform", default_branch: "main" },
+    workflow_run: {
+      name: "Execution Report Heartbeat",
+      path: ".github/workflows/execution-report-heartbeat.yml",
+      event: "schedule",
+      conclusion: "failure",
+      head_branch: "main",
+      html_url: "https://github.com/QuantStrategyLab/CharlesSchwabPlatform/actions/runs/3",
+    },
   });
   const req = new Request("https://router.example/", { method: "POST", body, headers: { "x-github-event": "workflow_run", "x-hub-signature-256": sign("w", body) } });
-  const res = await worker.fetch(req, env);
+  const res = await worker.fetch(req, envQsl);
   assert.equal(res.status, 202);
   assert.equal(calls.length, 1);
   assert.equal(calls[0][0], "https://api.telegram.org/bottok123/sendMessage");
