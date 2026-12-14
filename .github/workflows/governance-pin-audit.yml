@@ -69,9 +69,6 @@ jobs:
             } > "$dir/config" )
           echo "AGENTOPS_CONFIG=$dir/config" >> "$GITHUB_ENV"
       - name: Run PrGovernance pin audit
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           set -euo pipefail
           python3 bin/agentops-pin-sync

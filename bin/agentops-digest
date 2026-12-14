@@ -51,7 +51,7 @@ def select_daily_red_digest_items(
     comments_fn,
     coordinator_login: str = "cgl-agent-coordinator",
 ) -> list[dict]:
-    """Select open non-urgent RED PRs whose live head SHA still matches escalated_head.
+    """Select open non-urgent RED and escalated YELLOW PRs whose live head SHA still matches escalated_head.
 
     A changed head SHA drops the item from the batch so stale approvals cannot be queued.
     """
@@ -72,7 +72,11 @@ def select_daily_red_digest_items(
             continue
         comments = comments_fn(repo, num) or []
         st = parse_coordinator_state(comments, coordinator_login)
-        if st.get("card_urgency") != "daily_digest":
+        urgency = str(st.get("card_urgency") or "").strip().lower()
+        tier = str(st.get("tier") or ("YELLOW" if st.get("yellow_escalated") else "RED")).strip().upper()
+        is_digest_red = urgency == "daily_digest"
+        is_escalated_yellow = tier == "YELLOW" and urgency != "immediate"
+        if not (is_digest_red or is_escalated_yellow):
             continue
         esc_head = str(st.get("escalated_head") or "").strip().lower()
         if not esc_head or esc_head != head_sha:
@@ -80,10 +84,11 @@ def select_daily_red_digest_items(
         items.append({
             "repo": repo,
             "number": num,
+            "tier": tier if tier in ("RED", "YELLOW") else "RED",
             "title": str(pr.get("title") or "").strip(),
             "url": str(pr.get("html_url") or f"https://github.com/{repo}/pull/{num}"),
             "head_sha": head_sha,
-            "reason": str(st.get("escalated") or "non-urgent RED owner decision"),
+            "reason": str(st.get("escalated") or ("YELLOW escalated review" if is_escalated_yellow else "non-urgent RED owner decision")),
         })
     items.sort(key=lambda it: (it["repo"], it["number"]))
     return items
@@ -129,8 +134,9 @@ def build_daily_red_digest_messages(
         lines = [header, ""]
         for idx, item in enumerate(chunk, 1):
             head12 = item["head_sha"][:12]
+            tier_tag = f"[{item.get('tier', 'RED')}] " if item.get("tier") == "YELLOW" else ""
             reason = item["reason"][:100] + ("..." if len(item["reason"]) > 100 else "")
-            lines.append(f"[{idx}] {item['repo']}#{item['number']} [head:{head12}] — {reason}")
+            lines.append(f"[{idx}] {tier_tag}{item['repo']}#{item['number']} [head:{head12}] — {reason}")
             lines.append(item["url"])
         messages.append("\n".join(lines))
     return messages

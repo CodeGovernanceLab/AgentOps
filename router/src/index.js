@@ -9,6 +9,7 @@ import {
   evaluatePatExpiries,
   formatPatExpiryReminder,
   formatWorkflowAlert,
+  formatWorkflowRecovery,
   handleTelegramWebhook,
   normalizeBotLogin,
   resolveLocale,
@@ -26,9 +27,19 @@ const OPS_LABEL_RE = /^agentops:(?:run|disable|enable)(?:\/[\w.-]+\.ya?ml)?$/;
 const DISPATCH_STATUS_CONTEXTS = new Set(["risk-gate", "ai-review", "clearing-label"]);
 const DISPATCH_SUITE_CONCLUSIONS = new Set(["success", "failure", "cancelled", "timed_out"]);
 const ALERT_WORKFLOW_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure"]);
-const IGNORED_ALERT_WORKFLOW_EVENTS = new Set(["pull_request", "pull_request_target"]);
-// Background best-effort workers and routine hygiene runs never page the owner directly;
-// unresolved PRs escalate through Autoland's Owner Decision Card instead.
+const IGNORED_ALERT_WORKFLOW_EVENTS = new Set([
+  "pull_request",
+  "pull_request_target",
+  "pull_request_review",
+  "pull_request_review_comment",
+  "merge_group",
+  "dynamic",
+  "dependabot",
+  "workflow_call",
+  "check_suite",
+  "check_run",
+]);
+// Background best-effort workers, PR CI, docs checks, Dependabot, and analysis runs never page Telegram.
 const IGNORED_ALERT_WORKFLOW_NAMES = new Set([
   "builder autofix",
   "daily digest",
@@ -37,12 +48,58 @@ const IGNORED_ALERT_WORKFLOW_NAMES = new Set([
   "pr risk gate",
   "pr review signal",
   "governance pin audit",
+  "refresh opencode go models",
 ]);
-const CRITICAL_ALERT_WORKFLOW_RE = /\b(deploy(?:ment)?|release|rollback|live|trad(?:e|ing)|prod(?:uction)?|publish|autoland|router|heartbeat|runtime[- ]guard|dead-?man|token[- ]refresh|health[- ]monitor)\b|\brefresh\b.*\btoken\b/i;
+const IGNORED_ALERT_WORKFLOW_NAME_RE = /\b(ci|test(?:s|ing)?|lint|actionlint|docs?(?:[- ]?(?:check|acceptance|lint))?|dependabot|codeql|analy[sz](?:e|is)|hygiene|autofix|daily[- ]digest|weekly[- ]?(?:merge[- ]?)?report|monthly[- ]audit|pr[- ]risk[- ]gate|pr[- ]review|pin[- ]audit|structural[- ]ratchet|secret[- ]scan|live[- ]readonly[- ]verify|live[- ]ui[- ]audit)\b/i;
+const TRADING_PATH_WORKFLOW_RE = /\b(trad(?:e|ing)|live[- ]?(?:exec|order|rebalance|run|session|switch)|rebalance|order[- ]?(?:exec|router|sync)|execution|shadow[- ]?v2|v2[- ]?s4|strategy[- ]?run|position[- ]?sync|broker[- ]?(?:exec|sync))\b/i;
+const PRODUCTION_RUNTIME_WORKFLOW_RE = /\b(deploy(?:ment)?|release|rollback|prod(?:uction)?|publish|autoland|router|heartbeat|runtime[- ]?guard|dead-?man|token[- ]?refresh|credential[- ]?(?:refresh|expir\w*|check)|data[- ]?(?:freshness|stale|completeness)|snapshot[- ]?(?:completeness|pipeline)|health[- ]?monitor|schedule[- ]?watchdog)\b|\brefresh\b.*\btoken\b/i;
 const DEFAULT_MAX_STALE_MINUTES = 150;
 const DEFAULT_ALERT_LOOKBACK_MINUTES = 130;
 const HEALTH_CRON = "7,37 * * * *";
 const LEGACY_RECONCILE_CRON = "23 */2 * * *";
+const cronSignalState = new Map();
+
+export function resetRuntimeAlertState() {
+  cronSignalState.clear();
+}
+
+export function utcDayKey(tsRaw, fallbackMs = Date.now()) {
+  const ms = typeof tsRaw === "number" ? tsRaw : Date.parse(String(tsRaw || ""));
+  const effective = Number.isFinite(ms) ? ms : fallbackMs;
+  return new Date(effective).toISOString().slice(0, 10);
+}
+
+export function isTradingPathWorkflow(repo = "", workflowName = "") {
+  const name = String(workflowName || "").trim();
+  if (!name) return false;
+  if (TRADING_PATH_WORKFLOW_RE.test(name)) return true;
+  const loweredRepo = String(repo || "").toLowerCase();
+  return /\b(interactivebrokers|charlesschwab|firstrade|longbridge|shadowresearch|strategies)\b/.test(loweredRepo)
+    && /\b(run|eod|intraday|session|sync|reconcile)\b/i.test(name);
+}
+
+export function evaluateCronSignal(signalKey, failed, nowMs = Date.now(), threshold = 2) {
+  const cur = cronSignalState.get(signalKey) || { failures: 0, alerted: false, lastAlertDay: "" };
+  const today = utcDayKey(nowMs, nowMs);
+  if (failed) {
+    cur.failures += 1;
+    if (cur.failures >= threshold && cur.lastAlertDay !== today) {
+      cur.alerted = true;
+      cur.lastAlertDay = today;
+      cronSignalState.set(signalKey, cur);
+      return { action: "alert", consecutiveFailures: cur.failures, threshold };
+    }
+    cronSignalState.set(signalKey, cur);
+    return { action: "suppress", consecutiveFailures: cur.failures, threshold };
+  }
+  const prior = cur.failures;
+  const wasAlerted = cur.alerted;
+  cronSignalState.set(signalKey, { failures: 0, alerted: false, lastAlertDay: cur.lastAlertDay });
+  if (wasAlerted && prior >= threshold) {
+    return { action: "recover", priorFailures: prior, threshold };
+  }
+  return { action: "suppress", priorFailures: 0, threshold };
+}
 
 export function hex(buf) {
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -188,8 +245,9 @@ async function gh(fetchImpl, method, path, token, body) {
   return res.status === 204 ? null : res.json();
 }
 
-async function installationToken(env, permissions, fetchImpl = fetch) {
-  const [owner, name] = env.DISPATCH_REPO.split("/");
+async function installationTokenForRepo(env, repoFullName, permissions, fetchImpl = fetch) {
+  const [owner, name] = String(repoFullName || "").split("/");
+  if (!owner || !name) throw new Error("invalid repo");
   const jwt = await appJwt(env.COORDINATOR_APP_ID, env.COORDINATOR_PRIVATE_KEY);
   const inst = await gh(fetchImpl, "GET", `/repos/${owner}/${name}/installation`, jwt);
   const tok = await gh(fetchImpl, "POST", `/app/installations/${inst.id}/access_tokens`, jwt, {
@@ -197,6 +255,10 @@ async function installationToken(env, permissions, fetchImpl = fetch) {
     permissions,
   });
   return { owner, name, token: tok.token };
+}
+
+async function installationToken(env, permissions, fetchImpl = fetch) {
+  return installationTokenForRepo(env, env.DISPATCH_REPO, permissions, fetchImpl);
 }
 
 export async function dispatchAll(env, list, fetchImpl = fetch, eventType = "autoland") {
@@ -276,6 +338,14 @@ export function evaluateAutolandWatchdog(runs, repo, opts = {}) {
     }
   }
 
+  const startupFailures = recentFailures.filter((f) => f.conclusion === "startup_failure");
+  const reconcileFailures = recentFailures.filter((f) => f.conclusion !== "startup_failure");
+  // Single transient autoland-reconcile flake is suppressed; require >= 2 reconcile failures or startup_failure.
+  const actionableFailures = [
+    ...startupFailures,
+    ...(reconcileFailures.length >= 2 ? reconcileFailures : []),
+  ];
+
   const reasons = [];
   const stale = lastSuccessMs === null || (nowMs - lastSuccessMs) > maxStaleMinutes * 60_000;
   if (stale) {
@@ -286,13 +356,13 @@ export function evaluateAutolandWatchdog(runs, repo, opts = {}) {
       reasons.push(`Autoland 已 ${ageMin} 分钟无成功运行 (阈值 ${maxStaleMinutes} 分钟，上次成功: ${lastSuccessAt})`);
     }
   }
-  if (recentFailures.length) {
-    reasons.push(`近 ${lookbackMinutes} 分钟内检测到 ${recentFailures.length} 次 Autoland 异常 (${recentFailures.map((f) => f.conclusion).join(", ")})`);
+  if (actionableFailures.length) {
+    reasons.push(`近 ${lookbackMinutes} 分钟内检测到 ${actionableFailures.length} 次 Autoland 异常 (${actionableFailures.map((f) => f.conclusion).join(", ")})`);
   }
   if (!reasons.length) return null;
 
   const lines = [`[Autoland 告警] ${repo || "AgentOps"}`, ...reasons.map((r) => `- ${r}`)];
-  for (const f of recentFailures.slice(0, 3)) {
+  for (const f of actionableFailures.slice(0, 3)) {
     lines.push(`- ${f.title} (${f.event}): ${f.conclusion} @ ${f.at}${f.url ? `\n  ${f.url}` : ""}`);
   }
   return lines.join("\n");
@@ -306,9 +376,17 @@ export async function checkAutolandWatchdog(env, fetchImpl = fetch, nowMs = Date
     maxStaleMinutes: env.AUTOLAND_MAX_STALE_MINUTES,
     lookbackMinutes: env.AUTOLAND_ALERT_LOOKBACK_MINUTES,
   });
-  if (!msg) return { alerted: false, message: null };
-  const alerted = await sendTelegramAlert(env, msg, fetchImpl);
-  return { alerted, message: msg };
+  const sig = evaluateCronSignal("autoland-watchdog-state", Boolean(msg), nowMs, 1);
+  if (sig.action === "alert" && msg) {
+    const alerted = await sendTelegramAlert(env, msg, fetchImpl);
+    return { alerted, message: msg };
+  }
+  if (sig.action === "recover") {
+    const rec = `✅ [Autoland 已恢复] ${env.DISPATCH_REPO || "AgentOps"}\n- Autoland 健康检查已恢复正常。`;
+    const alerted = await sendTelegramAlert(env, rec, fetchImpl);
+    return { alerted, message: rec };
+  }
+  return { alerted: false, message: null };
 }
 
 const DEFAULT_COORDINATOR_LOGIN = "cgl-agent-coordinator[bot]";
@@ -331,9 +409,10 @@ export function decisionCardAlert(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGI
   return payload ? payload.text : null;
 }
 
-export function shouldAlertWorkflowRun(run, alertWorkflows = "") {
-  if (!run || !ALERT_WORKFLOW_CONCLUSIONS.has(run.conclusion || "")) return false;
+export function isMonitoredRuntimeWorkflow(run, alertWorkflows = "", defaultBranch = "") {
+  if (!run || typeof run !== "object") return false;
   if (IGNORED_ALERT_WORKFLOW_EVENTS.has(run.event || "")) return false;
+  if (defaultBranch && run.head_branch && run.head_branch !== defaultBranch) return false;
   const name = String(run.name || "").trim();
   const lowered = name.toLowerCase();
   if (!lowered || IGNORED_ALERT_WORKFLOW_NAMES.has(lowered)) return false;
@@ -342,7 +421,163 @@ export function shouldAlertWorkflowRun(run, alertWorkflows = "") {
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
   if (custom.length) return custom.includes(lowered);
-  return CRITICAL_ALERT_WORKFLOW_RE.test(name);
+  if (IGNORED_ALERT_WORKFLOW_NAME_RE.test(name)) return false;
+  return TRADING_PATH_WORKFLOW_RE.test(name) || PRODUCTION_RUNTIME_WORKFLOW_RE.test(name);
+}
+
+export function shouldAlertWorkflowRun(run, alertWorkflows = "", defaultBranch = "") {
+  if (!run || !ALERT_WORKFLOW_CONCLUSIONS.has(run.conclusion || "")) return false;
+  return isMonitoredRuntimeWorkflow(run, alertWorkflows, defaultBranch);
+}
+
+export function evaluateRuntimeWorkflowSignal(runs, currentRun, opts = {}) {
+  if (!currentRun || typeof currentRun !== "object") {
+    return { action: "suppress", reason: "missing_run", threshold: 2 };
+  }
+  const repo = String(opts.repo || "");
+  const tradingPath = isTradingPathWorkflow(repo, currentRun.name || "");
+  const threshold = Number.isInteger(opts.threshold) && opts.threshold >= 1
+    ? opts.threshold
+    : (tradingPath ? 1 : 2);
+  const curConclusion = String(currentRun.conclusion || "");
+  const isFailure = ALERT_WORKFLOW_CONCLUSIONS.has(curConclusion);
+  const isSuccess = curConclusion === "success";
+  if (!isFailure && !isSuccess) {
+    return { action: "suppress", reason: "non_terminal_conclusion", threshold, tradingPath };
+  }
+
+  // Merge currentRun into history, keep completed non-ignored runs with terminal conclusions, sort newest-first.
+  const byId = new Map();
+  const addRun = (r) => {
+    if (!r || typeof r !== "object") return;
+    if (IGNORED_ALERT_WORKFLOW_EVENTS.has(r.event || "")) return;
+    const c = String(r.conclusion || "");
+    if (c !== "success" && !ALERT_WORKFLOW_CONCLUSIONS.has(c)) return;
+    const key = r.id != null ? String(r.id) : `${r.updated_at || r.created_at || ""}:${c}`;
+    if (!byId.has(key)) byId.set(key, r);
+  };
+  addRun(currentRun);
+  for (const r of (Array.isArray(runs) ? runs : [])) addRun(r);
+
+  const ordered = [...byId.values()].sort((a, b) => {
+    const ta = Date.parse(a.updated_at || a.created_at || "") || 0;
+    const tb = Date.parse(b.updated_at || b.created_at || "") || 0;
+    if (tb !== ta) return tb - ta;
+    return Number(b.id || 0) - Number(a.id || 0);
+  });
+
+  const curKey = currentRun.id != null ? String(currentRun.id) : `${currentRun.updated_at || currentRun.created_at || ""}:${curConclusion}`;
+  const curIdx = ordered.findIndex((r) => (r.id != null ? String(r.id) : `${r.updated_at || r.created_at || ""}:${r.conclusion || ""}`) === curKey);
+  if (curIdx < 0) return { action: "suppress", reason: "not_found", threshold, tradingPath };
+
+  if (isFailure) {
+    // Count unbroken failure streak ending at currentRun (walking backwards in time = increasing index).
+    const streak = [];
+    for (let i = curIdx; i < ordered.length; i += 1) {
+      if (ALERT_WORKFLOW_CONCLUSIONS.has(ordered[i].conclusion || "")) {
+        streak.push(ordered[i]);
+      } else {
+        break;
+      }
+    }
+    if (streak.length < threshold) {
+      return {
+        action: "suppress",
+        reason: "below_consecutive_threshold",
+        consecutiveFailures: streak.length,
+        threshold,
+        tradingPath,
+      };
+    }
+    // Per-signal per-UTC-day dedupe: check if any older failure in the same streak already crossed threshold today.
+    const today = utcDayKey(currentRun.updated_at || currentRun.created_at);
+    const oldestFirst = [...streak].reverse();
+    for (let pos = 0; pos < oldestFirst.length - 1; pos += 1) {
+      const streakCountAtPos = pos + 1;
+      if (streakCountAtPos >= threshold) {
+        const dayAtPos = utcDayKey(oldestFirst[pos].updated_at || oldestFirst[pos].created_at);
+        if (dayAtPos === today) {
+          return {
+            action: "suppress",
+            reason: "deduped_today",
+            consecutiveFailures: streak.length,
+            threshold,
+            tradingPath,
+          };
+        }
+      }
+    }
+    return {
+      action: "alert",
+      consecutiveFailures: streak.length,
+      threshold,
+      tradingPath,
+    };
+  }
+
+  // Success path: emit ONE recovery notice only if immediately preceded by an alerted failure streak (>= threshold).
+  let priorFailures = 0;
+  for (let i = curIdx + 1; i < ordered.length; i += 1) {
+    if (ALERT_WORKFLOW_CONCLUSIONS.has(ordered[i].conclusion || "")) {
+      priorFailures += 1;
+    } else {
+      break;
+    }
+  }
+  if (priorFailures >= threshold) {
+    return { action: "recover", priorFailures, threshold, tradingPath };
+  }
+  return { action: "suppress", reason: "healthy", priorFailures, threshold, tradingPath };
+}
+
+export async function resolveWorkflowRunAlert(
+  env,
+  p,
+  fetchImpl = fetch,
+  locale = "en",
+) {
+  const repo = p?.repository?.full_name;
+  const run = p?.workflow_run;
+  if (!repo || !run || p.action !== "completed") return null;
+  const owners = String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((o) => o.toLowerCase());
+  if (!owners.includes(repo.split("/")[0].toLowerCase())) return null;
+  const defaultBranch = p.repository?.default_branch || "";
+  if (!isMonitoredRuntimeWorkflow(run, env.ALERT_WORKFLOWS || "", defaultBranch)) return null;
+  const conclusion = String(run.conclusion || "");
+  if (conclusion !== "success" && !ALERT_WORKFLOW_CONCLUSIONS.has(conclusion)) return null;
+
+  const tradingPath = isTradingPathWorkflow(repo, run.name || "");
+  let runs = null;
+  if (env.COORDINATOR_APP_ID && env.COORDINATOR_PRIVATE_KEY && run.workflow_id) {
+    try {
+      const { owner, name, token } = await installationTokenForRepo(env, repo, { actions: "read" }, fetchImpl);
+      const branchQ = defaultBranch ? `&branch=${encodeURIComponent(defaultBranch)}` : "";
+      const data = await gh(
+        fetchImpl,
+        "GET",
+        `/repos/${owner}/${name}/actions/workflows/${run.workflow_id}/runs?per_page=10${branchQ}`,
+        token,
+      );
+      runs = Array.isArray(data?.workflow_runs) ? data.workflow_runs : [];
+    } catch (err) {
+      console.error("workflow_run history lookup failed:", String(err));
+      runs = null;
+    }
+  }
+
+  if (runs === null) {
+    // Without run history (e.g. unconfigured GitHub App creds or transient API outage):
+    // alert fail-closed only for trading-path failures; never alert unverified single flakes or recoveries.
+    if (ALERT_WORKFLOW_CONCLUSIONS.has(conclusion) && tradingPath) {
+      return formatWorkflowAlert(repo, run, locale, { consecutiveFailures: 1 });
+    }
+    return null;
+  }
+
+  const decision = evaluateRuntimeWorkflowSignal(runs, run, { repo });
+  if (decision.action === "alert") return formatWorkflowAlert(repo, run, locale, decision);
+  if (decision.action === "recover") return formatWorkflowRecovery(repo, run, locale, decision);
+  return null;
 }
 
 export function telegramAlert(
@@ -360,7 +595,8 @@ export function telegramAlert(
   if (!owners.includes(repo.split("/")[0].toLowerCase())) return null;
   if (event === "workflow_run") {
     const run = p.workflow_run;
-    if (p.action !== "completed" || !shouldAlertWorkflowRun(run, alertWorkflows)) return null;
+    const defaultBranch = p.repository?.default_branch || "";
+    if (p.action !== "completed" || !shouldAlertWorkflowRun(run, alertWorkflows, defaultBranch)) return null;
     return formatWorkflowAlert(repo, run, locale);
   }
   // Escalations are announced once, from the decision card Autoland posts with the needs-human label.
@@ -402,15 +638,17 @@ export default {
     try { payload = JSON.parse(body); } catch { return new Response("bad json\n", { status: 400 }); }
     const locale = resolveLocale(env.TELEGRAM_LOCALE);
     const interactive = Boolean(env.TELEGRAM_WEBHOOK_SECRET && env.TELEGRAM_OWNER_USER_ID);
-    const alertText = telegramAlert(
-      event,
-      payload,
-      env.ALLOWED_OWNERS || "",
-      env.COORDINATOR_LOGIN || undefined,
-      env.ALERT_WORKFLOWS || "",
-      locale,
-      interactive,
-    );
+    const alertText = event === "workflow_run"
+      ? await resolveWorkflowRunAlert(env, payload, fetch, locale)
+      : telegramAlert(
+        event,
+        payload,
+        env.ALLOWED_OWNERS || "",
+        env.COORDINATOR_LOGIN || undefined,
+        env.ALERT_WORKFLOWS || "",
+        locale,
+        interactive,
+      );
     let replyMarkup;
     if (alertText && event === "issue_comment" && interactive) {
       const card = buildDecisionCardPayload(payload, env.COORDINATOR_LOGIN || undefined, locale, true);
@@ -442,18 +680,26 @@ export default {
 
   async scheduled(controller, env) {
     const cron = controller?.cron || "";
+    const nowMs = Number.isFinite(controller?.scheduledTime) ? controller.scheduledTime : Date.now();
     const { runHealth, runReconcile } = resolveScheduledTasks(controller);
     let fatalErr = null;
     if (runHealth) {
       try {
         await dispatchHealth(env, cron);
+        const rec = evaluateCronSignal("cron-health-dispatch", false, nowMs, 2);
+        if (rec.action === "recover") {
+          await sendTelegramAlert(env, `✅ [Autoland 已恢复] ${env.DISPATCH_REPO || "AgentOps"}\n- Health 检查定时触发已恢复正常。`);
+        }
       } catch (err) {
         fatalErr = err;
         console.error("scheduled health dispatch failed:", String(err));
-        try {
-          await sendTelegramAlert(env, `[Autoland 告警] ${env.DISPATCH_REPO || "AgentOps"}\n- Health 检查定时触发失败: ${String(err)}`);
-        } catch (alertErr) {
-          console.error("health telegram alert failed:", String(alertErr));
+        const sig = evaluateCronSignal("cron-health-dispatch", true, nowMs, 2);
+        if (sig.action === "alert") {
+          try {
+            await sendTelegramAlert(env, `[Autoland 告警] ${env.DISPATCH_REPO || "AgentOps"}\n- Health 检查定时触发连续失败 (${sig.consecutiveFailures} 次): ${String(err)}`);
+          } catch (alertErr) {
+            console.error("health telegram alert failed:", String(alertErr));
+          }
         }
       }
     }
@@ -472,24 +718,38 @@ export default {
         }
       }
       try {
-        await checkAutolandWatchdog(env);
+        await checkAutolandWatchdog(env, fetch, nowMs);
+        const rec = evaluateCronSignal("cron-watchdog", false, nowMs, 2);
+        if (rec.action === "recover") {
+          await sendTelegramAlert(env, `✅ [Autoland 已恢复] ${env.DISPATCH_REPO || "AgentOps"}\n- Watchdog 健康检查已恢复正常。`);
+        }
       } catch (err) {
         console.error("autoland watchdog failed:", String(err));
-        try {
-          await sendTelegramAlert(env, `[Autoland 告警] ${env.DISPATCH_REPO || "AgentOps"}\n- Watchdog 健康检查失败: ${String(err)}`);
-        } catch (alertErr) {
-          console.error("watchdog telegram alert failed:", String(alertErr));
+        const sig = evaluateCronSignal("cron-watchdog", true, nowMs, 2);
+        if (sig.action === "alert") {
+          try {
+            await sendTelegramAlert(env, `[Autoland 告警] ${env.DISPATCH_REPO || "AgentOps"}\n- Watchdog 健康检查连续失败 (${sig.consecutiveFailures} 次): ${String(err)}`);
+          } catch (alertErr) {
+            console.error("watchdog telegram alert failed:", String(alertErr));
+          }
         }
       }
       try {
         await dispatchReconcile(env, cron);
+        const rec = evaluateCronSignal("cron-reconcile-dispatch", false, nowMs, 2);
+        if (rec.action === "recover") {
+          await sendTelegramAlert(env, `✅ [Autoland 已恢复] ${env.DISPATCH_REPO || "AgentOps"}\n- Reconcile 定时触发已恢复正常。`);
+        }
       } catch (err) {
         fatalErr = fatalErr || err;
         console.error("scheduled reconcile failed:", String(err));
-        try {
-          await sendTelegramAlert(env, `[Autoland 告警] ${env.DISPATCH_REPO || "AgentOps"}\n- Reconcile 定时触发失败: ${String(err)}`);
-        } catch (alertErr) {
-          console.error("reconcile telegram alert failed:", String(alertErr));
+        const sig = evaluateCronSignal("cron-reconcile-dispatch", true, nowMs, 2);
+        if (sig.action === "alert") {
+          try {
+            await sendTelegramAlert(env, `[Autoland 告警] ${env.DISPATCH_REPO || "AgentOps"}\n- Reconcile 定时触发连续失败 (${sig.consecutiveFailures} 次): ${String(err)}`);
+          } catch (alertErr) {
+            console.error("reconcile telegram alert failed:", String(alertErr));
+          }
         }
       }
     }

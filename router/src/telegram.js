@@ -56,10 +56,12 @@ const COPY = {
     nextStep: "Next step",
     fallbackReason: "Owner decision required",
     fallbackAction: "Open link to review Autoland details",
-    wfTitle: "Critical Actions failed",
+    wfTitle: "Production runtime failure",
+    wfRecoveryTitle: "Runtime recovered",
     wfLine: (name, ev, branch) => `Workflow: ${name} (event: ${ev}, branch: ${branch})`,
-    wfConclusion: (c) => `Conclusion: ${c}`,
-    wfNext: "Next step: Affects deployment, live ops, or core governance; inspect logs to verify or roll back",
+    wfConclusion: (c, streak = 1) => `Conclusion: ${c}${streak >= 2 ? ` (${streak} consecutive failures)` : ""}`,
+    wfRecoveryLine: (prior = 1) => `Recovered after ${prior} consecutive failure(s).`,
+    wfNext: "Next step: Affects production runtime or live ops; inspect logs to verify or roll back",
     btnApprove: "✅ Approve & Merge",
     btnHold: "⏸ Hold",
     btnClose: "❌ Close PR",
@@ -101,10 +103,12 @@ const COPY = {
     nextStep: "操作说明",
     fallbackReason: "需要你决定",
     fallbackAction: "打开链接查看 Autoland 说明",
-    wfTitle: "关键 Actions 失败",
+    wfTitle: "生产运行告警",
+    wfRecoveryTitle: "运行已恢复",
     wfLine: (name, ev, branch) => `Workflow: ${name}（触发: ${ev}，分支: ${branch}）`,
-    wfConclusion: (c) => `结论: ${c}`,
-    wfNext: "你要做: 涉及部署、实盘或治理核心，请打开日志确认是否需要介入或回滚",
+    wfConclusion: (c, streak = 1) => `结论: ${c}${streak >= 2 ? `（连续失败 ${streak} 次）` : ""}`,
+    wfRecoveryLine: (prior = 1) => `此前连续失败 ${prior} 次，现已恢复正常。`,
+    wfNext: "你要做: 涉及生产运行、实盘或关键守护，请打开日志确认是否需要介入或回滚",
     btnApprove: "✅ 批准并合入",
     btnHold: "⏸ 暂缓",
     btnClose: "❌ 关闭 PR",
@@ -282,10 +286,10 @@ export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINAT
   const meta = parseDecisionMeta(body);
   const rawTierField = cardField(body, "Notification tier");
   const tier = rawTierField ? normalizeTier(rawTierField.split(/\s+/)[0]) : (meta?.tier ? normalizeTier(meta.tier) : "RED");
-  // GREEN PRs never send Owner decision cards (weekly report only).
-  if (tier === "GREEN") return null;
-  // Non-urgent RED PRs batch into the plain-text daily digest instead of immediate Telegram cards.
-  if (tier === "RED" && meta?.urgency === "daily_digest") return null;
+  // Strict Owner rule: immediate Telegram cards are ONLY for RED-immediate.
+  // GREEN goes to weekly report only; YELLOW escalations and non-urgent RED batch into the ONE daily digest.
+  if (tier !== "RED") return null;
+  if (meta?.urgency === "daily_digest") return null;
   const canApprove = /Add `owner-approved`/i.test(action);
   const indepBrief = cardField(body, "Independent diff brief");
   const authorNote = cardField(body, "Author note") || cardField(body, "Decision summary");
@@ -340,14 +344,28 @@ export async function buildInitialKeyboard(payload, secret, nowSec = Math.floor(
   return { inline_keyboard: rows };
 }
 
-export function formatWorkflowAlert(repo, run, localeRaw = "en") {
+export function formatWorkflowAlert(repo, run, localeRaw = "en", info = {}) {
   const locale = resolveLocale(localeRaw);
   const t = COPY[locale];
+  const streak = Number(info?.consecutiveFailures || 1);
   const lines = [
     `⚠️ ${t.wfTitle} · ${repo}`,
     t.wfLine(run.name || "unknown", run.event || "unknown", run.head_branch || "-"),
-    t.wfConclusion(run.conclusion || "failure"),
+    t.wfConclusion(run.conclusion || "failure", streak),
     t.wfNext,
+  ];
+  if (run.html_url) lines.push(run.html_url);
+  return lines.join("\n");
+}
+
+export function formatWorkflowRecovery(repo, run, localeRaw = "en", info = {}) {
+  const locale = resolveLocale(localeRaw);
+  const t = COPY[locale];
+  const prior = Number(info?.priorFailures || 1);
+  const lines = [
+    `✅ ${t.wfRecoveryTitle} · ${repo}`,
+    t.wfLine(run.name || "unknown", run.event || "unknown", run.head_branch || "-"),
+    t.wfRecoveryLine(prior),
   ];
   if (run.html_url) lines.push(run.html_url);
   return lines.join("\n");

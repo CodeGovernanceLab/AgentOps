@@ -2,7 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import worker, {
+  evaluateRuntimeWorkflowSignal,
   isReconcileSlot,
+  isTradingPathWorkflow,
+  resetRuntimeAlertState,
   resolveScheduledTasks,
   shouldAlertWorkflowRun,
   targets,
@@ -59,13 +62,74 @@ test("shouldAlertWorkflowRun covers heartbeat, runtime guard, dead-man, health m
       `expected alert for ${name}`,
     );
   }
-  for (const name of ["Daily Digest", "PR risk gate", "Refresh OpenCode Go Models"]) {
+  for (const name of [
+    "Daily Digest",
+    "PR risk gate",
+    "Refresh OpenCode Go Models",
+    "CodeQL",
+    "Docs Check",
+    "CI Tests",
+    "Dependabot Updates",
+    "Live Read-Only UI Audit",
+    "Production Docs Check",
+  ]) {
     assert.equal(
-      shouldAlertWorkflowRun({ name, conclusion: "failure", event: "schedule" }),
+      shouldAlertWorkflowRun({ name, conclusion: "failure", event: "schedule", head_branch: "main" }, "", "main"),
       false,
       `expected no alert for ${name}`,
     );
   }
+  for (const ev of ["pull_request", "pull_request_target", "dynamic", "dependabot", "merge_group"]) {
+    assert.equal(
+      shouldAlertWorkflowRun({ name: "Deploy production", conclusion: "failure", event: ev, head_branch: "main" }, "", "main"),
+      false,
+      `expected ignored event ${ev}`,
+    );
+  }
+  assert.equal(
+    shouldAlertWorkflowRun({ name: "Deploy production", conclusion: "failure", event: "push", head_branch: "feat/x" }, "", "main"),
+    false,
+    "non-default branch must never page ops alerts",
+  );
+});
+
+test("evaluateRuntimeWorkflowSignal enforces 2-failure threshold (1 for trading), per-day dedupe, and one recovery notice", () => {
+  // 1) Non-trading production runtime job (threshold = 2):
+  const mk = (id, conclusion, ts, name = "Runtime Guard") => ({ id, name, conclusion, event: "schedule", updated_at: ts });
+  const r1 = mk(1, "failure", "2026-12-14T10:00:00Z");
+  const r2 = mk(2, "failure", "2026-12-14T10:30:00Z");
+  const r3 = mk(3, "failure", "2026-12-14T11:00:00Z");
+  const r4 = mk(4, "failure", "2026-12-15T00:30:00Z");
+  const r5 = mk(5, "success", "2026-12-15T01:00:00Z");
+  const r6 = mk(6, "success", "2026-12-15T01:30:00Z");
+  const ok0 = mk(0, "success", "2026-12-14T09:30:00Z");
+
+  assert.equal(isTradingPathWorkflow("QuantStrategyLab/QuantRuntimeSettings", "Runtime Guard"), false);
+  // Single transient failure -> suppressed.
+  assert.equal(evaluateRuntimeWorkflowSignal([ok0], r1, { repo: "QuantStrategyLab/QuantRuntimeSettings" }).action, "suppress");
+  // 2nd consecutive failure -> alerts.
+  const d2 = evaluateRuntimeWorkflowSignal([r1, ok0], r2, { repo: "QuantStrategyLab/QuantRuntimeSettings" });
+  assert.equal(d2.action, "alert");
+  assert.equal(d2.consecutiveFailures, 2);
+  // 3rd failure on same UTC day -> deduped.
+  assert.equal(evaluateRuntimeWorkflowSignal([r2, r1, ok0], r3, { repo: "QuantStrategyLab/QuantRuntimeSettings" }).reason, "deduped_today");
+  // Failure on next UTC day -> alerts once again.
+  assert.equal(evaluateRuntimeWorkflowSignal([r3, r2, r1, ok0], r4, { repo: "QuantStrategyLab/QuantRuntimeSettings" }).action, "alert");
+  // First success after alerted streak -> ONE recovery notice.
+  const rec = evaluateRuntimeWorkflowSignal([r4, r3, r2, r1, ok0], r5, { repo: "QuantStrategyLab/QuantRuntimeSettings" });
+  assert.equal(rec.action, "recover");
+  assert.equal(rec.priorFailures, 4);
+  // Subsequent success -> silent.
+  assert.equal(evaluateRuntimeWorkflowSignal([r5, r4, r3, r2, r1], r6, { repo: "QuantStrategyLab/QuantRuntimeSettings" }).action, "suppress");
+
+  // 2) Trading-path job (threshold = 1): alerts on 1st failure, dedupes same day, recovers once.
+  const t1 = mk(11, "failure", "2026-12-14T14:30:00Z", "Live Trading Rebalance");
+  const t2 = mk(12, "failure", "2026-12-14T17:30:00Z", "Live Trading Rebalance");
+  const t3 = mk(13, "success", "2026-12-14T18:00:00Z", "Live Trading Rebalance");
+  assert.equal(isTradingPathWorkflow("QuantStrategyLab/InteractiveBrokersPlatform", "Live Trading Rebalance"), true);
+  assert.equal(evaluateRuntimeWorkflowSignal([], t1, { repo: "QuantStrategyLab/InteractiveBrokersPlatform" }).action, "alert");
+  assert.equal(evaluateRuntimeWorkflowSignal([t1], t2, { repo: "QuantStrategyLab/InteractiveBrokersPlatform" }).reason, "deduped_today");
+  assert.equal(evaluateRuntimeWorkflowSignal([t2, t1], t3, { repo: "QuantStrategyLab/InteractiveBrokersPlatform" }).action, "recover");
 });
 
 test("resolveScheduledTasks routes 30m health cron and hourly reconcile slots", () => {
@@ -158,7 +222,8 @@ test("scheduled dispatches autoland-health every 30m and isolates failure from h
       ["autoland-health", "autoland-reconcile"],
     );
 
-    // Health dispatch failure alerts Telegram, still runs reconcile, and rethrows.
+    // Single transient health dispatch 502 is suppressed; 2nd consecutive failure alerts once/day; recovery notifies once.
+    resetRuntimeAlertState();
     dispatches.length = 0;
     alerts.length = 0;
     failHealth = true;
@@ -170,9 +235,31 @@ test("scheduled dispatches autoland-health every 30m and isolates failure from h
       dispatches.map((d) => d.event_type),
       ["autoland-health", "autoland-reconcile"],
     );
+    assert.equal(alerts.length, 0, "single transient health dispatch failure must not alert");
+
+    await assert.rejects(
+      () => worker.scheduled({ cron: "7,37 * * * *", scheduledTime: Date.parse("2026-12-14T04:37:00Z") }, env),
+      /502/,
+    );
     assert.equal(alerts.length, 1);
-    assert.match(alerts[0], /Health 检查定时触发失败/);
+    assert.match(alerts[0], /Health 检查定时触发连续失败/);
+
+    // 3rd failure same UTC day is deduped.
+    await assert.rejects(
+      () => worker.scheduled({ cron: "7,37 * * * *", scheduledTime: Date.parse("2026-12-14T05:07:00Z") }, env),
+      /502/,
+    );
+    assert.equal(alerts.length, 1);
+
+    // Recovery sends one recovery notice, then stays silent.
+    failHealth = false;
+    await worker.scheduled({ cron: "7,37 * * * *", scheduledTime: Date.parse("2026-12-14T05:37:00Z") }, env);
+    assert.equal(alerts.length, 2);
+    assert.match(alerts[1], /已恢复/);
+    await worker.scheduled({ cron: "7,37 * * * *", scheduledTime: Date.parse("2026-12-14T06:07:00Z") }, env);
+    assert.equal(alerts.length, 2);
   } finally {
+    resetRuntimeAlertState();
     globalThis.fetch = origFetch;
   }
 });
