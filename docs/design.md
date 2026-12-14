@@ -95,10 +95,13 @@ Against over-engineering:
 
 ## Per-repository policy
 
-Each repository's existing governance policy (`.github/governance/policy.json`
-for public repositories, `governance/policy.json` for private ones) gains an
-`autoland` block. Organization `.github` repositories hold defaults; a
-repository overrides only what differs.
+Each repository declares Autoland settings either in an `autoland` block of its
+governance policy (`.github/governance/policy.json` for public repositories,
+`governance/policy.json` for private ones) or in a sibling
+`.github/governance/autoland.json` (`governance/autoland.json` for private
+repositories), which is already covered by the `.github/governance/` owner path.
+Organization `.github` repositories hold defaults in `.github/governance/autoland.json`
+(or `governance/autoland.json`); a repository overrides only what differs.
 
 ```json
 "autoland": {
