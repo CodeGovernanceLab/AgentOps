@@ -162,11 +162,17 @@ GitHub limits label names to 50 characters. For a longer file name, use the bare
 `agentops:run`, `agentops:disable` or `agentops:enable` and list the files in the issue
 body, one `agentops-workflow: <file>.yml` line each. The same allowlists apply.
 
-The reconcile pass picks these issues up (Builder-authored, open), removes each
-label, acts once, comments the result, and closes the issue when every action
-succeeded. A failed action is not retried; the agent asks again. The lists are read
-from the default branch's policy (an owner path) or the owner's
-`AGENTOPS_POLICY_OVERRIDES`. Unlike `agent_dispatch`, listed workflows run reviewed
+The router dispatches `issues` webhook events immediately (with the 2-hour
+reconcile pass as fallback) for open Builder-authored ops issues. Autoland
+removes each label, acts once, comments the result, and closes the issue when
+every action succeeded. Disabling a workflow via `ops_toggle` (`agentops:disable`)
+also sends an Owner Telegram alert so reducing monitoring cannot happen silently.
+In Broker mode, development hosts request ops issues through the server-side
+`relay-ops` channel (`agentops-builder ops run|enable|disable`) without holding
+`issues: write` locally. A failed action is not retried; the agent asks again.
+The allowlists are read from the default branch's policy (an owner path), the
+private `AGENTOPS_POLICY_OVERRIDES_REPO` file, or the emergency
+`AGENTOPS_POLICY_OVERRIDES` secret. Unlike `agent_dispatch`, listed workflows run reviewed
 default-branch code and may use secrets, so list only workflows that are read-only
 or safe to repeat. Never list a workflow that deploys or writes secrets, IAM or
 trading state. Give the environment such a workflow uses a main-only branch policy,
