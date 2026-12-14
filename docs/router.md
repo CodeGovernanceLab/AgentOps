@@ -30,8 +30,10 @@ agentops-router Cron Trigger (every 30 minutes)
    reviewer bot logins; leave empty to skip advisory receipt waits when using
    advisory-only review Apps).
 3. **`coordinator` environment** (deployment branch `main` only): secrets
-   `COORDINATOR_PRIVATE_KEY`, `CI_PRIVATE_KEY`, and optionally
-   `AGENTOPS_POLICY_OVERRIDES` (JSON, for example repositories whose merge deploys),
+   `COORDINATOR_PRIVATE_KEY`, `CI_PRIVATE_KEY`, optionally
+   `AGENTOPS_POLICY_OVERRIDES_REPO` (`owner/private-records-repo`, reading
+   `AGENTOPS_POLICY_OVERRIDES_PATH`, default `autoland/policy-overrides.json`,
+   fail-closed) and emergency `AGENTOPS_POLICY_OVERRIDES` (JSON),
    `TELEGRAM_BOT_TOKEN`, and `TELEGRAM_CHAT_ID`.
 4. **`router-production` environment** (deployment branch `main` only, no required
    reviewer: the router PR was already reviewed):

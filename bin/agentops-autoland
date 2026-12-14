@@ -393,7 +393,15 @@ class Coordinator:
         self.gate_hashes = set(allow.get("merge_gate_sha256", []))
         self.canonical_gate = allow.get("canonical_gate")
         self.gh: dict[str, GitHub] = {}
-        # Owner-managed overrides (repository variable), highest precedence: {"owner/repo": {...}}
+        # Owner-managed overrides: optional private-repo JSON (reviewed via PR) plus
+        # optional emergency env secret override (highest precedence): {"owner/repo": {...}}
+        self.overrides_repo = (cfg.get("AGENTOPS_POLICY_OVERRIDES_REPO") or "").strip()
+        self.overrides_path = (cfg.get("AGENTOPS_POLICY_OVERRIDES_PATH") or "autoland/policy-overrides.json").strip().lstrip("/")
+        if self.overrides_repo:
+            parts = self.overrides_repo.split("/")
+            if len(parts) != 2 or not all(parts) or any(any(c.isspace() for c in p) for p in parts):
+                raise SystemExit("AGENTOPS_POLICY_OVERRIDES_REPO must be owner/repo")
+        self._remote_overrides: dict[str, dict] | None = None
         raw = cfg.get("AGENTOPS_POLICY_OVERRIDES", "") or "{}"
         try:
             self.overrides = {k.lower(): v for k, v in json.loads(raw).items()}
@@ -431,6 +439,29 @@ class Coordinator:
         except ValueError:
             return None
 
+    def remote_overrides(self) -> dict[str, dict]:
+        if not self.overrides_repo:
+            return {}
+        if self._remote_overrides is not None:
+            return self._remote_overrides
+        owner = self.overrides_repo.split("/")[0]
+        gh = self.api(owner)
+        if gh is None:
+            raise SystemExit("AGENTOPS_POLICY_OVERRIDES_REPO configured but coordinator token unavailable")
+        data = self.file_json(gh, self.overrides_repo, self.overrides_path, "HEAD")
+        if not isinstance(data, dict):
+            raise SystemExit("AGENTOPS_POLICY_OVERRIDES_REPO file missing or not a JSON object")
+        normalized: dict[str, dict] = {}
+        for k, v in data.items():
+            if not isinstance(k, str) or not isinstance(v, dict):
+                raise SystemExit("AGENTOPS_POLICY_OVERRIDES_REPO entries must map repo strings to JSON objects")
+            low = k.lower()
+            if low in normalized:
+                raise SystemExit("AGENTOPS_POLICY_OVERRIDES_REPO contains duplicate repository entries")
+            normalized[low] = v
+        self._remote_overrides = normalized
+        return normalized
+
     def policy(self, gh, repo, branch):
         owner = repo.split("/")[0]
         merged = json.loads(json.dumps(DEFAULTS))
@@ -452,10 +483,12 @@ class Coordinator:
             else self.file_json(gh, repo, ".github/governance/autoland.json", branch)
         ) or {}
         layers.append(repo_autoland)
+        owner_layer_start = len(layers)
+        layers.append(self.remote_overrides().get(repo.lower(), {}))
         layers.append(self.overrides.get(repo.lower(), {}))
         for i, layer in enumerate(layers):
             for k, v in (layer or {}).items():
-                if k == "require_review" and i < len(layers) - 1:
+                if k == "require_review" and i < owner_layer_start:
                     continue  # only the owner overrides may change whether review is required
                 if isinstance(v, dict) and isinstance(merged.get(k), dict):
                     merged[k].update(v)
