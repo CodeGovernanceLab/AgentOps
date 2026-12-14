@@ -68,10 +68,11 @@ test("shouldAlertWorkflowRun covers heartbeat, runtime guard, dead-man, health m
   }
 });
 
-test("resolveScheduledTasks routes 30m health cron and 2h reconcile slots", () => {
+test("resolveScheduledTasks routes 30m health cron and hourly reconcile slots", () => {
   assert.equal(isReconcileSlot(Date.parse("2026-12-14T00:07:00Z")), true);
   assert.equal(isReconcileSlot(Date.parse("2026-12-14T00:37:00Z")), false);
-  assert.equal(isReconcileSlot(Date.parse("2026-12-14T01:07:00Z")), false);
+  assert.equal(isReconcileSlot(Date.parse("2026-12-14T01:07:00Z")), true);
+  assert.equal(isReconcileSlot(Date.parse("2026-12-14T01:37:00Z")), false);
   assert.equal(isReconcileSlot(Date.parse("2026-12-14T02:07:00Z")), true);
   assert.equal(isReconcileSlot(undefined), false);
 
@@ -80,7 +81,7 @@ test("resolveScheduledTasks routes 30m health cron and 2h reconcile slots", () =
     { runHealth: true, runReconcile: false },
   );
   assert.deepEqual(
-    resolveScheduledTasks({ cron: "7,37 * * * *", scheduledTime: Date.parse("2026-12-14T02:07:00Z") }),
+    resolveScheduledTasks({ cron: "7,37 * * * *", scheduledTime: Date.parse("2026-12-14T01:07:00Z") }),
     { runHealth: true, runReconcile: true },
   );
   assert.deepEqual(
@@ -89,7 +90,24 @@ test("resolveScheduledTasks routes 30m health cron and 2h reconcile slots", () =
   );
 });
 
-test("scheduled dispatches autoland-health every 30m and isolates failure from 2h reconcile", async () => {
+test("status webhook dispatches on R2 agent-approved risk-gate failure and ignores owner-only/pr-template", () => {
+  const sha = "a".repeat(40);
+  const base = { repository: { full_name: "acme/service", default_branch: "main" }, sha, branches: [{ name: "feat/x" }] };
+  assert.deepEqual(
+    targets("status", { ...base, state: "failure", context: "risk-gate", description: "R2: needs owner-approved or agent-approved" }, "agentops-builder[bot]", "acme"),
+    [{ repo: "acme/service", ref: sha }],
+  );
+  assert.deepEqual(
+    targets("status", { ...base, state: "failure", context: "risk-gate", description: "R3: needs owner-approved" }, "agentops-builder[bot]", "acme"),
+    [],
+  );
+  assert.deepEqual(
+    targets("status", { ...base, state: "success", context: "pr-template", description: "PR template sections complete" }, "agentops-builder[bot]", "acme"),
+    [],
+  );
+});
+
+test("scheduled dispatches autoland-health every 30m and isolates failure from hourly reconcile", async () => {
   const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const env = {
     DISPATCH_REPO: "cg/AgentOps",
@@ -132,9 +150,9 @@ test("scheduled dispatches autoland-health every 30m and isolates failure from 2
       ["autoland-health"],
     );
 
-    // 2-hour tick: both autoland-health and autoland-reconcile run.
+    // Hourly (:07) tick: both autoland-health and autoland-reconcile run.
     dispatches.length = 0;
-    await worker.scheduled({ cron: "7,37 * * * *", scheduledTime: Date.parse("2026-12-14T02:07:00Z") }, env);
+    await worker.scheduled({ cron: "7,37 * * * *", scheduledTime: Date.parse("2026-12-14T01:07:00Z") }, env);
     assert.deepEqual(
       dispatches.map((d) => d.event_type),
       ["autoland-health", "autoland-reconcile"],

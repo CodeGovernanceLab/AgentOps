@@ -978,7 +978,7 @@ class Coordinator:
             return False
         return login in self.reviewers  # empty list: no review is trusted
 
-    def waiting(self, gh, repo, n, labels, cid, st, pol, what):
+    def waiting(self, gh, repo, n, labels, cid, st, pol, what, *, force_save: bool = False):
         """Waiting is fine, but not forever: past stuck.max_hours it becomes needs-human."""
         sha = st.get("_head", "")
         if st.get("waiting_head") != sha:
@@ -989,6 +989,8 @@ class Coordinator:
         limit = timedelta(hours=float(pol["stuck"].get("max_hours", 72)))
         if now() - parse_iso(st["waiting_since"]) > limit:
             return self.escalate(gh, repo, n, labels, cid, st, f"waiting too long: {what}")
+        if force_save:
+            self.save_state(gh, repo, n, cid, st, f"waiting: {what}")
         self.say(repo, n, f"waiting: {what}")
         return "wait"
 
@@ -1149,17 +1151,24 @@ class Coordinator:
             blockers.append(f"pr-template: {tpl.get('description')}")
         dependabot = (pr.get("user") or {}).get("login") == DEPENDABOT
         dependabot_commits = None
-        if dependabot and ms in ("behind", "blocked"):
-            dependabot_commits = gh.pages(f"/repos/{repo}/pulls/{n}/commits")
-            polluted = self.has_coordinator_merge_pollution(dependabot_commits)
-            if ms == "behind" or polluted:
-                return self._handle_dependabot_rebase(
-                    gh, repo, n, pr, labels, cid, st, pol, runs, statuses, comments, sha, polluted
-                )
+        real_ci_failed = bool(failed or failed_ctx)
+        ai_desc = (statuses.get("ai-review") or {}).get("description") or ""
+        risk_desc = (statuses.get("risk-gate") or {}).get("description") or ""
+        dep_base_outdated = (
+            ms == "behind"
+            or (ms == "blocked" and ("base-outdated" in ai_desc or "base-outdated" in risk_desc))
+        )
+        if dependabot and not real_ci_failed and (dep_base_outdated or ms == "dirty"):
+            return self._handle_dependabot_rebase(
+                gh, repo, n, pr, labels, cid, st, pol, runs, statuses, comments, sha,
+                polluted=False, dirty=(ms == "dirty"),
+            )
 
         dependabot_kind = None
         if dependabot and not blockers:
-            dependabot_kind = self.dependabot_update_type(gh, repo, n, commits=dependabot_commits)
+            dependabot_kind = self.dependabot_update_type(
+                gh, repo, n, commits=dependabot_commits, base_ref=(pr.get("base") or {}).get("ref"),
+            )
             if dependabot_kind in pol.get("dependabot_auto", []):
                 pr_files = gh.pages(f"/repos/{repo}/pulls/{n}/files") or []
                 tier_info, pr_files = self.classify_pr(
@@ -1196,8 +1205,13 @@ class Coordinator:
             outdated = (ms == "behind" and OWNER_OK not in labels and ai_st.get("state") == "failure"
                         and "base-outdated" in (ai_st.get("description") or ""))
             if not outdated:
-                if first:
-                    self.save_state(gh, repo, n, cid, st, "waiting: AI review evidence for this head")
+                if first or st.get("ai_wait_noted") != sha:
+                    st["ai_wait_noted"] = sha
+                    deadline = iso(parse_iso(st["ai_since"]) + timedelta(minutes=pol["ai_review_wait_minutes"]))
+                    self.save_state(
+                        gh, repo, n, cid, st,
+                        f"waiting: advisory AI review window ({int(pol['ai_review_wait_minutes'])}m max; until {deadline})",
+                    )
                 return "wait"
         if ms == "behind" and not dependabot:
             if not blockers:
@@ -1418,16 +1432,46 @@ class Coordinator:
             return False
         return True
 
-    def dependabot_update_type(self, gh, repo, n, commits=None):
-        """Return semver class from verified Dependabot commit metadata, or None if commits are not pure Dependabot."""
+    def _is_verified_base_merge_commit(self, commit: dict, base_ref: str | None = None) -> bool:
+        if (commit.get("committer") or {}).get("login") != "web-flow":
+            return False
+        if not ((commit.get("commit") or {}).get("verification") or {}).get("verified"):
+            return False
+        parents = commit.get("parents")
+        if not isinstance(parents, list) or len(parents) != 2:
+            return False
+        author = str((commit.get("author") or {}).get("login") or "")
+        allowed_authors = {DEPENDABOT, f"{self.coordinator}[bot]"}
+        if self.owner_login:
+            allowed_authors.add(self.owner_login)
+        if author.lower() not in {a.lower() for a in allowed_authors}:
+            return False
+        first_line = str((commit.get("commit") or {}).get("message") or "").splitlines()[:1]
+        msg = first_line[0] if first_line else ""
+        if base_ref:
+            return msg.startswith(f"Merge branch '{base_ref}' into ") or msg == f"Merge branch '{base_ref}'"
+        return bool(re.match(r"^Merge branch '[^']+'(?: into .+)?$", msg))
+
+    def dependabot_update_type(self, gh, repo, n, commits=None, base_ref: str | None = None):
+        """Return semver class from verified Dependabot commit metadata (tolerating verified web-flow base merges)."""
         commits = commits if commits is not None else gh.pages(f"/repos/{repo}/pulls/{n}/commits")
-        if not commits or any((c.get("author") or {}).get("login") != DEPENDABOT
-                              or not ((c.get("commit") or {}).get("verification") or {}).get("verified")
-                              for c in commits):
+        if not commits:
             return None
-        if len(commits) != 1:
+        dep_commits = []
+        for c in commits:
+            author = (c.get("author") or {}).get("login")
+            verified = bool(((c.get("commit") or {}).get("verification") or {}).get("verified"))
+            if author == DEPENDABOT and verified:
+                dep_commits.append(c)
+            elif self._is_verified_base_merge_commit(c, base_ref=base_ref):
+                continue
+            else:
+                return None
+        if not dep_commits:
+            return None
+        if len(dep_commits) != 1:
             return "unknown"
-        return update_type_from_commit(((commits[0].get("commit") or {}).get("message")) or "")
+        return update_type_from_commit(((dep_commits[0].get("commit") or {}).get("message")) or "")
 
     def needs_fix(self, gh, repo, n, pr, labels, cid, st, pol, blockers, context=None):
         sha = pr["head"]["sha"]
@@ -2422,23 +2466,66 @@ class Coordinator:
             return self.waiting(gh, repo, n, labels, cid, st, pol, f"already in merge queue ({sha[:7]})")
         return self.waiting(gh, repo, n, labels, cid, st, pol, f"merge queue enqueue pending ({detail[:120]})")
 
-    def _handle_dependabot_rebase(self, gh, repo, n, pr, labels, cid, st, pol, runs, statuses, comments, sha, polluted):
+    def _handle_dependabot_rebase(
+        self, gh, repo, n, pr, labels, cid, st, pol, runs, statuses, comments, sha,
+        polluted: bool = False, dirty: bool = False,
+    ):
         ctx = {"pr": pr, "runs": runs, "statuses": statuses, "found": None}
         if NEEDS_HUMAN in labels:
-            return self.say(repo, n, "needs human (behind/polluted; skipped dependabot rebase)")
+            return self.say(repo, n, "needs human (behind/conflicted; skipped dependabot update)")
         if OWNER_OK in labels:
-            return self.escalate(gh, repo, n, labels, cid, st, "Dependabot branch is behind/polluted while owner-approved; rebase manually to avoid silently invalidating approval", context=ctx)
+            return self.escalate(
+                gh, repo, n, labels, cid, st,
+                "Dependabot branch is behind/conflicted while owner-approved; update manually to avoid silently invalidating approval",
+                context=ctx,
+            )
         if NEEDS_FIX in labels:
-            self.label(gh, repo, n, labels, remove=[NEEDS_FIX]); labels.discard(NEEDS_FIX)
+            self.label(gh, repo, n, labels, remove=[NEEDS_FIX])
+            labels.discard(NEEDS_FIX)
         if st.get("dependabot_rebase_head") == sha:
             rej = find_dependabot_rebase_rejection(comments, since=str(st.get("dependabot_rebase_at") or ""))
             if rej:
                 return self.escalate(gh, repo, n, labels, cid, st, rej, context=ctx)
             return self.waiting(gh, repo, n, labels, cid, st, pol, "Dependabot rebase for this head")
+        if st.get("dependabot_update_head") == sha:
+            # Already succeeded in issuing update-branch for this head; wait for GitHub to push the merge commit.
+            return self.waiting(gh, repo, n, labels, cid, st, pol, "Dependabot branch update for this head")
+        # Prefer GitHub's native update-branch API for clean behind-base Dependabot PRs:
+        # Dependabot rejects bot-authored `@dependabot rebase` comments ("only users with push access"),
+        # whereas Coordinator's update-branch creates a verified web-flow base merge and re-triggers CI.
+        if not dirty and st.get("dependabot_conflict_head") != sha:
+            upd_status, upd_data = self.act(
+                gh, "PUT", f"/repos/{repo}/pulls/{n}/update-branch", {"expected_head_sha": sha}
+            )
+            if upd_status < 300:
+                st["dependabot_update_head"] = sha
+                self.save_state(gh, repo, n, cid, st, f"updated Dependabot branch `{sha[:7]}` with base")
+                return self.say(repo, n, "updated dependabot branch with base")
+            if upd_status == 422:
+                # Merge conflict / cannot cleanly merge: record conflict marker (NOT dependabot_update_head)
+                # and fall through to `@dependabot rebase` once.
+                st["dependabot_conflict_head"] = sha
+            else:
+                err_msg = (upd_data or {}).get("message") if isinstance(upd_data, dict) else ""
+                detail = f"{upd_status} ({err_msg})" if err_msg else str(upd_status)
+                upd_fails = st.setdefault("dependabot_update_failures", {})
+                upd_fails[sha] = upd_fails.get(sha, 0) + 1
+                if upd_fails[sha] >= 3:
+                    return self.escalate(
+                        gh, repo, n, labels, cid, st,
+                        f"failed to update Dependabot branch {upd_fails[sha]} times ({detail})",
+                        context=ctx,
+                    )
+                return self.waiting(
+                    gh, repo, n, labels, cid, st, pol,
+                    f"Dependabot branch update failed ({detail}; attempt {upd_fails[sha]}/3)",
+                    force_save=True,
+                )
+
         status, data = self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": "@dependabot rebase"})
         if status < 300:
             st["dependabot_rebase_head"], st["dependabot_rebase_at"] = sha, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            reason_tag = "polluted history" if polluted else "behind base"
+            reason_tag = "merge conflict" if (dirty or st.get("dependabot_conflict_head") == sha) else ("polluted history" if polluted else "update-branch fallback")
             self.save_state(gh, repo, n, cid, st, f"requested `@dependabot rebase` ({reason_tag}) for `{sha[:7]}`")
             return self.say(repo, n, "requested dependabot rebase")
         err_msg = (data or {}).get("message") if isinstance(data, dict) else ""
@@ -2447,7 +2534,11 @@ class Coordinator:
         fails[sha] = fails.get(sha, 0) + 1
         if fails[sha] >= 3:
             return self.escalate(gh, repo, n, labels, cid, st, f"failed to request Dependabot rebase {fails[sha]} times ({detail})", context=ctx)
-        return self.waiting(gh, repo, n, labels, cid, st, pol, f"Dependabot rebase comment failed ({detail})")
+        return self.waiting(
+            gh, repo, n, labels, cid, st, pol,
+            f"Dependabot rebase comment failed ({detail}; attempt {fails[sha]}/3)",
+            force_save=True,
+        )
 
     def gate_merge(self, gh, repo, n, pr, labels, cid, st, pol, context=None):
         code, err = load_private_gate(

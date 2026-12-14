@@ -113,7 +113,11 @@ export function targets(event, p, builderLogin, allowedOwners = "", reviewerLogi
       return /^[0-9a-f]{40}$/.test(s.head_sha || "") ? [{ repo, ref: s.head_sha }] : [];
     }
     case "status": {
-      if (p.state !== "success" || !/^[0-9a-f]{40}$/.test(p.sha || "")) return [];
+      if (!/^[0-9a-f]{40}$/.test(p.sha || "")) return [];
+      const awaitingAgentClear = p.context === "risk-gate"
+        && p.state === "failure"
+        && /or agent-approved/i.test(String(p.description || ""));
+      if (p.state !== "success" && !awaitingAgentClear) return [];
       if (p.context && !DISPATCH_STATUS_CONTEXTS.has(p.context)) return [];
       const branches = (p.branches || []).map((b) => b.name);
       if (branches.length && branches.every((b) => b === p.repository.default_branch)) return [];
@@ -212,7 +216,7 @@ export async function dispatchHealth(env, cron = "", fetchImpl = fetch) {
 export function isReconcileSlot(scheduledTime) {
   if (!Number.isFinite(scheduledTime)) return false;
   const d = new Date(scheduledTime);
-  return d.getUTCHours() % 2 === 0 && d.getUTCMinutes() < 30;
+  return d.getUTCMinutes() < 30;
 }
 
 export function resolveScheduledTasks(controller = {}) {
