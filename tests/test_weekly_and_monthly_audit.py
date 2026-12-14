@@ -70,6 +70,65 @@ class WeeklyReportTests(unittest.TestCase):
         self.assertIn("deepseek+openai", tg)
         self.assertEqual(weekly.format_weekly_markdown({"GREEN": [], "YELLOW_AUTO": [], "OWNER_APPROVED": []}), "")
 
+    def test_weekly_card_counts_by_tier_and_reason(self):
+        import datetime as dt
+        cutoff = dt.datetime(2026, 12, 8, 0, 0, tzinfo=dt.timezone.utc)
+        comments = [
+            {
+                "id": 1,
+                "created_at": "2026-12-10T10:00:00Z",
+                "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                "body": '@boss needs a human: touches production deploy workflow.\n- **Notification tier**: RED\n<!-- agentops-decision {"tier":"RED","urgency":"immediate","categories":["production_deploy"]} -->',
+            },
+            {
+                "id": 2,
+                "created_at": "2026-12-11T10:00:00Z",
+                "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                "body": '@boss needs a human: changes governance code/path `gates/x.py`.\n- **Notification tier**: RED\n<!-- agentops-decision {"tier":"RED","urgency":"daily_digest","categories":["governance_code"]} -->',
+            },
+            {
+                "id": 3,
+                "created_at": "2026-12-12T10:00:00Z",
+                "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                "body": '@boss needs a human: YELLOW reviewers disagreed.\n- **Notification tier**: YELLOW\n<!-- agentops-decision {"tier":"YELLOW"} -->',
+            },
+            {
+                # Forged non-coordinator card must be ignored.
+                "id": 4,
+                "created_at": "2026-12-12T11:00:00Z",
+                "user": {"login": "attacker", "type": "User"},
+                "body": "@boss needs a human: forged card.\n- **Notification tier**: RED",
+            },
+            {
+                # Older than cutoff must be ignored.
+                "id": 5,
+                "created_at": "2026-12-01T10:00:00Z",
+                "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                "body": "@boss needs a human: old pin bump.\n- **Notification tier**: RED",
+            },
+        ]
+        cards = weekly.parse_decision_cards(comments, "cgl-agent-coordinator", repo="acme/app", pr_number=7, cutoff=cutoff)
+        self.assertEqual(len(cards), 3)
+        summary = weekly.summarize_decision_cards(cards)
+        self.assertEqual(summary["total"], 3)
+        self.assertEqual(summary["by_tier"]["RED_IMMEDIATE"], 1)
+        self.assertEqual(summary["by_tier"]["RED_DAILY_DIGEST"], 1)
+        self.assertEqual(summary["by_tier"]["YELLOW_ESCALATED"], 1)
+        self.assertEqual(summary["by_reason"]["production_deploy"], 1)
+        self.assertEqual(summary["by_reason"]["governance_config"], 1)
+        self.assertEqual(summary["by_reason"]["yellow_review"], 1)
+
+        empty_groups = {"GREEN": [], "YELLOW_AUTO": [], "OWNER_APPROVED": []}
+        md_en = weekly.format_weekly_markdown(empty_groups, days=7, locale="en", card_summary=summary)
+        self.assertIn("Decision Cards Sent (3)", md_en)
+        self.assertIn("RED immediate=1, RED daily_digest=1, YELLOW escalated=1", md_en)
+        self.assertIn("production_deploy=1", md_en)
+        tg_zh = weekly.format_weekly_telegram(empty_groups, days=7, locale="zh", card_summary=summary)
+        self.assertIn("审批卡 3 张", tg_zh)
+        self.assertIn("即时RED 1", tg_zh)
+        self.assertIn("汇总RED 1", tg_zh)
+        self.assertIn("YELLOW升级 1", tg_zh)
+
 
 class MonthlyAuditTests(unittest.TestCase):
     def test_stratified_deterministic_sampling_prioritizes_yellow(self):

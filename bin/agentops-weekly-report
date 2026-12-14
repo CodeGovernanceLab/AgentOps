@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.error
@@ -16,6 +17,22 @@ BIN_DIR = Path(__file__).resolve().parent
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 TELEGRAM_API = "https://api.telegram.org"
 STATE_MARK = "<!-- agentops-state "
+DECISION_MARK = "<!-- agentops-decision "
+CARD_HEAD_RE = re.compile(r"^@\S+ needs a human: (.+?)\.?\s*$", re.M)
+CARD_TIER_RE = re.compile(r"^- \*\*Notification tier\*\*:\s*([A-Za-z]+)", re.M)
+
+REASON_CLASSIFIERS = (
+    ("pin_bump", re.compile(r"pin\b|PrGovernance|SHA\b|version bump", re.I)),
+    ("money_trading", re.compile(r"live switch|trading|funds-path|approval/frozen|unattended AI|money|limits?", re.I)),
+    ("production_deploy", re.compile(r"\bdeploy|production|release\b", re.I)),
+    ("secrets_iam", re.compile(r"secret|iam\b|oidc|auth", re.I)),
+    ("rule_loosening", re.compile(r"loosen|bypass|deletes or renames|skip directive", re.I)),
+    ("yellow_review", re.compile(r"\bYELLOW\b|cross-vendor|disagreed|cap reached|budget ceiling", re.I)),
+    ("workflow_edit", re.compile(r"workflow|\.github/workflows", re.I)),
+    ("governance_config", re.compile(r"governance|policy|CODEOWNERS|owner path|coordinator|risk-gate", re.I)),
+    ("dependabot", re.compile(r"Dependabot", re.I)),
+    ("stuck_or_timeout", re.compile(r"no progress|waiting too long|refused the merge|behind base", re.I)),
+)
 
 
 def parse_iso(ts: str | None) -> dt.datetime | None:
@@ -50,6 +67,122 @@ def parse_coordinator_state(comments: list[dict], coordinator_login: str) -> dic
             except ValueError:
                 return {}
     return {}
+
+
+def parse_decision_meta(body: str) -> dict:
+    raw = str(body or "")
+    idx = raw.find(DECISION_MARK)
+    if idx < 0:
+        return {}
+    end = raw.find(" -->", idx + len(DECISION_MARK))
+    if end < 0:
+        return {}
+    try:
+        obj = json.loads(raw[idx + len(DECISION_MARK):end])
+        return obj if isinstance(obj, dict) else {}
+    except ValueError:
+        return {}
+
+
+def classify_card_reason(reason_text: str, meta: dict | None = None) -> str:
+    meta = meta or {}
+    cats = [str(c).strip().lower() for c in (meta.get("categories") or []) if str(c).strip()]
+    cat_map = {
+        "trusted_action_sha_pin": "pin_bump",
+        "workflow_version_bump": "pin_bump",
+        "workflow_untrusted_pin": "pin_bump",
+        "workflow_unverified_pin": "pin_bump",
+        "money_trading": "money_trading",
+        "production_deploy": "production_deploy",
+        "secrets_iam": "secrets_iam",
+        "rule_loosening": "rule_loosening",
+        "workflow_edit": "workflow_edit",
+        "workflow_mixed": "workflow_edit",
+        "governance_code": "governance_config",
+        "governance_tighten": "governance_config",
+        "governance_docs": "governance_config",
+        "owner_path": "governance_config",
+        "coordinator_self": "governance_config",
+        "risk_gate_owner": "governance_config",
+        "dependabot_major": "dependabot",
+    }
+    for c in cats:
+        if c in cat_map:
+            return cat_map[c]
+    text = str(reason_text or "")
+    for name, rx in REASON_CLASSIFIERS:
+        if rx.search(text):
+            return name
+    return "other"
+
+
+def parse_decision_cards(
+    comments: list[dict],
+    coordinator_login: str,
+    *,
+    repo: str = "",
+    pr_number: int | None = None,
+    cutoff: dt.datetime | None = None,
+) -> list[dict]:
+    """Extract Coordinator-authored Owner Decision Cards posted on or after cutoff."""
+    coord = norm_login(coordinator_login)
+    cards: list[dict] = []
+    for c in comments or []:
+        if not isinstance(c, dict):
+            continue
+        user = c.get("user") or {}
+        if user.get("type") != "Bot" or norm_login(user.get("login") or "") != coord:
+            continue
+        created_raw = str(c.get("created_at") or "")
+        if cutoff is not None:
+            created_dt = parse_iso(created_raw)
+            if created_dt is None or created_dt < cutoff:
+                continue
+        body = str(c.get("body") or "")
+        m_head = CARD_HEAD_RE.search(body)
+        if not m_head:
+            continue
+        reason_text = m_head.group(1).strip()
+        meta = parse_decision_meta(body)
+        m_tier = CARD_TIER_RE.search(body)
+        raw_tier = str(meta.get("tier") or (m_tier.group(1) if m_tier else "RED")).strip().upper()
+        if raw_tier not in ("RED", "YELLOW"):
+            raw_tier = "RED"
+        urgency = str(meta.get("urgency") or "immediate").strip().lower()
+        if raw_tier == "YELLOW":
+            tier_bucket = "YELLOW_ESCALATED"
+        elif urgency == "daily_digest":
+            tier_bucket = "RED_DAILY_DIGEST"
+        else:
+            tier_bucket = "RED_IMMEDIATE"
+        cards.append({
+            "id": c.get("id"),
+            "repo": repo or str(meta.get("repo") or ""),
+            "pr": pr_number if pr_number is not None else meta.get("pr"),
+            "created_at": created_raw,
+            "tier": raw_tier,
+            "tier_bucket": tier_bucket,
+            "reason_category": classify_card_reason(reason_text, meta),
+            "reason": reason_text,
+        })
+    return cards
+
+
+def summarize_decision_cards(cards: list[dict]) -> dict:
+    """Aggregate decision cards by tier bucket and reason category."""
+    by_tier: dict[str, int] = {"RED_IMMEDIATE": 0, "RED_DAILY_DIGEST": 0, "YELLOW_ESCALATED": 0}
+    by_reason: dict[str, int] = {}
+    for card in cards or []:
+        tb = str(card.get("tier_bucket") or "RED_IMMEDIATE")
+        by_tier[tb] = by_tier.get(tb, 0) + 1
+        rc = str(card.get("reason_category") or "other")
+        by_reason[rc] = by_reason.get(rc, 0) + 1
+    sorted_reasons = dict(sorted(by_reason.items(), key=lambda kv: (-kv[1], kv[0])))
+    return {
+        "total": len(cards or []),
+        "by_tier": by_tier,
+        "by_reason": sorted_reasons,
+    }
 
 
 def classify_merged_pr(pr: dict, state: dict, coordinator_login: str = "cgl-agent-coordinator") -> dict | None:
@@ -104,9 +237,16 @@ def group_entries(entries: list[dict]) -> dict[str, list[dict]]:
     return groups
 
 
-def format_weekly_markdown(groups: dict[str, list[dict]], *, days: int = 7, locale: str = "en") -> str:
+def format_weekly_markdown(
+    groups: dict[str, list[dict]],
+    *,
+    days: int = 7,
+    locale: str = "en",
+    card_summary: dict | None = None,
+) -> str:
     total = sum(len(v) for v in groups.values())
-    if total == 0:
+    card_total = int((card_summary or {}).get("total") or 0)
+    if total == 0 and card_total == 0:
         return ""
     zh = str(locale or "en").lower().startswith("zh")
     lines = [
@@ -122,6 +262,28 @@ def format_weekly_markdown(groups: dict[str, list[dict]], *, days: int = 7, loca
             f"\n- 🔴 Owner-approved merges: {len(groups['OWNER_APPROVED'])}"
         ),
     ]
+    if card_summary is not None:
+        bt = card_summary.get("by_tier") or {}
+        br = card_summary.get("by_reason") or {}
+        lines.append("")
+        lines.append(
+            f"#### {'审批卡片统计' if zh else 'Decision Cards Sent'} ({card_total})"
+        )
+        if zh:
+            lines.append(
+                f"- 按层级：🔴 即时 RED {bt.get('RED_IMMEDIATE', 0)} · "
+                f"🗓️ 每日汇总 RED {bt.get('RED_DAILY_DIGEST', 0)} · "
+                f"🟡 YELLOW 升级 {bt.get('YELLOW_ESCALATED', 0)}"
+            )
+        else:
+            lines.append(
+                f"- By tier: RED immediate={bt.get('RED_IMMEDIATE', 0)}, "
+                f"RED daily_digest={bt.get('RED_DAILY_DIGEST', 0)}, "
+                f"YELLOW escalated={bt.get('YELLOW_ESCALATED', 0)}"
+            )
+        if br:
+            reason_str = ", ".join(f"{k}={v}" for k, v in br.items())
+            lines.append(f"- {'按原因' if zh else 'By reason'}: {reason_str}")
     if groups["GREEN"]:
         lines.append(f"\n#### 🟢 GREEN ({len(groups['GREEN'])})")
         for it in groups["GREEN"]:
@@ -144,9 +306,17 @@ def format_weekly_markdown(groups: dict[str, list[dict]], *, days: int = 7, loca
     return "\n".join(lines)
 
 
-def format_weekly_telegram(groups: dict[str, list[dict]], *, days: int = 7, locale: str = "en", max_items: int = 25) -> str:
+def format_weekly_telegram(
+    groups: dict[str, list[dict]],
+    *,
+    days: int = 7,
+    locale: str = "en",
+    max_items: int = 25,
+    card_summary: dict | None = None,
+) -> str:
     total = sum(len(v) for v in groups.values())
-    if total == 0:
+    card_total = int((card_summary or {}).get("total") or 0)
+    if total == 0 and card_total == 0:
         return ""
     zh = str(locale or "en").lower().startswith("zh")
     lines = [
@@ -157,6 +327,22 @@ def format_weekly_telegram(groups: dict[str, list[dict]], *, days: int = 7, loca
             f"🟢 GREEN: {len(groups['GREEN'])} · 🟡 YELLOW auto: {len(groups['YELLOW_AUTO'])} · 🔴 Owner: {len(groups['OWNER_APPROVED'])}"
         ),
     ]
+    if card_summary is not None:
+        bt = card_summary.get("by_tier") or {}
+        br = card_summary.get("by_reason") or {}
+        if zh:
+            lines.append(
+                f"🃏 审批卡 {card_total} 张（即时RED {bt.get('RED_IMMEDIATE', 0)} · "
+                f"汇总RED {bt.get('RED_DAILY_DIGEST', 0)} · YELLOW升级 {bt.get('YELLOW_ESCALATED', 0)}）"
+            )
+        else:
+            lines.append(
+                f"🃏 Cards: {card_total} (RED immediate {bt.get('RED_IMMEDIATE', 0)} · "
+                f"RED digest {bt.get('RED_DAILY_DIGEST', 0)} · YELLOW {bt.get('YELLOW_ESCALATED', 0)})"
+            )
+        if br:
+            top_reasons = ", ".join(f"{k}:{v}" for k, v in list(br.items())[:6])
+            lines.append(f"   {'原因分布' if zh else 'Reasons'}: {top_reasons}")
 
     def append_section(heading: str, items: list[dict], show_vendors: bool = False) -> None:
         if not items:
@@ -280,6 +466,46 @@ def collect_weekly_entries(
     return entries
 
 
+def collect_weekly_card_events(
+    owners: list[str],
+    *,
+    days: int = 7,
+    coordinator_login: str = "cgl-agent-coordinator",
+    now_dt: dt.datetime | None = None,
+    token_fn=token_for,
+    get_pages_fn=gh_get_pages,
+) -> list[dict]:
+    """Collect Coordinator decision cards posted during the last `days` across open, merged, and closed PRs."""
+    now_dt = now_dt or dt.datetime.now(dt.timezone.utc)
+    cutoff = now_dt - dt.timedelta(days=days)
+    since_date = cutoff.strftime("%Y-%m-%d")
+    cards: list[dict] = []
+    seen_prs: set[tuple[str, int]] = set()
+    seen_comment_ids: set[int] = set()
+    for owner in owners:
+        token = token_fn(owner)
+        q = f"is:pr user:{owner} updated:>={since_date}"
+        items = get_pages_fn(token, f"/search/issues?q={urllib.parse.quote(q)}", key="items")
+        for it in items:
+            repo = str(it.get("repository_url") or "").split("/repos/")[-1]
+            num = it.get("number")
+            if not repo or not isinstance(num, int) or (repo, num) in seen_prs:
+                continue
+            seen_prs.add((repo, num))
+            try:
+                comments = get_pages_fn(token, f"/repos/{repo}/issues/{num}/comments")
+            except urllib.error.HTTPError:
+                continue
+            for card in parse_decision_cards(comments, coordinator_login, repo=repo, pr_number=num, cutoff=cutoff):
+                cid = card.get("id")
+                if isinstance(cid, int):
+                    if cid in seen_comment_ids:
+                        continue
+                    seen_comment_ids.add(cid)
+                cards.append(card)
+    return cards
+
+
 def main() -> int:
     owners = os.environ.get("AGENTOPS_OWNERS", "").split()
     if not owners:
@@ -292,9 +518,11 @@ def main() -> int:
 
     entries = collect_weekly_entries(owners, days=days, coordinator_login=coordinator_login)
     groups = group_entries(entries)
-    md = format_weekly_markdown(groups, days=days, locale=locale)
+    card_events = collect_weekly_card_events(owners, days=days, coordinator_login=coordinator_login)
+    card_summary = summarize_decision_cards(card_events)
+    md = format_weekly_markdown(groups, days=days, locale=locale, card_summary=card_summary)
     if not md:
-        print(f"No Autoland merges in the past {days} days.")
+        print(f"No Autoland merges or decision cards in the past {days} days.")
         return 0
     print(md)
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -304,7 +532,7 @@ def main() -> int:
     tg_token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
     tg_chat = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
     if tg_token and tg_chat and not dry_run:
-        tg_text = format_weekly_telegram(groups, days=days, locale=locale)
+        tg_text = format_weekly_telegram(groups, days=days, locale=locale, card_summary=card_summary)
         if not send_telegram(tg_token, tg_chat, tg_text):
             print("warning: weekly Telegram report delivery failed", file=sys.stderr)
     return 0
