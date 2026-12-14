@@ -37,6 +37,8 @@ const IGNORED_ALERT_WORKFLOW_NAMES = new Set([
 const CRITICAL_ALERT_WORKFLOW_RE = /\b(deploy(?:ment)?|release|rollback|live|trad(?:e|ing)|prod(?:uction)?|publish|autoland|router|heartbeat|runtime[- ]guard|dead-?man|token[- ]refresh|health[- ]monitor)\b|\brefresh\b.*\btoken\b/i;
 const DEFAULT_MAX_STALE_MINUTES = 150;
 const DEFAULT_ALERT_LOOKBACK_MINUTES = 130;
+const HEALTH_CRON = "7,37 * * * *";
+const LEGACY_RECONCILE_CRON = "23 */2 * * *";
 
 export function hex(buf) {
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -199,6 +201,28 @@ export async function dispatchAll(env, list, fetchImpl = fetch, eventType = "aut
 export async function dispatchReconcile(env, cron = "", fetchImpl = fetch) {
   const payload = cron ? { source: "router-cron", cron } : { source: "router-cron" };
   await dispatchAll(env, [payload], fetchImpl, "autoland-reconcile");
+}
+
+export async function dispatchHealth(env, cron = "", fetchImpl = fetch) {
+  const payload = cron ? { source: "router-cron", cron } : { source: "router-cron" };
+  await dispatchAll(env, [payload], fetchImpl, "autoland-health");
+}
+
+export function isReconcileSlot(scheduledTime) {
+  if (!Number.isFinite(scheduledTime)) return false;
+  const d = new Date(scheduledTime);
+  return d.getUTCHours() % 2 === 0 && d.getUTCMinutes() < 30;
+}
+
+export function resolveScheduledTasks(controller = {}) {
+  const cron = String(controller?.cron || "").trim();
+  if (!cron || cron === LEGACY_RECONCILE_CRON) {
+    return { runHealth: false, runReconcile: true };
+  }
+  if (cron === HEALTH_CRON) {
+    return { runHealth: true, runReconcile: isReconcileSlot(controller?.scheduledTime) };
+  }
+  return { runHealth: true, runReconcile: true };
 }
 
 function positiveMinutes(val, fallback) {
@@ -406,26 +430,45 @@ export default {
   },
 
   async scheduled(controller, env) {
-    try {
-      await checkAutolandWatchdog(env);
-    } catch (err) {
-      console.error("autoland watchdog failed:", String(err));
+    const cron = controller?.cron || "";
+    const { runHealth, runReconcile } = resolveScheduledTasks(controller);
+    let fatalErr = null;
+    if (runHealth) {
       try {
-        await sendTelegramAlert(env, `[Autoland 告警] ${env.DISPATCH_REPO || "AgentOps"}\n- Watchdog 健康检查失败: ${String(err)}`);
-      } catch (alertErr) {
-        console.error("watchdog telegram alert failed:", String(alertErr));
+        await dispatchHealth(env, cron);
+      } catch (err) {
+        fatalErr = err;
+        console.error("scheduled health dispatch failed:", String(err));
+        try {
+          await sendTelegramAlert(env, `[Autoland 告警] ${env.DISPATCH_REPO || "AgentOps"}\n- Health 检查定时触发失败: ${String(err)}`);
+        } catch (alertErr) {
+          console.error("health telegram alert failed:", String(alertErr));
+        }
       }
     }
-    try {
-      await dispatchReconcile(env, controller?.cron || "");
-    } catch (err) {
-      console.error("scheduled reconcile failed:", String(err));
+    if (runReconcile) {
       try {
-        await sendTelegramAlert(env, `[Autoland 告警] ${env.DISPATCH_REPO || "AgentOps"}\n- Reconcile 定时触发失败: ${String(err)}`);
-      } catch (alertErr) {
-        console.error("reconcile telegram alert failed:", String(alertErr));
+        await checkAutolandWatchdog(env);
+      } catch (err) {
+        console.error("autoland watchdog failed:", String(err));
+        try {
+          await sendTelegramAlert(env, `[Autoland 告警] ${env.DISPATCH_REPO || "AgentOps"}\n- Watchdog 健康检查失败: ${String(err)}`);
+        } catch (alertErr) {
+          console.error("watchdog telegram alert failed:", String(alertErr));
+        }
       }
-      throw err;
+      try {
+        await dispatchReconcile(env, cron);
+      } catch (err) {
+        fatalErr = fatalErr || err;
+        console.error("scheduled reconcile failed:", String(err));
+        try {
+          await sendTelegramAlert(env, `[Autoland 告警] ${env.DISPATCH_REPO || "AgentOps"}\n- Reconcile 定时触发失败: ${String(err)}`);
+        } catch (alertErr) {
+          console.error("reconcile telegram alert failed:", String(alertErr));
+        }
+      }
     }
+    if (fatalErr) throw fatalErr;
   },
 };

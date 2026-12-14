@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { shouldAlertWorkflowRun, targets } from "../src/index.js";
+import { generateKeyPairSync } from "node:crypto";
+import worker, {
+  isReconcileSlot,
+  resolveScheduledTasks,
+  shouldAlertWorkflowRun,
+  targets,
+} from "../src/index.js";
 
 test("issues webhook routes builder ops labels immediately to ops:<number>", () => {
   const base = {
@@ -59,5 +65,96 @@ test("shouldAlertWorkflowRun covers heartbeat, runtime guard, dead-man, health m
       false,
       `expected no alert for ${name}`,
     );
+  }
+});
+
+test("resolveScheduledTasks routes 30m health cron and 2h reconcile slots", () => {
+  assert.equal(isReconcileSlot(Date.parse("2026-12-14T00:07:00Z")), true);
+  assert.equal(isReconcileSlot(Date.parse("2026-12-14T00:37:00Z")), false);
+  assert.equal(isReconcileSlot(Date.parse("2026-12-14T01:07:00Z")), false);
+  assert.equal(isReconcileSlot(Date.parse("2026-12-14T02:07:00Z")), true);
+  assert.equal(isReconcileSlot(undefined), false);
+
+  assert.deepEqual(
+    resolveScheduledTasks({ cron: "7,37 * * * *", scheduledTime: Date.parse("2026-12-14T00:37:00Z") }),
+    { runHealth: true, runReconcile: false },
+  );
+  assert.deepEqual(
+    resolveScheduledTasks({ cron: "7,37 * * * *", scheduledTime: Date.parse("2026-12-14T02:07:00Z") }),
+    { runHealth: true, runReconcile: true },
+  );
+  assert.deepEqual(
+    resolveScheduledTasks({ cron: "23 */2 * * *" }),
+    { runHealth: false, runReconcile: true },
+  );
+});
+
+test("scheduled dispatches autoland-health every 30m and isolates failure from 2h reconcile", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const env = {
+    DISPATCH_REPO: "cg/AgentOps",
+    COORDINATOR_APP_ID: "1",
+    COORDINATOR_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
+    TELEGRAM_BOT_TOKEN: "tg-tok",
+    TELEGRAM_CHAT_ID: "42",
+  };
+  const origFetch = globalThis.fetch;
+  try {
+    const dispatches = [];
+    const alerts = [];
+    let failHealth = false;
+    const recentSuccess = new Date(Date.now() - 10 * 60_000).toISOString();
+    globalThis.fetch = async (url, init) => {
+      const body = init?.body ? JSON.parse(init.body) : null;
+      if (url.startsWith("https://api.telegram.org/")) {
+        alerts.push(body?.text || "");
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.endsWith("/installation")) return new Response(JSON.stringify({ id: 9 }), { status: 200 });
+      if (url.endsWith("/access_tokens")) return new Response(JSON.stringify({ token: "t" }), { status: 201 });
+      if (url.includes("/actions/workflows/autoland.yml/runs")) {
+        return new Response(JSON.stringify({ workflow_runs: [{ conclusion: "success", updated_at: recentSuccess }] }), { status: 200 });
+      }
+      if (url.endsWith("/dispatches")) {
+        dispatches.push(body);
+        if (failHealth && body?.event_type === "autoland-health") {
+          return new Response("upstream error", { status: 502 });
+        }
+        return new Response(null, { status: 204 });
+      }
+      return new Response(null, { status: 204 });
+    };
+
+    // Half-hour tick: only autoland-health runs.
+    await worker.scheduled({ cron: "7,37 * * * *", scheduledTime: Date.parse("2026-12-14T00:37:00Z") }, env);
+    assert.deepEqual(
+      dispatches.map((d) => d.event_type),
+      ["autoland-health"],
+    );
+
+    // 2-hour tick: both autoland-health and autoland-reconcile run.
+    dispatches.length = 0;
+    await worker.scheduled({ cron: "7,37 * * * *", scheduledTime: Date.parse("2026-12-14T02:07:00Z") }, env);
+    assert.deepEqual(
+      dispatches.map((d) => d.event_type),
+      ["autoland-health", "autoland-reconcile"],
+    );
+
+    // Health dispatch failure alerts Telegram, still runs reconcile, and rethrows.
+    dispatches.length = 0;
+    alerts.length = 0;
+    failHealth = true;
+    await assert.rejects(
+      () => worker.scheduled({ cron: "7,37 * * * *", scheduledTime: Date.parse("2026-12-14T04:07:00Z") }, env),
+      /502/,
+    );
+    assert.deepEqual(
+      dispatches.map((d) => d.event_type),
+      ["autoland-health", "autoland-reconcile"],
+    );
+    assert.equal(alerts.length, 1);
+    assert.match(alerts[0], /Health 检查定时触发失败/);
+  } finally {
+    globalThis.fetch = origFetch;
   }
 });

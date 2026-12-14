@@ -3,9 +3,13 @@ name: Autoland health check
 # Periodic watchdog for event-driven Autoland: flags cleared PRs unmerged past
 # threshold or a silent webhook router, auto-backfills Autoland for stale PRs,
 # and maintains a single deduplicated alert issue on this repository.
+# Primary 30-minute cadence is driven by the router Cloudflare Cron Trigger
+# (`repository_dispatch: autoland-health`); the 6-hour schedule is a fallback.
 on:
+  repository_dispatch:
+    types: [autoland-health]
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "17 */6 * * *"
   workflow_dispatch:
     inputs:
       stale_minutes:
