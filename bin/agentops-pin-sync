@@ -458,6 +458,7 @@ def main() -> int:
     dry_run = os.environ.get("AGENTOPS_DRY_RUN", "").lower() in ("1", "true", "yes")
     max_prs_raw = os.environ.get("AGENTOPS_PIN_SYNC_MAX_PRS", "5").strip()
     max_prs = int(max_prs_raw) if max_prs_raw else 5
+    send_tg = os.environ.get("AGENTOPS_PIN_SYNC_TELEGRAM", "false").strip().lower() in ("1", "true", "yes")
     report = run_audit(
         owners,
         recommended_sha_override=os.environ.get("AGENTOPS_PRGOVERNANCE_SHA", ""),
@@ -467,8 +468,8 @@ def main() -> int:
         alert_repo=os.environ.get("GITHUB_REPOSITORY", ""),
         alert_token=os.environ.get("GITHUB_TOKEN", ""),
         owner_login=os.environ.get("AGENTOPS_OWNER_LOGIN", ""),
-        telegram_token=os.environ.get("TELEGRAM_BOT_TOKEN", ""),
-        telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID", ""),
+        telegram_token=os.environ.get("TELEGRAM_BOT_TOKEN", "") if send_tg else "",
+        telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID", "") if send_tg else "",
     )
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:

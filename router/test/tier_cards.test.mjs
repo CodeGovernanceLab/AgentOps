@@ -53,7 +53,7 @@ test("RED card displays [RED] tier badge and plain-language money/trading/loosen
   assert.match(en.text, /Touches money, trading, live switches/);
 });
 
-test("Escalated YELLOW card displays [YELLOW] tier badge, maps reviewer disagreement, and stays interactive", async () => {
+test("Escalated YELLOW cards are suppressed from immediate Telegram push (batched into daily digest)", () => {
   const body = [
     "@boss needs a human: YELLOW AI reviewers disagreed (codex clean; blocked by deepseek: HIGH finding).",
     "",
@@ -68,18 +68,8 @@ test("Escalated YELLOW card displays [YELLOW] tier badge, maps reviewer disagree
     `<!-- agentops-decision {"deploy":false,"head_sha":"${HEAD_SHA}","pr":56,"repo":"acme/app","tier":"YELLOW"} -->`,
   ].join("\n");
 
-  const zh = buildDecisionCardPayload(makeCommentPayload(body, 56), "cgl-agent-coordinator", "zh", true);
-  assert.equal(zh.tier, "YELLOW");
-  assert.equal(zh.canApprove, true);
-  assert.match(zh.text, /^🟡 \[YELLOW\] 复核升级 · app #56/);
-  assert.match(zh.text, /两家独立 AI 审查意见不一致/);
-
-  const en = buildDecisionCardPayload(makeCommentPayload(body, 56), "cgl-agent-coordinator", "en", true);
-  assert.match(en.text, /^🟡 \[YELLOW\] Escalated review · app #56/);
-  assert.match(en.text, /Two independent AI reviewers disagreed/);
-
-  const kb = await buildInitialKeyboard(zh, "secret-key", 1_750_000_000);
-  assert.equal(kb.inline_keyboard[0].length, 3);
+  assert.equal(buildDecisionCardPayload(makeCommentPayload(body, 56), "cgl-agent-coordinator", "zh", true), null);
+  assert.equal(buildDecisionCardPayload(makeCommentPayload(body, 56), "cgl-agent-coordinator", "en", true), null);
 });
 
 test("GREEN card is suppressed and missing/uncertain tier defaults to RED", () => {
@@ -155,7 +145,7 @@ test("Two-step confirmation Cancel strips confirmation banner cleanly in both lo
   assert.equal(restored.text, card.text);
 });
 
-test("YELLOW cap-hit escalations render clear English and Chinese reasons", () => {
+test("YELLOW cap-hit escalations are suppressed from immediate Telegram push (daily digest only)", () => {
   const dailyBody = [
     "@boss needs a human: YELLOW daily review cap reached (10/10); escalating to Owner without retry.",
     "",
@@ -165,14 +155,11 @@ test("YELLOW cap-hit escalations render clear English and Chinese reasons", () =
     "",
     `<!-- agentops-decision {"deploy":false,"head_sha":"${HEAD_SHA}","pr":60,"repo":"acme/app","tier":"YELLOW"} -->`,
   ].join("\n");
-  const zhDaily = buildDecisionCardPayload(makeCommentPayload(dailyBody, 60), "cgl-agent-coordinator", "zh", true);
-  assert.equal(zhDaily.tier, "YELLOW");
-  assert.match(zhDaily.text, /YELLOW 每日 AI 复核上限已达/);
+  assert.equal(buildDecisionCardPayload(makeCommentPayload(dailyBody, 60), "cgl-agent-coordinator", "zh", true), null);
 
   const budgetBody = dailyBody.replace(
     "YELLOW daily review cap reached (10/10); escalating to Owner without retry.",
     "YELLOW monthly review budget ceiling reached ($5.00/$5.00); escalating to Owner without retry.",
   );
-  const enBudget = buildDecisionCardPayload(makeCommentPayload(budgetBody, 61), "cgl-agent-coordinator", "en", true);
-  assert.match(enBudget.text, /YELLOW monthly AI review budget ceiling reached/);
+  assert.equal(buildDecisionCardPayload(makeCommentPayload(budgetBody, 61), "cgl-agent-coordinator", "en", true), null);
 });

@@ -157,6 +157,45 @@ class DigestTests(unittest.TestCase):
             total_items += text.count("https://github.com/")
         self.assertEqual(total_items, 30)
 
+    def test_daily_digest_includes_escalated_yellow_items_and_drops_changed_head(self):
+        sha_y = "e" * 40
+        sha_stale = "f" * 40
+        prs = [
+            {
+                "repo": "Org/RepoY", "number": 41, "state": "open", "draft": False,
+                "title": "Tighten policy rule",
+                "html_url": "https://github.com/Org/RepoY/pull/41",
+                "labels": [{"name": "needs-human"}],
+                "head": {"sha": sha_y},
+            },
+            {
+                "repo": "Org/RepoY", "number": 42, "state": "open", "draft": False,
+                "title": "Stale YELLOW head",
+                "html_url": "https://github.com/Org/RepoY/pull/42",
+                "labels": [{"name": "needs-human"}],
+                "head": {"sha": sha_stale},
+            },
+        ]
+        comments_by_pr = {
+            ("Org/RepoY", 41): [{
+                "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                "body": f'<!-- agentops-state {{"tier":"YELLOW","yellow_escalated":true,"escalated_head":"{sha_y}","escalated":"YELLOW AI reviewers disagreed"}} -->\nstatus',
+            }],
+            ("Org/RepoY", 42): [{
+                "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                "body": f'<!-- agentops-state {{"tier":"YELLOW","yellow_escalated":true,"escalated_head":"{sha_y}","escalated":"YELLOW cap reached"}} -->\nstatus',
+            }],
+        }
+        items = digest.select_daily_red_digest_items(
+            prs,
+            comments_fn=lambda r, n: comments_by_pr.get((r, n), []),
+            coordinator_login="cgl-agent-coordinator",
+        )
+        self.assertEqual([(i["repo"], i["number"], i["tier"]) for i in items], [("Org/RepoY", 41, "YELLOW")])
+        msgs = digest.build_daily_red_digest_messages(items, locale="zh")
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("[YELLOW] Org/RepoY#41", msgs[0])
+
 
 if __name__ == "__main__":
     unittest.main()

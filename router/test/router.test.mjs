@@ -167,11 +167,11 @@ test("telegramAlert: critical workflow_run failures and Autoland decision cards 
     workflow_run: { name: "Deploy production", event: "push", conclusion: "failure", head_branch: "main", html_url: "https://github.com/o/r/actions/runs/1", ...overrides },
   });
   const enMsg = telegramAlert("workflow_run", wf({}), OWNERS);
-  assert.match(enMsg, /Critical Actions failed · o\/r/);
+  assert.match(enMsg, /Production runtime failure · o\/r/);
   assert.match(enMsg, /Deploy production \(event: push/);
   assert.match(enMsg, /Next step:/);
   const zhMsg = telegramAlert("workflow_run", wf({}), OWNERS, undefined, "", "zh");
-  assert.match(zhMsg, /关键 Actions 失败 · o\/r/);
+  assert.match(zhMsg, /生产运行告警 · o\/r/);
   assert.match(zhMsg, /Deploy production（触发: push/);
   assert.match(zhMsg, /你要做:/);
   const sfMsg = telegramAlert("workflow_run", wf({ name: "Autoland", event: "repository_dispatch", conclusion: "startup_failure" }), OWNERS, undefined, "", "zh");
@@ -274,10 +274,21 @@ test("sendTelegramAlert and fetch: forwards workflow_run failure without failing
     return new Response(JSON.stringify({ ok: true }), { status: 200 });
   };
   const env = { WEBHOOK_SECRET: "w", ALLOWED_OWNERS: OWNERS, TELEGRAM_BOT_TOKEN: "tok123", TELEGRAM_CHAT_ID: "999" };
-  const body = JSON.stringify({
+  // Non-trading single failure without run history is suppressed (transient flake guard).
+  const bodyNonTrading = JSON.stringify({
     action: "completed",
     repository: repo,
     workflow_run: { name: "deploy", event: "push", conclusion: "failure", head_branch: "main", html_url: "https://github.com/o/r/actions/runs/2" },
+  });
+  const reqQuiet = new Request("https://router.example/", { method: "POST", body: bodyNonTrading, headers: { "x-github-event": "workflow_run", "x-hub-signature-256": sign("w", bodyNonTrading) } });
+  assert.equal((await worker.fetch(reqQuiet, env)).status, 204);
+  assert.equal(calls.length, 0);
+
+  // Trading-path workflow alerts immediately on 1st failure (fail closed even without history lookup).
+  const body = JSON.stringify({
+    action: "completed",
+    repository: repo,
+    workflow_run: { name: "Live Trading Execution", event: "schedule", conclusion: "failure", head_branch: "main", html_url: "https://github.com/o/r/actions/runs/3" },
   });
   const req = new Request("https://router.example/", { method: "POST", body, headers: { "x-github-event": "workflow_run", "x-hub-signature-256": sign("w", body) } });
   const res = await worker.fetch(req, env);
@@ -469,10 +480,12 @@ test("checkAutolandWatchdog and scheduled: sends Telegram alert on startup_failu
   assert.equal(res.alerted, true);
   assert.match(tgMessages[0], /startup_failure/);
 
-  // scheduled() sends alert on reconcile dispatch failure and still rethrows
+  // scheduled() suppresses a single reconcile dispatch 502 flake and alerts on the 2nd consecutive failure
   tgMessages.length = 0;
-  await assert.rejects(() => worker.scheduled({ cron: "23 */2 * * *" }, env), /502/);
-  assert.ok(tgMessages.some((m) => m.includes("Reconcile 定时触发失败")));
+  await assert.rejects(() => worker.scheduled({ cron: "23 */2 * * *", scheduledTime: nowMs }, env), /502/);
+  assert.equal(tgMessages.some((m) => m.includes("Reconcile 定时触发")), false);
+  await assert.rejects(() => worker.scheduled({ cron: "23 */2 * * *", scheduledTime: nowMs + 3600_000 }, env), /502/);
+  assert.ok(tgMessages.some((m) => m.includes("Reconcile 定时触发连续失败")));
 });
 
 test("autofixTargets: dispatches only for open non-draft Builder PRs labelled agent:needs-fix", () => {
