@@ -134,6 +134,7 @@ DEFAULT_UNATTENDED_CLAIM_PREFIXES = (
     "ai-fix@",
 )
 _CLAIM_MARK = "<!-- agentops-claim "
+_AUTOFIX_PUSHED_MARK = "<!-- agentops-autofix-pushed "
 
 DEPLOY_WORKFLOW_PATH_RE = re.compile(
     r"^\.github/workflows/[^/]*(?:deploy|release|publish|rollback|prod(?:uction)?)[^/]*\.ya?ml$",
@@ -336,6 +337,14 @@ def detect_unattended_agent(
                     signals.append(sig)
 
     builder_key = _norm_login_key(builder_login)
+    commit_shas = {
+        str(c.get("sha") or "").strip().lower()
+        for c in (pr_commits or [])
+        if isinstance(c, dict) and str(c.get("sha") or "").strip()
+    }
+    if head_sha:
+        commit_shas.add(head_sha.lower())
+
     for c in comments or []:
         if not isinstance(c, dict):
             continue
@@ -343,6 +352,24 @@ def detect_unattended_agent(
         if cuser.get("type") != "Bot" or _norm_login_key(cuser.get("login") or "") != builder_key:
             continue
         body = str(c.get("body") or "")
+        if body.startswith(_AUTOFIX_PUSHED_MARK) and " -->" in body:
+            try:
+                payload = json.loads(body[len(_AUTOFIX_PUSHED_MARK):body.index(" -->")])
+            except ValueError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            agent = str(payload.get("agent") or "").strip()
+            pushed_head = str(payload.get("head") or "").strip().lower()
+            if (
+                agent
+                and any(agent.lower().startswith(p) for p in claim_prefixes)
+                and any(_claim_head_matches(pushed_head, sha) for sha in commit_shas)
+            ):
+                sig = f"autofix-pushed:{agent}"
+                if sig not in signals:
+                    signals.append(sig)
+            continue
         if not body.startswith(_CLAIM_MARK) or " -->" not in body:
             continue
         try:
@@ -1057,6 +1084,7 @@ def classify_pr_tier(
     allowlisted_gate_sync_ok: bool = False,
     now_dt: dt.datetime | None = None,
     pr_commits: list[dict] | None = None,
+    commits_unavailable: bool = False,
 ) -> dict:
     """Classify a PR into RED / YELLOW / GREEN from governance-native paths and diffs.
 
@@ -1165,16 +1193,25 @@ def classify_pr_tier(
         # RED only for unattended agents (builder-autofix, QuantAIService ai-fix).
         # Coordinator-supervised business PRs touching IB/QPK funds-path code stay GREEN
         # and merge through existing agent-approved + CI + AI review receipt.
-        if is_unattended and not is_doc and any(
+        if not is_doc and any(
             matches_unattended_funds_deny_list(p, unattended_funds_paths) for p in paths
         ):
-            sig_str = ", ".join(unattended_signals[:3])
-            mark(
-                TIER_RED,
-                f"unattended AI ({sig_str}) touches funds-path deny-list `{fname}`",
-                "money_trading",
-            )
-            continue
+            if is_unattended:
+                sig_str = ", ".join(unattended_signals[:3])
+                mark(
+                    TIER_RED,
+                    f"unattended AI ({sig_str}) touches funds-path deny-list `{fname}`",
+                    "money_trading",
+                )
+                continue
+            if commits_unavailable:
+                mark(
+                    TIER_RED,
+                    f"uncertain classification: unable to verify commit provenance for funds-path `{fname}`",
+                    "uncertain",
+                    is_uncertain=True,
+                )
+                continue
 
         # 3. Production deploy files and workflows.
         if any(DEPLOY_WORKFLOW_PATH_RE.match(p) or DEPLOY_PATH_RE.search(_norm_path(p)) for p in paths):

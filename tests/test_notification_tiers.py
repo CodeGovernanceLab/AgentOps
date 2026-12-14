@@ -959,6 +959,66 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
         self.assertIn("needs human (RED)", res_commit)
         self.assertIn("commit:qsl-ai-fixer[bot]", res_commit)
 
+        # 4) Durable autofix-pushed marker on current head preserves unattended provenance even after claim expires.
+        pushed_marker = {
+            "id": 80,
+            "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+            "body": f'<!-- agentops-autofix-pushed {{"agent":"actions-autofix@github","base_head":"111111111111","head":"{SHA}"}} -->\nPushed autofix.',
+        }
+        fake_pushed = FakeRefGitHub(self._base_routes(
+            pr_files=[ib_file],
+            comments=[expired_claim, pushed_marker, self._codex_comment()],
+            pr_over={"head": {"sha": SHA, "ref": "feat/qpk-state-fix", "repo": {"full_name": REPO}}},
+        ))
+        res_pushed = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss", "AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot]"},
+            token_fn=lambda *_: "t", client=lambda _: fake_pushed, out=lambda *_: None,
+        ).evaluate(REPO, 1)
+        self.assertIn("needs human (RED)", res_pushed)
+        self.assertIn("autofix-pushed:actions-autofix@github", res_pushed)
+
+        # 5) Configured funds_paths triggers commit provenance lookup, and commits API failure fails closed to RED.
+        custom_file = make_file("custom_desk/ledger.py", "@@ -1,1 +1,1 @@\n-x = 1\n+x = 2\n")
+        custom_pol = {"version": "pr-governance/v3", "mode": "enforce", "r0_paths": [], "r2_paths": [], "autoland": {"funds_paths": ["custom_desk/"]}}
+        routes_custom = self._base_routes(
+            pr_files=[custom_file],
+            comments=[self._codex_comment()],
+            policy_base=custom_pol,
+            pr_over={"head": {"sha": SHA, "ref": "feat/custom-desk", "repo": {"full_name": REPO}}},
+            extra={
+                f"/repos/{REPO}/pulls/1/commits": [
+                    {"sha": SHA, "author": {"login": "qsl-ai-fixer[bot]", "type": "Bot"}, "committer": {"login": "qsl-ai-fixer[bot]", "type": "Bot"}},
+                ],
+            },
+        )
+        res_custom = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss", "AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot]"},
+            token_fn=lambda *_: "t", client=lambda _: FakeRefGitHub(routes_custom), out=lambda *_: None,
+        ).evaluate(REPO, 1)
+        self.assertIn("needs human (RED)", res_custom)
+        self.assertIn("commit:qsl-ai-fixer[bot]", res_custom)
+
+        routes_api_err = self._base_routes(
+            pr_files=[ib_file],
+            comments=[self._codex_comment()],
+            pr_over={"head": {"sha": SHA, "ref": "feat/qpk-state-fix", "repo": {"full_name": REPO}}},
+        )
+        fake_err = FakeRefGitHub(routes_api_err)
+        orig_pages = fake_err.pages
+
+        def fail_commits(path, key=None):
+            if path.endswith("/commits"):
+                raise al.ApiError("commits 503")
+            return orig_pages(path, key=key)
+
+        fake_err.pages = fail_commits
+        res_err = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss", "AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot]"},
+            token_fn=lambda *_: "t", client=lambda _: fake_err, out=lambda *_: None,
+        ).evaluate(REPO, 1)
+        self.assertIn("needs human (RED)", res_err)
+        self.assertIn("unable to verify commit provenance", res_err)
+
     def test_owner_approved_on_current_head_skips_advisory_ai_wait_window(self):
         """Regression for PrGovernance #116: owner-approved must not stall on advisory wait_ai."""
         wf_file = make_file(

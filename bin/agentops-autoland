@@ -2093,12 +2093,21 @@ class Coordinator:
                 gh, repo, n, head_sha, gov_hits, expected_count=pr.get("changed_files")
             )
 
+        unattended_funds_paths = [
+            p for p in (
+                list(pol.get("funds_paths") or [])
+                + list(pol.get("unattended_funds_deny_paths") or [])
+            )
+            if str(p).strip()
+        ]
         pr_commits = None
-        if any(matches_unattended_funds_deny_list(p) for p in touched_paths):
+        commits_unavailable = False
+        if any(matches_unattended_funds_deny_list(p, unattended_funds_paths) for p in touched_paths):
             try:
                 pr_commits = gh.pages(f"/repos/{repo}/pulls/{n}/commits") or []
             except Exception:
                 pr_commits = None
+                commits_unavailable = True
 
         is_coord_repo = bool(os.environ.get("GITHUB_REPOSITORY")) and (
             repo.lower() == os.environ.get("GITHUB_REPOSITORY", "").lower()
@@ -2119,6 +2128,7 @@ class Coordinator:
             allowlisted_gate_sync_ok=allowlisted_gate_sync_ok,
             now_dt=now(),
             pr_commits=pr_commits,
+            commits_unavailable=commits_unavailable,
         )
         return tier_info, files
 
