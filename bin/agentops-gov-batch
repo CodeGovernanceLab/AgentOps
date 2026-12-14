@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Send ONE combined Telegram summary message for a batch of governance PRs.
+
+Usage:
+  bin/agentops-gov-batch --items-json batch.json [--title "..."] [--send]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from gates.governance_batch import build_governance_batch_messages
+
+
+def send_telegram_payload(bot_token: str, chat_id: str, payload: dict) -> None:
+    body = json.dumps(
+        {
+            "chat_id": chat_id,
+            "text": payload["text"],
+            "disable_web_page_preview": True,
+            "reply_markup": payload["reply_markup"],
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{bot_token}/sendMessage",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        if resp.status != 200:
+            raise RuntimeError(f"Telegram API HTTP {resp.status}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Send one combined summary message for a governance PR batch.")
+    parser.add_argument("--items-json", required=True, help="Path to JSON array of {repo, number, title, head_sha, tier, url}")
+    parser.add_argument("--title", default="Governance Upgrade Batch", help="Header title for the summary message")
+    parser.add_argument("--send", action="store_true", help="Actually send via Telegram (default prints dry-run JSON)")
+    args = parser.parse_args(argv)
+
+    items = json.loads(Path(args.items_json).read_text(encoding="utf-8"))
+    messages = build_governance_batch_messages(items, batch_title=args.title)
+    if not messages:
+        print("No governance PR items to send.")
+        return 0
+
+    if not args.send:
+        print(json.dumps(messages, indent=2, ensure_ascii=False))
+        return 0
+
+    bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if not bot_token or not chat_id:
+        print("ERROR: TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are required with --send", file=sys.stderr)
+        return 1
+    for msg in messages:
+        send_telegram_payload(bot_token, chat_id, msg)
+    print(f"Sent {len(messages)} combined governance batch summary message(s) covering {len(items)} PR(s).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
