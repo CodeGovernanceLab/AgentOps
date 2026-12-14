@@ -29,6 +29,7 @@ const IGNORED_ALERT_WORKFLOW_EVENTS = new Set(["pull_request", "pull_request_tar
 const IGNORED_ALERT_WORKFLOW_NAMES = new Set([
   "builder autofix",
   "daily digest",
+  "weekly merge report",
   "repository hygiene",
   "pr risk gate",
   "pr review signal",

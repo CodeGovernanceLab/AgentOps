@@ -23,8 +23,9 @@ def _normalize_codex_state(code_review: dict) -> dict | None:
         "commit_sha": sha,
         "status": status_str,
         "unresolved_findings": unresolved if isinstance(unresolved, bool) else False,
+        "provider": "codex",
     }
-    for key in ("coverage", "findings", "max_severity"):
+    for key in ("coverage", "findings", "max_severity", "provider", "vendor", "model", "should_be_red", "tier"):
         if key in code_review:
             normalized[key] = code_review[key]
     return normalized
@@ -39,6 +40,8 @@ def _normalize_receipt(marker: str, review: dict) -> dict | None:
         status = normalized.get("status")
         if not isinstance(status, str) or not status:
             normalized["status"] = "completed"
+        if not normalized.get("provider"):
+            normalized["provider"] = "codex"
     return normalized
 
 

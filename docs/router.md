@@ -70,18 +70,40 @@ in Telegram without opening GitHub:
 1. **Repository variables**:
    - `AGENTOPS_TELEGRAM_LOCALE`: `en` (default) or `zh`
    - `AGENTOPS_TELEGRAM_OWNER_USER_ID`: numeric Telegram user ID of the owner
-   - Optional `AGENTOPS_BRIEF_API_URL` and `AGENTOPS_BRIEF_MODEL`: OpenAI-compatible
-     read-only model endpoint used by Autoland to generate an independent 3-point diff
-     brief (fail-open; falls back to the PR author note when unset)
+   - Optional `AGENTOPS_BRIEF_API_URL` and `AGENTOPS_BRIEF_MODEL`:
+     existing read-only model endpoint used by Autoland to write the plain-language
+     AI pre-audit brief on RED/escalated-YELLOW cards (fail-open; falls back to the PR author
+     note when unset), and reused as Vendor B fallback priority 4 for YELLOW reviews when its
+     runtime model id resolves to a non-OpenAI vendor
+   - Existing OpenCode Go repository variables (`OPENCODE_BASE_URL`,
+     `OPENCODE_CROSS_REVIEW_MODEL`, `OPENCODE_REVIEW_MODEL`, rotated by
+     `refresh-builder-model.yml`): reused for YELLOW Vendor B priority 1 (`review_cross`)
+     and priority 2 (`review_primary`) whenever `OPENCODE_API_KEY` is present in the
+     runtime environment and the rotated model id resolves to a distinct vendor at runtime
+   - Optional `AGENTOPS_REVIEWER_VENDORS`: explicit `login=vendor` map (or JSON object) for
+     GitHub reviewer bots when vendor cannot be inferred from bot login or receipt metadata
+   - Optional `AGENTOPS_YELLOW_DAILY_CAP` (default `10`) and
+     `AGENTOPS_YELLOW_MONTHLY_BUDGET_USD` (default `5.0`): hard caps on YELLOW Vendor B
+     reviews; hitting either cap escalates immediately to a single YELLOW card with no
+     queueing or retries
 2. **`router-production` environment secrets**:
    - `TELEGRAM_WEBHOOK_SECRET`: random secret token sent by Telegram in
      `X-Telegram-Bot-Api-Secret-Token` and used to HMAC-sign inline button payloads
    - `OWNER_APPROVAL_PAT`: fine-grained personal access token scoped **only** to
      `Pull requests: Read and write` and `Issues: Read and write` on governed
      repositories (no `Contents: write`, no `Workflows`, no `Administration`)
-3. **`coordinator` environment secret (optional)**:
-   - `AGENTOPS_BRIEF_API_KEY`: API key for the independent diff brief model
-4. **Register the Telegram webhook** (once, pointing to `/telegram` on the router URL):
+3. **`coordinator` environment secrets**:
+   - `AGENTOPS_BRIEF_API_KEY`: existing API key for the read-only brief/fallback model
+   - Cross-environment secrets (`OPENCODE_API_KEY` from `builder`; `OPENAI_API_KEY`,
+     `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` from `QuantAIService` `ai-monthly-ops`) are
+     **not** copied into `coordinator` automatically. Without them, YELLOW Vendor B uses
+     existing `AGENTOPS_BRIEF_*` (priority 4), and `.github/workflows/monthly-audit.yml`
+     runs deterministic rule re-audit plus `AGENTOPS_BRIEF_*` under `QuantAIService`'s
+     `union_of_blockers_no_majority_override` contract.
+4. **Telegram card tiers**:
+   - Every Owner Decision Card carries its tier (`🔴 [RED]` or `🟡 [YELLOW]`); missing or
+     unrecognized tiers default to `RED`. `GREEN` cards are never sent (weekly report only).
+5. **Register the Telegram webhook** (once, pointing to `/telegram` on the router URL):
    ```sh
    curl -sS "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
      -H "Content-Type: application/json" \

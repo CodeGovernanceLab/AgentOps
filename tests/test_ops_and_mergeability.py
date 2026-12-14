@@ -130,7 +130,7 @@ class OpsAndMergeabilityTests(unittest.TestCase):
             f"/repos/{REPO}/commits/{SHA}/check-runs": {"check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]},
             f"/repos/{REPO}/commits/{SHA}/statuses": [{"context": "risk-gate", "state": "success", "description": "R1: cleared"}],
             f"/repos/{REPO}/pulls/7/commits": [{"sha": SHA, "author": {"login": "cgl-agent-builder[bot]"}, "commit": {"message": "feat: x"}}],
-            f"/repos/{REPO}/pulls/7/files": [{"filename": "app.py"}],
+            f"/repos/{REPO}/pulls/7/files": [{"filename": "app.py", "status": "modified", "additions": 1, "deletions": 0, "patch": "@@ -1,0 +1,1 @@\n+x = 1\n"}],
             f"/repos/{REPO}/pulls/7/reviews": [],
             ("PUT", f"/repos/{REPO}/pulls/7/merge"): 200,
         })

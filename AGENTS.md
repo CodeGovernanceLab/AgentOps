@@ -14,11 +14,13 @@ across the owner's repositories without migrating credentials. Read
 - `bin/agentops-token` — mints short-lived GitHub App installation tokens; git credential helper.
 - `bin/agentops` — `doctor`, `gh` wrapper, `git-setup`.
 - `bin/agentops-autoland` — Coordinator evaluator run by the `Autoland` workflow.
+- `bin/agentops-weekly-report` — weekly report of GREEN and YELLOW auto-approved merges.
+- `bin/agentops-monthly-audit` — monthly multi-model post-merge audit sampling auto-approved merges to flag missed RED items.
 - `bin/agentops-tasks` — developer side of the fix loop (`agentops tasks`).
 - `bin/agentops-fix-worker` — host- and agent-agnostic Builder worker that claims and fixes `agent:needs-fix` PRs via `AGENTOPS_FIX_RUNNER`.
 - `bin/agentops-pr` — manual helpers to wait for checks or land a pull request.
 - `bin/agentops-executor` — send a task to an executor host, apply the returned patch.
-- `gates/allowlist.json` — reviewed private merge-gate versions the Coordinator may run.
+- `gates/` — allowlisted private merge-gate loader, review receipt parser, three-tier notification classifier (`notification_tier.py`), and YELLOW cross-vendor review quorum (`cross_vendor_review.py`).
 - `router/` — Cloudflare Worker that turns Coordinator App webhooks into Autoland runs.
 - `bootstrap.sh` — prepares a host for its roles, then runs the doctor.
 - `config.example` — the only place host-specific values are described.

@@ -48,7 +48,34 @@ FLAKE_RE = re.compile(
 RUN_LABEL = "agentops:run/"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+from gates.cross_vendor_review import (
+    build_diff_excerpt,
+    evaluate_receipt_verdict,
+    evaluate_yellow_quorum,
+    parse_vendor_map,
+    resolve_vendor,
+    resolve_yellow_vendor_b_candidates,
+    run_api_reviewer,
+)
 from gates.dependabot_guard import find_dependabot_rebase_rejection
+from gates.notification_tier import (
+    CODEOWNERS_PATH_RE,
+    DEFAULT_TRUSTED_ACTIONS,
+    GATE_SYNC_TEST_PATH_RE,
+    GOVERNANCE_PATHS as _GOVERNANCE_PATHS_TUPLE,
+    GOVERNANCE_POLICY_JSON_RE,
+    TIER_GREEN,
+    TIER_RED,
+    TIER_YELLOW,
+    USES_SHA_LINE_RE,
+    VERSION_COMMENT_RE,
+    WORKFLOW_PATH_RE,
+    classify_pr_tier,
+    is_real_workflow_uses_line,
+    is_trusted_action,
+    parse_pure_workflow_sha_patch,
+    privileged_workflow_reason,
+)
 from gates.private_gate import load_private_gate
 from gates.review_receipt import parse_review_receipt
 # Issue labels asking Autoland to start, disable or enable an allowlisted default-branch workflow.
@@ -61,45 +88,13 @@ OPS_BODY_WORKFLOW_RE = re.compile(r"^[ \t]*agentops-workflow:[ \t]*`?([\w.-]+\.y
 
 def is_ops_label(name: str) -> bool:
     return bool(OPS_LABEL_RE.fullmatch(name) or OPS_BARE_LABEL_RE.fullmatch(name))
-# Changes to the rules themselves always go to the owner.
-GOVERNANCE_PATHS = [".github/governance", "governance/policy.json", "governance/merge_gate.py", "CODEOWNERS", ".github/CODEOWNERS"]
-GATE_SYNC_TEST_PATH_RE = re.compile(r"^governance/tests/test_merge_gate(?:_[A-Za-z0-9_]+)?\.py$")
-WORKFLOW_PATH_RE = re.compile(r"^\.github/workflows/[^/]+\.ya?ml$")
-USES_SHA_LINE_RE = re.compile(
-    r"^(\s*(?:-\s*)?uses:\s*)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)((?:/[^\s@#]+)?)@([0-9a-f]{40})(\s*(?:#.*)?)$"
-)
-VERSION_COMMENT_RE = re.compile(r"^#(?:\s+v?[A-Za-z0-9._-]+)?$")
-_PRIVILEGED_WORKFLOW_RES = [
-    # Any mention of the secrets context except `secrets.GITHUB_TOKEN`: index, whole-context and inherit forms too.
-    (re.compile(r"\bsecrets\b(?!\.GITHUB_TOKEN\b)"), "uses secrets"),
-    (re.compile(r"(?:^|[\s{,])['\"]?environment['\"]?\s*:", re.M), "uses an environment"),
-    (re.compile(r"\bself-hosted\b"), "runs on a self-hosted runner"),
-    (re.compile(r"\bid-token\b"), "requests an OIDC token"),
-    (re.compile(r"\b(pull_request_target|workflow_run)\b"), "privileged trigger"),
-    # Any `write` scope, block or flow style, quoted keys too (`permissions: {"contents": write}`).
-    (re.compile(r"\bwrite-all\b|[\s{,]['\"]?[a-z-]+['\"]?\s*:\s*['\"]?write\b"), "write permissions"),
-]
-_USES_RE = re.compile(r"(?:^|[\s{,])['\"]?uses['\"]?\s*:\s*['\"]?([^'\"\s#,}]+)", re.M)
 
 
-def privileged_workflow_reason(text: str) -> str:
-    """Why a workflow file is privileged (needs the owner to change), or "" when it is not."""
-    for rx, why in _PRIVILEGED_WORKFLOW_RES:
-        if rx.search(text):
-            return why
-    if not re.search(r"^permissions\s*:", text, re.M):
-        return "no top-level permissions (default token scope)"
-    for ref in _USES_RE.findall(text):
-        if ref.startswith("./"):
-            continue
-        if ref.startswith("docker://"):
-            if "@sha256:" not in ref:
-                return f"unpinned uses: {ref}"
-            continue
-        if not re.fullmatch(r"[^@]+@[0-9a-f]{40}", ref):
-            return f"unpinned uses: {ref}"
-    return ""
-DEFAULTS = {"enabled": True, "ai_review_wait_minutes": 30, "merge_deploys": False, "blocking_severity": "P2", "owner_paths": [],
+# Changes to the rules themselves are evaluated for tightening vs loosening.
+GOVERNANCE_PATHS = list(_GOVERNANCE_PATHS_TUPLE)
+DEFAULTS = {"enabled": True, "ai_review_wait_minutes": 30, "merge_deploys": False, "blocking_severity": "P2",
+            "owner_paths": [], "red_paths": [], "funds_paths": [], "unattended_funds_deny_paths": [],
+            "trusted_actions": list(DEFAULT_TRUSTED_ACTIONS),
             "dependabot_auto": ["patch", "minor"], "dependabot_major": "review",
             "agent_dispatch": [], "ops_dispatch": [], "ops_toggle": [],
             "flake_rerun_jobs": ["Repository hygiene", "Emulator Smoke Tests", "Gitleaks"],
@@ -225,6 +220,18 @@ def norm_login(login: str) -> str:
     return login[:-5] if login.endswith("[bot]") else login
 
 
+_PASSTHROUGH_ENV_KEYS = (
+    "OPENCODE_BASE_URL",
+    "OPENCODE_CROSS_REVIEW_MODEL",
+    "OPENCODE_REVIEW_MODEL",
+    "OPENCODE_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "AI_SERVICE_ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "AI_SERVICE_GEMINI_API_KEY",
+)
+
+
 def load_config() -> dict:
     cfg = {}
     path = os.environ.get("AGENTOPS_CONFIG", str(Path.home() / ".config/agentops/config"))
@@ -233,7 +240,10 @@ def load_config() -> dict:
             m = re.match(r"\s*([A-Z_][A-Z0-9_]*)=(.*)$", line)
             if m:
                 cfg[m.group(1)] = m.group(2).strip().strip('"')
-    cfg.update({k: v for k, v in os.environ.items() if k.startswith("AGENTOPS_")})
+    cfg.update({
+        k: v for k, v in os.environ.items()
+        if k.startswith("AGENTOPS_") or k in _PASSTHROUGH_ENV_KEYS
+    })
     return cfg
 
 
@@ -364,15 +374,28 @@ def send_telegram_alert(token: str, chat_id: str, text: str) -> bool:
 
 class Coordinator:
     def __init__(self, cfg: dict, token_fn=mint, client=GitHub, dry=False, out=print,
-                 callback_fn=None, brief_fn=None, sleep_fn=time.sleep, notify_fn=None):
+                 callback_fn=None, brief_fn=None, sleep_fn=time.sleep, notify_fn=None,
+                 yellow_review_fn=None, yellow_usage_fn=None):
         self.cfg, self.token_fn, self.client, self.dry, self.out = cfg, token_fn, client, dry, out
         self.callback_fn = callback_fn
         self.brief_fn = brief_fn
         self._sleep = sleep_fn
         self.notify_fn = notify_fn
+        self.yellow_review_fn = yellow_review_fn
+        self.yellow_usage_fn = yellow_usage_fn
         self.brief_api_url = (cfg.get("AGENTOPS_BRIEF_API_URL") or "").strip()
         self.brief_api_key = (cfg.get("AGENTOPS_BRIEF_API_KEY") or "").strip()
         self.brief_model = (cfg.get("AGENTOPS_BRIEF_MODEL") or "deepseek-flash").strip()
+        self.reviewer_vendors = parse_vendor_map(cfg.get("AGENTOPS_REVIEWER_VENDORS") or "")
+        try:
+            self.yellow_daily_cap = max(0, int(cfg.get("AGENTOPS_YELLOW_DAILY_CAP") or 10))
+        except ValueError:
+            self.yellow_daily_cap = 10
+        try:
+            self.yellow_monthly_budget_usd = max(0.0, float(cfg.get("AGENTOPS_YELLOW_MONTHLY_BUDGET_USD") or 5.0))
+        except ValueError:
+            self.yellow_monthly_budget_usd = 5.0
+        self._session_yellow_reviews: list[dict] = []
         self.telegram_locale = (cfg.get("AGENTOPS_TELEGRAM_LOCALE") or "en").strip().lower()
         self.telegram_token = (cfg.get("AGENTOPS_TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
         self.telegram_chat_id = (cfg.get("AGENTOPS_TELEGRAM_CHAT_ID") or os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
@@ -520,7 +543,93 @@ class Coordinator:
             (private_policy or {}).get("require_owner_label_for_protected")
             or (public_policy or {}).get("require_owner_approval_on_r2")
         )
+        merged["_owner_approval_paths"] = list((private_policy or public_policy or {}).get("owner_approval_paths") or [])
         return merged
+
+    def _yellow_usage_snapshot(
+        self,
+        now_dt: datetime,
+        *,
+        current_repo: str = "",
+        current_pr: int = 0,
+        current_st: dict | None = None,
+    ) -> tuple[int | None, float | None, str]:
+        """Compute (today_yellow_reviews, month_yellow_cost_usd, error) for cap enforcement.
+
+        Fails closed (returns error) if durable usage cannot be verified.
+        """
+        if self.yellow_usage_fn is not None:
+            try:
+                cnt, cost = self.yellow_usage_fn(now_dt)
+                return max(0, int(cnt)), max(0.0, float(cost)), ""
+            except Exception as err:
+                return None, None, f"YELLOW usage check failed ({type(err).__name__})"
+
+        today_prefix = now_dt.strftime("%Y-%m-%d")
+        month_prefix = now_dt.strftime("%Y-%m")
+        month_start = now_dt.strftime("%Y-%m-01")
+        entries: dict[tuple, dict] = {}
+
+        def _add(item: dict, default_repo: str = "", default_pr: int = 0) -> None:
+            if not isinstance(item, dict):
+                return
+            at = str(item.get("at") or "").strip()
+            if not at.startswith(month_prefix):
+                return
+            key = (
+                str(item.get("repo") or default_repo),
+                int(item.get("pr") or default_pr or 0),
+                str(item.get("sha") or ""),
+                str(item.get("vendor") or ""),
+                at,
+            )
+            entries[key] = item
+
+        for item in self._session_yellow_reviews:
+            _add(item)
+        if isinstance(current_st, dict):
+            for item in (current_st.get("yellow_review_log") or []):
+                _add(item, current_repo, current_pr)
+
+        for owner in self.owners:
+            gh = self.api(owner)
+            if gh is None:
+                continue
+            q = f"is:pr user:{owner} commenter:app/{self.coordinator} updated:>={month_start}"
+            try:
+                data = gh.get(f"/search/issues?q={urllib.parse.quote(q)}&per_page=50&page=1")
+            except (ApiError, urllib.error.URLError, TimeoutError) as err:
+                return None, None, f"unable to verify YELLOW cap/budget usage ({type(err).__name__})"
+            items = (data or {}).get("items", []) if isinstance(data, dict) else []
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                repo_url = str(it.get("repository_url") or "")
+                if "/repos/" not in repo_url:
+                    continue
+                r_name = repo_url.split("/repos/", 1)[1]
+                p_num = int(it.get("number") or 0)
+                if not p_num or (r_name.lower() == current_repo.lower() and p_num == current_pr):
+                    continue
+                try:
+                    _, other_st = self.state(gh, r_name, p_num)
+                except (ApiError, urllib.error.URLError, TimeoutError) as err:
+                    return None, None, f"unable to read YELLOW usage log on {r_name}#{p_num} ({type(err).__name__})"
+                for rec in (other_st.get("yellow_review_log") or []):
+                    _add(rec, r_name, p_num)
+
+        today_count = sum(1 for item in entries.values() if str(item.get("at") or "").startswith(today_prefix))
+        month_cost = sum(max(0.0, float(item.get("cost_usd") or 0.0)) for item in entries.values())
+        return today_count, round(month_cost, 6), ""
+
+    def file_text(self, gh, repo: str, path: str, ref: str) -> str | None:
+        data = gh.get(f"/repos/{repo}/contents/{path}?ref={urllib.parse.quote(ref, safe='')}")
+        if not isinstance(data, dict) or "content" not in data:
+            return None
+        try:
+            return base64.b64decode(data["content"]).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return None
 
     def state(self, gh, repo, n, comments=None):
         all_comments = comments if comments is not None else gh.pages(f"/repos/{repo}/issues/{n}/comments")
@@ -588,7 +697,8 @@ class Coordinator:
             accepted_at = events[-1].get("created_at") if events else None
         return {"threshold": review_threshold(pol, m.group(1) if m else None), "owner_accepted_at": accepted_at}
 
-    def review_receipts(self, gh, repo, n, sha, comments):
+    def head_receipt_entries(self, gh, repo, n, sha, comments):
+        """Newest review receipt on `sha` per distinct reviewer bot (including running/pending)."""
         latest_by_reviewer: dict[str, tuple[dict, str, str | None]] = {}
         all_comments = comments if comments is not None else gh.pages(f"/repos/{repo}/issues/{n}/comments")
         for c in reversed(all_comments):
@@ -596,6 +706,8 @@ class Coordinator:
             if not self.is_reviewer(user):
                 continue
             login = user.get("login", "")
+            if login in self.authors or login == f"{self.coordinator}[bot]":
+                continue
             if login in latest_by_reviewer:
                 continue
             body = c.get("body") or ""
@@ -603,11 +715,15 @@ class Coordinator:
             if not isinstance(review, dict) or review.get("commit_sha") != sha:
                 continue
             latest_by_reviewer[login] = (review, body, c.get("updated_at") or c.get("created_at"))
-
         return [
             (login, review, body, posted)
             for login, (review, body, posted) in latest_by_reviewer.items()
-            if review.get("status") == "completed"
+        ]
+
+    def review_receipts(self, gh, repo, n, sha, comments):
+        return [
+            entry for entry in self.head_receipt_entries(gh, repo, n, sha, comments)
+            if entry[1].get("status") == "completed"
         ]
 
     def advisory_summary(self, gh, repo, n, sha, comments, pol):
@@ -1041,15 +1157,35 @@ class Coordinator:
                     gh, repo, n, pr, labels, cid, st, pol, runs, statuses, comments, sha, polluted
                 )
 
+        dependabot_kind = None
         if dependabot and not blockers:
-            kind = self.dependabot_update_type(gh, repo, n, commits=dependabot_commits)
-            if kind in pol.get("dependabot_auto", []):
-                if advisory and wait_ai:
-                    st["ai_summary"] = "无回执（建议性，未阻塞）"
-                return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses, runs=runs, found=None)
-            if kind is not None and pol.get("dependabot_major") == "owner" and not self.is_owner_approved(gh, repo, n, sha, labels, statuses):
-                return self.escalate(gh, repo, n, labels, cid, st, f"Dependabot {kind} update needs the owner",
-                                     context={"pr": pr, "runs": runs, "statuses": statuses, "found": None})
+            dependabot_kind = self.dependabot_update_type(gh, repo, n, commits=dependabot_commits)
+            if dependabot_kind in pol.get("dependabot_auto", []):
+                pr_files = gh.pages(f"/repos/{repo}/pulls/{n}/files") or []
+                tier_info, pr_files = self.classify_pr(
+                    gh, repo, n, pr, pol, statuses,
+                    dependabot_kind=dependabot_kind, pr_files=pr_files, comments=comments,
+                )
+                if tier_info["tier"] == TIER_GREEN:
+                    if advisory and wait_ai:
+                        st["ai_summary"] = "无回执（建议性，未阻塞）"
+                    return self.green(
+                        gh, repo, n, pr, labels, cid, st, pol, statuses,
+                        runs=runs, found=None, comments=comments,
+                        dependabot_kind=dependabot_kind, pr_files=pr_files, tier_info=tier_info,
+                    )
+                if tier_info["tier"] == TIER_RED:
+                    return self.green(
+                        gh, repo, n, pr, labels, cid, st, pol, statuses,
+                        runs=runs, found=None, comments=comments,
+                        dependabot_kind=dependabot_kind, pr_files=pr_files, tier_info=tier_info,
+                    )
+                # YELLOW Dependabot PR (e.g. trusted action SHA bump) proceeds through normal YELLOW review quorum.
+            elif dependabot_kind is not None and pol.get("dependabot_major") == "owner" and not self.is_owner_approved(gh, repo, n, sha, labels, statuses):
+                return self.escalate(
+                    gh, repo, n, labels, cid, st, f"Dependabot {dependabot_kind} update needs the owner",
+                    context={"pr": pr, "runs": runs, "statuses": statuses, "found": None, "tier": TIER_RED},
+                )
             # Otherwise a major/grouped/modified update is ordinary work: AI review and green checks.
 
         found = None
@@ -1109,15 +1245,43 @@ class Coordinator:
                     if found is None:
                         return self.waiting(gh, repo, n, labels, cid, st, pol, "AI review evidence for this head")
 
-        if found:
-            blockers += found
-        if not advisory and found is None and pol.get("require_review", True) and not blockers:
-            return self.waiting(gh, repo, n, labels, cid, st, pol, "AI review evidence for this head")
-
         if blockers:
             return self.needs_fix(gh, repo, n, pr, labels, cid, st, pol, blockers,
                                   context={"pr": pr, "runs": runs, "statuses": statuses, "found": found})
-        return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses, runs=runs, found=found)
+        if found:
+            tier_info, pr_files = self.classify_pr(
+                gh, repo, n, pr, pol, statuses, dependabot_kind=dependabot_kind, comments=comments
+            )
+            if tier_info["tier"] == TIER_YELLOW:
+                # Never loop on YELLOW review findings: escalate immediately as a single card.
+                st["yellow_escalated"] = True
+                return self.escalate(
+                    gh, repo, n, labels, cid, st,
+                    "YELLOW AI reviewer reported HIGH/blocking finding (no re-review loop)",
+                    found,
+                    context={
+                        "pr": pr, "runs": runs, "statuses": statuses, "found": found,
+                        "pr_files": pr_files, "tier": TIER_YELLOW, "tier_reasons": tier_info["reasons"],
+                    },
+                )
+            if tier_info["tier"] == TIER_RED and not self.is_owner_approved(gh, repo, n, sha, labels, statuses, st=st, pr=pr):
+                reason = "; ".join(tier_info["reasons"][:3]) if tier_info["reasons"] else "classified as RED; owner approval needed"
+                return self.escalate(
+                    gh, repo, n, labels, cid, st, reason, found,
+                    context={
+                        "pr": pr, "runs": runs, "statuses": statuses, "found": found,
+                        "pr_files": pr_files, "tier": TIER_RED, "tier_reasons": tier_info["reasons"],
+                    },
+                )
+            return self.needs_fix(gh, repo, n, pr, labels, cid, st, pol, list(found),
+                                  context={"pr": pr, "runs": runs, "statuses": statuses, "found": found})
+        if not advisory and found is None and pol.get("require_review", True):
+            return self.waiting(gh, repo, n, labels, cid, st, pol, "AI review evidence for this head")
+
+        return self.green(
+            gh, repo, n, pr, labels, cid, st, pol, statuses,
+            runs=runs, found=found, comments=comments, dependabot_kind=dependabot_kind,
+        )
 
     def agent_run(self, gh, repo, n, pr, labels, pol, label):
         """Run a verification workflow an agent asked for, only if the repository allows it."""
@@ -1420,8 +1584,17 @@ class Coordinator:
             text,
         )
 
-    def generate_independent_brief(self, repo: str, n: int, reason: str, pr_files: list[dict], ci_summary: str = "") -> str:
-        """Ask an independent read-only model to summarize the actual git diff (fail-open)."""
+    def generate_independent_brief(
+        self,
+        repo: str,
+        n: int,
+        reason: str,
+        pr_files: list[dict],
+        ci_summary: str = "",
+        tier: str = "",
+        tier_reasons: list[str] | None = None,
+    ) -> str:
+        """Ask an independent read-only model to write the plain-language pre-audit brief (fail-open)."""
         if self.dry:
             return ""
         if self.brief_fn is None and (not self.brief_api_url or not self.brief_api_key):
@@ -1446,16 +1619,21 @@ class Coordinator:
             return ""
         zh = self.telegram_locale.startswith("zh")
         sys_prompt = (
-            "你是向不看代码的负责人汇报的助手。只依据真实改动、原因和 CI 状态，用极简大白话输出 3 点，用中文分号；分隔（每点不超过40字，总长不超过140字）。"
+            "你是向不看代码的负责人做 AI 预审汇报的助手（只写大白话卡片，最终拍板由负责人决定）。"
+            "只依据真实改动、分级原因和 CI 状态，用极简大白话输出 3 点，用中文分号；分隔（每点不超过40字，总长不超过140字）。"
             "严禁出现代码符号、函数名、反引号或具体文件名，直接翻译成业务或规则影响："
             "1) 干了什么（通俗说明目的）；2) 最大风险（最坏后果及能否一键回滚）；3) 建议（结合 CI 与风险，中立给出“可以批准/先暂缓/建议关闭”及一句话理由）。"
             if zh
-            else "Brief a non-reading owner in plain language (no filenames, code symbols, or backticks). "
-            "Rely ONLY on the diff, reason, and CI status. Reply with 3 short semicolon-separated points (<= 220 chars total): "
+            else "You are an AI pre-audit assistant briefing a non-reading owner in plain language (no filenames, code symbols, or backticks; the decision stays human). "
+            "Rely ONLY on the diff, tier reason, and CI status. Reply with 3 short semicolon-separated points (<= 220 chars total): "
             "1) What it does in plain words; 2) Biggest risk and rollback ease; 3) Neutral recommendation (approve / hold / close + short reason)."
         )
         ci_line = f"\nCI status: {ci_summary}" if ci_summary else ""
-        user_prompt = f"Repo: {repo}#{n}\nEscalation reason: {reason}{ci_line}\n\nDiff excerpt:\n{diff_excerpt}"
+        tier_line = f"\nNotification tier: {tier}" if tier else ""
+        signals_line = f"\nClassification signals: {'; '.join(tier_reasons[:3])}" if tier_reasons else ""
+        user_prompt = (
+            f"Repo: {repo}#{n}{tier_line}\nEscalation reason: {reason}{signals_line}{ci_line}\n\nDiff excerpt:\n{diff_excerpt}"
+        )
         try:
             if self.brief_fn is not None:
                 raw_text = str(self.brief_fn(sys_prompt, user_prompt) or "").strip()
@@ -1535,13 +1713,15 @@ class Coordinator:
             ai_str = f"{len(found)} blocking finding(s)"
         else:
             ai_str = "exempt / pending"
+        raw_tier = str(context.get("tier") or TIER_RED).strip().upper()
+        tier = raw_tier if raw_tier in (TIER_RED, TIER_YELLOW) else TIER_RED
         lower_reason = reason.lower()
         if "must merge manually" in lower_reason:
             action_str = "Owner must merge manually (GitHub refused the Coordinator's merge with 403); rollback via single `git revert` of squash commit."
-        elif "owner" in lower_reason or "risk-gate" in lower_reason:
-            action_str = "Add `owner-approved` to approve; Autoland then merges. Rollback via single `git revert` of squash commit."
-        else:
+        elif any(k in lower_reason for k in ("no progress", "waiting too long", "already fails", "refused the merge")):
             action_str = "Review blockers below and push fix or comment guidance."
+        else:
+            action_str = "Add `owner-approved` to approve; Autoland then merges. Rollback via single `git revert` of squash commit."
         indep_brief = str(context.get("independent_brief") or "").strip()
         summary_str = Coordinator.extract_pr_decision_summary(pr_obj.get("body") or "")
         sens_files = [str(f) for f in (context.get("sensitive_files") or []) if f]
@@ -1549,6 +1729,7 @@ class Coordinator:
             header,
             "",
             "**Owner Decision Card**",
+            f"- **Notification tier**: {tier}",
             *([f"- **Independent diff brief**: {indep_brief}"] if indep_brief else []),
             *([f"- **{'Author note' if indep_brief else 'Decision summary'}**: {summary_str}"] if summary_str else []),
             *([f"- **Sensitive files**: {', '.join(f'`{f}`' for f in sens_files[:5])}"] if sens_files else []),
@@ -1569,6 +1750,7 @@ class Coordinator:
                 "pr": pr_num,
                 "head_sha": head_sha,
                 "deploy": bool(context.get("deploy")),
+                "tier": tier,
             }
             lines.append("")
             lines.append(f"<!-- agentops-decision {dump_state(meta)} -->")
@@ -1577,10 +1759,14 @@ class Coordinator:
     def escalate(self, gh, repo, n, labels, cid, st, reason, blockers=(), context=None):
         first = st.get("escalated") != reason
         self.label(gh, repo, n, labels, add=[NEEDS_HUMAN], remove=[NEEDS_FIX])
+        tier = TIER_RED
         if first and self.owner_login:
             self.act(gh, "POST", f"/repos/{repo}/issues/{n}/assignees", {"assignees": [self.owner_login]})
             card_ctx = dict(context) if context else None
             if card_ctx is not None:
+                raw_tier = str(card_ctx.get("tier") or TIER_RED).strip().upper()
+                tier = raw_tier if raw_tier in (TIER_RED, TIER_YELLOW) else TIER_RED
+                card_ctx["tier"] = tier
                 if st.get("ai_summary"):
                     card_ctx["ai_summary"] = st["ai_summary"]
                 head_sha = ((card_ctx.get("pr") or {}).get("head") or {}).get("sha") or st.get("_head") or ""
@@ -1588,23 +1774,32 @@ class Coordinator:
                     card_ctx["head_sha"] = head_sha
                 card_ctx["repo"] = repo
                 card_ctx["pr_number"] = n
-                card_ctx["deploy"] = "deploy" in reason.lower()
-                try:
-                    pr_files = gh.pages(f"/repos/{repo}/pulls/{n}/files") or []
-                except Exception:
-                    pr_files = []
+                card_ctx["deploy"] = "deploy" in reason.lower() or "production_deploy" in (card_ctx.get("categories") or [])
+                pr_files = card_ctx.get("pr_files")
+                if pr_files is None:
+                    try:
+                        pr_files = gh.pages(f"/repos/{repo}/pulls/{n}/files") or []
+                    except Exception:
+                        pr_files = []
                 sens = self._pick_sensitive_files(pr_files, blockers)
                 if sens:
                     card_ctx["sensitive_files"] = sens
                 ci_txt = self._ci_brief_summary(card_ctx.get("runs") or [], card_ctx.get("statuses") or {})
-                brief = self.generate_independent_brief(repo, n, reason, pr_files, ci_summary=ci_txt)
+                brief = self.generate_independent_brief(
+                    repo, n, reason, pr_files, ci_summary=ci_txt,
+                    tier=tier, tier_reasons=card_ctx.get("tier_reasons"),
+                )
                 if brief:
                     card_ctx["independent_brief"] = brief
             body = self.format_decision_card(self.owner_login, reason, blockers, context=card_ctx)
             self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": body})
+        elif context:
+            raw_tier = str(context.get("tier") or TIER_RED).strip().upper()
+            tier = raw_tier if raw_tier in (TIER_RED, TIER_YELLOW) else TIER_RED
         st["escalated"] = reason
-        self.save_state(gh, repo, n, cid, st, f"escalated to the owner: {reason}")
-        return self.say(repo, n, f"needs human: {reason}")
+        st["tier"] = tier
+        self.save_state(gh, repo, n, cid, st, f"escalated to the owner ({tier}): {reason}")
+        return self.say(repo, n, f"needs human ({tier}): {reason}")
 
     def _rerun_actions_jobs(self, ci, repo: str, failed: list[dict]) -> bool:
         """Rerun failed GitHub Actions jobs (for github-actions check runs, check_run.id == Actions job_id)."""
@@ -1636,45 +1831,7 @@ class Coordinator:
     @staticmethod
     def _is_real_workflow_uses_line(full_lines: list[str], line_idx: int) -> tuple[bool, str]:
         """Verify using the full YAML file that line_idx is a real GitHub Actions step/job `uses:` entry."""
-        if line_idx < 0 or line_idx >= len(full_lines):
-            return False, "changed line out of file bounds"
-        line = full_lines[line_idx]
-        cur_indent = len(line) - len(line.lstrip(" \t"))
-        is_list_uses = bool(re.match(r"^\s*-\s+uses\s*:", line))
-        ancestors: list[tuple[bool, str]] = []
-        key_re = re.compile(r"^\s*(-\s+)?([A-Za-z0-9_.-]+)\s*:")
-        for prev in reversed(full_lines[:line_idx]):
-            stripped = prev.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            prev_indent = len(prev) - len(prev.lstrip(" \t"))
-            if prev_indent < cur_indent:
-                m = key_re.match(prev)
-                if not m:
-                    return False, "unrecognized YAML parent above uses line"
-                is_dash = bool(m.group(1))
-                key = m.group(2)
-                ancestors.append((is_dash, key))
-                cur_indent = prev_indent
-                if cur_indent == 0:
-                    break
-        # Valid GitHub Actions `uses:` structures (innermost -> outermost):
-        # 1) `- uses: ...` directly under `steps:` -> [(False, "steps"), (False, <job_id>), (False, "jobs")]
-        # 2) `  uses: ...` sibling of `- name:`/`- id:`/`- if:` -> [(True, <step_key>), (False, "steps"), (False, <job_id>), (False, "jobs")]
-        # 3) reusable workflow job `  uses: ...` -> [(False, <job_id>), (False, "jobs")]
-        if is_list_uses:
-            if (len(ancestors) == 3 and ancestors[0] == (False, "steps")
-                    and not ancestors[1][0] and ancestors[2] == (False, "jobs")):
-                return True, ""
-            return False, "step list uses line has invalid YAML ancestor chain"
-        if (len(ancestors) == 4 and ancestors[0][0] and ancestors[0][1] not in ("run", "with", "env")
-                and ancestors[1] == (False, "steps") and not ancestors[2][0] and ancestors[3] == (False, "jobs")):
-            return True, ""
-        if (len(ancestors) == 2 and not ancestors[0][0]
-                and ancestors[0][1] not in ("run", "with", "env", "outputs", "defaults", "services", "strategy")
-                and ancestors[1] == (False, "jobs")):
-            return True, ""
-        return False, "uses line nested under non-action YAML block"
+        return is_real_workflow_uses_line(full_lines, line_idx)
 
     @staticmethod
     def parse_pure_workflow_sha_patch(
@@ -1682,75 +1839,28 @@ class Coordinator:
         full_lines: list[str],
     ) -> tuple[bool, list[tuple[str, str]], str]:
         """Accept only line-for-line `uses: owner/repo[/path]@<40-hex-sha>` replacements verified against full_lines."""
-        if not isinstance(patch, str) or not patch.strip():
-            return False, [], "missing patch"
-        if not isinstance(full_lines, list) or not full_lines:
-            return False, [], "missing full workflow file lines"
-        replacements: list[tuple[str, str]] = []
-        removed: list[str] = []
-        added: list[tuple[str, int]] = []
-        hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
-        new_line_no = 0
+        return parse_pure_workflow_sha_patch(patch, full_lines)
 
-        def flush() -> tuple[bool, str]:
-            if not removed and not added:
-                return True, ""
-            if len(removed) != len(added):
-                return False, "asymmetric diff lines"
-            for old_line, (new_line, line_no) in zip(removed, added):
-                m_old = USES_SHA_LINE_RE.match(old_line)
-                m_new = USES_SHA_LINE_RE.match(new_line)
-                if not m_old or not m_new:
-                    return False, "non-uses line modified"
-                if (m_old.group(1), m_old.group(2), m_old.group(3)) != (m_new.group(1), m_new.group(2), m_new.group(3)):
-                    return False, "action reference or indentation changed"
-                if m_old.group(4) == m_new.group(4):
-                    return False, "SHA unchanged"
-                for comment in (m_old.group(5).strip(), m_new.group(5).strip()):
-                    if comment and not VERSION_COMMENT_RE.match(comment):
-                        return False, "non-version comment modified"
-                ok_pos, pos_reason = Coordinator._is_real_workflow_uses_line(full_lines, line_no - 1)
-                if not ok_pos:
-                    return False, pos_reason
-                replacements.append((m_new.group(2), m_new.group(4)))
-            removed.clear()
-            added.clear()
-            return True, ""
-
-        for raw in patch.splitlines():
-            if raw.startswith("@@"):
-                ok, reason = flush()
-                if not ok:
-                    return False, [], reason
-                m_h = hunk_re.match(raw)
-                if not m_h:
-                    return False, [], "malformed hunk header"
-                new_line_no = int(m_h.group(1))
+    def verify_sha_targets(self, gh, targets: list[tuple[str, str]]) -> tuple[bool, str]:
+        """Verify every (target_repo, sha) is on target_repo's default branch or is a tagged release."""
+        seen: set[tuple[str, str]] = set()
+        for target_repo, new_sha in targets:
+            if (target_repo, new_sha) in seen:
                 continue
-            if raw.startswith("\\"):
-                if removed or added:
-                    return False, [], "newline marker inside change block"
-                continue
-            if raw.startswith("-"):
-                if added:
-                    ok, reason = flush()
-                    if not ok:
-                        return False, [], reason
-                removed.append(raw[1:])
-            elif raw.startswith("+"):
-                added.append((raw[1:], new_line_no))
-                new_line_no += 1
-            else:
-                ok, reason = flush()
-                if not ok:
-                    return False, [], reason
-                new_line_no += 1
-        ok, reason = flush()
-        if not ok:
-            return False, [], reason
-        if not replacements:
-            return False, [], "no SHA replacements found"
-        return True, replacements, "ok"
+            seen.add((target_repo, new_sha))
+            target_owner = target_repo.split("/")[0]
+            client = (self.api(target_owner) if self.owned(target_repo) else None) or gh
+            meta = client.get(f"/repos/{target_repo}")
+            default_branch = (meta or {}).get("default_branch")
+            if not default_branch:
+                return False, f"unable to resolve default branch for {target_repo}"
+            cmp_data = client.get(
+                f"/repos/{target_repo}/compare/{new_sha}...{urllib.parse.quote(default_branch, safe='')}"
+            )
+            on_default = isinstance(cmp_data, dict) and cmp_data.get("status") in ("ahead", "identical")
+            if not on_default and not self.is_tagged_commit(client, target_repo, new_sha):
+                return False, f"{new_sha[:8]} is neither on {target_repo} default branch {default_branch} nor a tagged release"
+        return True, f"verified {len(seen)} SHA pin target(s)"
 
     def verify_pure_workflow_sha_pr(self, gh, repo, n, head_sha: str) -> tuple[bool, str]:
         """Verify PR only replaces 40-hex `uses:` SHAs in workflow files with default-branch commits."""
@@ -1893,37 +2003,350 @@ class Coordinator:
             return False, f"merge_gate.py sha256 {digest[:12]} is not on allowlist"
         return True, f"allowlisted merge_gate.py ({digest[:12]})"
 
-    def green(self, gh, repo, n, pr, labels, cid, st, pol, statuses, runs=None, found=None):
+    def classify_pr(
+        self,
+        gh,
+        repo: str,
+        n: int,
+        pr: dict,
+        pol: dict,
+        statuses: dict,
+        *,
+        dependabot_kind: str | None = None,
+        pr_files: list[dict] | None = None,
+        comments: list[dict] | None = None,
+    ) -> tuple[dict, list[dict]]:
+        """Classify PR into RED / YELLOW / GREEN using governance-native signals only."""
+        files = pr_files if pr_files is not None else (gh.pages(f"/repos/{repo}/pulls/{n}/files") or [])
+        all_comments = comments if comments is not None else (gh.pages(f"/repos/{repo}/issues/{n}/comments") or [])
+        head_sha = (pr.get("head") or {}).get("sha") or ""
+        base_info = pr.get("base") or {}
+        base_ref = base_info.get("sha") or base_info.get("ref") or ""
+
+        base_contents: dict[str, str | None] = {}
+        head_contents: dict[str, str | None] = {}
+        touched_paths: list[str] = []
+        for f in files:
+            fname = str(f.get("filename") or "")
+            prev = str(f.get("previous_filename") or "")
+            for p in (fname, prev):
+                if p and p not in touched_paths:
+                    touched_paths.append(p)
+            if not fname:
+                continue
+            if WORKFLOW_PATH_RE.match(fname) or GOVERNANCE_POLICY_JSON_RE.match(fname) or CODEOWNERS_PATH_RE.match(fname):
+                if head_sha:
+                    head_contents[fname] = self.file_text(gh, repo, fname, head_sha)
+                if f.get("status") == "modified" and base_ref:
+                    base_contents[fname] = self.file_text(gh, repo, fname, base_ref)
+
+        allowlisted_gate_sync_ok = False
+        gov_hits = [p for p in touched_paths if any(p == g or p.startswith(g.rstrip("/") + "/") for g in GOVERNANCE_PATHS)]
+        if gov_hits == ["governance/merge_gate.py"] and head_sha:
+            allowlisted_gate_sync_ok, _ = self.verify_allowlisted_gate_sync_pr(
+                gh, repo, n, head_sha, gov_hits, expected_count=pr.get("changed_files")
+            )
+
+        is_coord_repo = bool(os.environ.get("GITHUB_REPOSITORY")) and (
+            repo.lower() == os.environ.get("GITHUB_REPOSITORY", "").lower()
+        )
+        tier_info = classify_pr_tier(
+            repo=repo,
+            pr=pr,
+            pr_files=files,
+            pol=pol,
+            statuses=statuses,
+            comments=all_comments,
+            builder_login=self.builder,
+            is_coordinator_repo=is_coord_repo,
+            dependabot_kind=dependabot_kind,
+            base_contents=base_contents,
+            head_contents=head_contents,
+            verify_sha_targets_fn=lambda pairs: self.verify_sha_targets(gh, pairs),
+            allowlisted_gate_sync_ok=allowlisted_gate_sync_ok,
+        )
+        return tier_info, files
+
+    def evaluate_yellow_review(
+        self,
+        gh,
+        repo: str,
+        n: int,
+        pr: dict,
+        labels: set[str],
+        cid,
+        st: dict,
+        pol: dict,
+        runs: list[dict],
+        statuses: dict,
+        comments: list[dict],
+        tier_info: dict,
+        pr_files: list[dict],
+        card_ctx: dict,
+    ) -> tuple[str, object]:
+        """Enforce YELLOW dual-vendor AI review quorum on the current head without looping."""
+        sha = pr["head"]["sha"]
+        if st.get("yellow_escalated"):
+            return (
+                "stop",
+                self.escalate(
+                    gh, repo, n, labels, cid, st,
+                    "YELLOW review previously escalated on this PR; owner approval required (no re-review loop)",
+                    context=card_ctx,
+                ),
+            )
+
+        risk_m = re.match(r"(R[0-2]):", (statuses.get("risk-gate") or {}).get("description") or "")
+        blocking_threshold = "P1"
+        if pol.get("ai_review") == "required":
+            pol_thr = review_threshold(pol, risk_m.group(1) if risk_m else None)
+            if SEVERITY.get(pol_thr, 1) > SEVERITY["P1"]:
+                blocking_threshold = pol_thr
+
+        gh_verdicts = [
+            evaluate_receipt_verdict(
+                login, review, body, posted,
+                sha=sha,
+                now_dt=now(),
+                max_age_hours=pol.get("_review_age_hours", 168),
+                blocking_threshold=blocking_threshold,
+                vendor_map=self.reviewer_vendors,
+            )
+            for login, review, body, posted in self.head_receipt_entries(gh, repo, n, sha, comments)
+        ]
+        cached_map = st.setdefault("yellow_reviews", {})
+        cached_api_verdicts = list(cached_map.get(sha) or [])
+
+        q = evaluate_yellow_quorum(gh_verdicts + cached_api_verdicts)
+        if q["decision"] == "approve":
+            return "approve", q["vendors"]
+        if q["decision"] == "escalate_red":
+            st["yellow_escalated"] = True
+            red_ctx = {**card_ctx, "tier": TIER_RED}
+            return "stop", self.escalate(gh, repo, n, labels, cid, st, q["reason"], q["blockers"], context=red_ctx)
+        if q["decision"] == "escalate_yellow":
+            st["yellow_escalated"] = True
+            return "stop", self.escalate(gh, repo, n, labels, cid, st, q["reason"], q["blockers"], context=card_ctx)
+        if q["decision"] == "wait":
+            wait_min = float(pol.get("ai_review_wait_minutes", 30))
+            if st.get("ai_head") != sha:
+                st["ai_head"], st["ai_since"] = sha, iso(now())
+            elapsed = now() - parse_iso(st["ai_since"])
+            if wait_min > 0 and elapsed < timedelta(minutes=wait_min):
+                return "stop", self.waiting(gh, repo, n, labels, cid, st, pol, q["reason"])
+            st["yellow_escalated"] = True
+            return (
+                "stop",
+                self.escalate(
+                    gh, repo, n, labels, cid, st,
+                    f"YELLOW AI reviewer timed out ({q['reason']})",
+                    context=card_ctx,
+                ),
+            )
+
+        # Wait once per head for configured GitHub reviewer bots (e.g. Codex connector) before concluding.
+        completed_gh = [v for v in gh_verdicts if v.get("state") == "approve"]
+        wait_min = float(pol.get("ai_review_wait_minutes", 30))
+        if self.reviewers and not completed_gh and wait_min > 0:
+            if st.get("ai_head") != sha:
+                st["ai_head"], st["ai_since"] = sha, iso(now())
+                self.save_state(gh, repo, n, cid, st, "waiting: YELLOW cross-vendor AI reviewer receipt")
+                return "stop", "wait"
+            if now() - parse_iso(st["ai_since"]) < timedelta(minutes=wait_min):
+                return "stop", "wait"
+
+        existing_vendors = {v["vendor"] for v in (gh_verdicts + cached_api_verdicts) if v.get("vendor")}
+        already_ran_reviewers = {v.get("reviewer") for v in cached_api_verdicts}
+        already_ran_vendors = {v.get("vendor") for v in cached_api_verdicts if v.get("vendor")}
+
+        approved_now = {v["vendor"] for v in (gh_verdicts + cached_api_verdicts) if v.get("state") == "approve" and v.get("vendor")}
+        needed = max(0, 2 - len(approved_now))
+        skipped_notes: list[str] = []
+        if needed > 0:
+            if self.dry:
+                return "stop", self.say(repo, n, "dry-run: YELLOW needs second-vendor AI review")
+            now_dt = now()
+            today_count, month_cost, usage_err = self._yellow_usage_snapshot(
+                now_dt, current_repo=repo, current_pr=n, current_st=st
+            )
+            if usage_err:
+                st["yellow_escalated"] = True
+                return "stop", self.escalate(gh, repo, n, labels, cid, st, usage_err, context=card_ctx)
+            if today_count >= self.yellow_daily_cap:
+                st["yellow_escalated"] = True
+                return (
+                    "stop",
+                    self.escalate(
+                        gh, repo, n, labels, cid, st,
+                        f"YELLOW daily review cap reached ({today_count}/{self.yellow_daily_cap}); escalating to Owner without retry",
+                        context=card_ctx,
+                    ),
+                )
+            remaining_budget = max(0.0, self.yellow_monthly_budget_usd - float(month_cost or 0.0))
+            prompt_chars = len(build_diff_excerpt(pr_files, redact_fn=self._redact_diff)) + 600
+            raw_candidates, skipped_notes, budget_blocked = resolve_yellow_vendor_b_candidates(
+                self.cfg,
+                exclude_vendors=existing_vendors | already_ran_vendors,
+                remaining_budget_usd=remaining_budget,
+                prompt_chars=prompt_chars,
+            )
+            candidate_endpoints = [
+                ep for ep in raw_candidates
+                if ep["vendor"] not in already_ran_vendors
+                and f"{ep['vendor']}:{ep['model']}" not in already_ran_reviewers
+            ]
+            if not candidate_endpoints and budget_blocked:
+                st["yellow_escalated"] = True
+                return (
+                    "stop",
+                    self.escalate(
+                        gh, repo, n, labels, cid, st,
+                        f"YELLOW monthly review budget ceiling reached (${month_cost:.4f}/${self.yellow_monthly_budget_usd:.2f}); escalating to Owner without retry",
+                        skipped_notes[:3],
+                        context=card_ctx,
+                    ),
+                )
+            if candidate_endpoints:
+                ci_txt = self._ci_brief_summary(runs, statuses)
+                for ep in candidate_endpoints[:needed]:
+                    if today_count >= self.yellow_daily_cap:
+                        st["yellow_escalated"] = True
+                        return (
+                            "stop",
+                            self.escalate(
+                                gh, repo, n, labels, cid, st,
+                                f"YELLOW daily review cap reached ({today_count}/{self.yellow_daily_cap}); escalating to Owner without retry",
+                                context=card_ctx,
+                            ),
+                        )
+                    est_cost = float(ep.get("estimated_cost_usd") or 0.0)
+                    if (month_cost + est_cost) > self.yellow_monthly_budget_usd + 1e-9:
+                        st["yellow_escalated"] = True
+                        return (
+                            "stop",
+                            self.escalate(
+                                gh, repo, n, labels, cid, st,
+                                f"YELLOW monthly review budget ceiling reached (${month_cost:.4f}/${self.yellow_monthly_budget_usd:.2f}); escalating to Owner without retry",
+                                context=card_ctx,
+                            ),
+                        )
+                    verdict = run_api_reviewer(
+                        ep,
+                        repo=repo,
+                        pr_num=n,
+                        tier_reasons=tier_info.get("reasons") or [],
+                        pr_files=pr_files,
+                        ci_summary=ci_txt,
+                        blocking_threshold=blocking_threshold,
+                        redact_fn=self._redact_diff,
+                        review_fn=self.yellow_review_fn,
+                    )
+                    at_iso = iso(now())
+                    verdict["at"] = at_iso
+                    cached_api_verdicts.append(verdict)
+                    cached_map[sha] = cached_api_verdicts
+                    log_entry = {
+                        "at": at_iso,
+                        "repo": repo,
+                        "pr": n,
+                        "sha": sha[:12],
+                        "vendor": verdict.get("vendor") or ep["vendor"],
+                        "model": verdict.get("reported_model") or ep["model"],
+                        "slot": ep.get("source_slot") or "",
+                        "cost_usd": round(est_cost, 6),
+                    }
+                    review_log = st.setdefault("yellow_review_log", [])
+                    review_log.append(log_entry)
+                    if len(review_log) > 30:
+                        del review_log[:-30]
+                    self._session_yellow_reviews.append(log_entry)
+                    today_count += 1
+                    month_cost = round(month_cost + est_cost, 6)
+                    # Keep cached review history bounded to recent heads.
+                    if len(cached_map) > 5:
+                        for old_k in list(cached_map.keys())[:-5]:
+                            cached_map.pop(old_k, None)
+                    if verdict.get("state") != "approve":
+                        break
+
+        q_final = evaluate_yellow_quorum(gh_verdicts + cached_api_verdicts)
+        if q_final["decision"] == "approve":
+            return "approve", q_final["vendors"]
+        st["yellow_escalated"] = True
+        if q_final["decision"] == "escalate_red":
+            red_ctx = {**card_ctx, "tier": TIER_RED}
+            return "stop", self.escalate(gh, repo, n, labels, cid, st, q_final["reason"], q_final["blockers"], context=red_ctx)
+        if q_final["decision"] == "escalate_yellow":
+            return "stop", self.escalate(gh, repo, n, labels, cid, st, q_final["reason"], q_final["blockers"], context=card_ctx)
+        detail_suffix = f" ({'; '.join(skipped_notes[:2])})" if skipped_notes else ""
+        return (
+            "stop",
+            self.escalate(
+                gh, repo, n, labels, cid, st,
+                f"YELLOW change needs 2 independent cross-vendor AI reviewers; only {len(q_final['vendors'])} distinct vendor(s) approved{detail_suffix}",
+                skipped_notes[:3] if skipped_notes else None,
+                context=card_ctx,
+            ),
+        )
+
+    def green(
+        self,
+        gh,
+        repo,
+        n,
+        pr,
+        labels,
+        cid,
+        st,
+        pol,
+        statuses,
+        runs=None,
+        found=None,
+        comments=None,
+        dependabot_kind=None,
+        pr_files=None,
+        tier_info=None,
+    ):
         sha = pr["head"]["sha"]
         self.label(gh, repo, n, labels, remove=[NEEDS_FIX])
-        card_ctx = {"pr": pr, "runs": runs or [], "statuses": statuses, "found": found}
-        if not self.is_owner_approved(gh, repo, n, sha, labels, statuses, st=st, pr=pr):
-            if repo.lower() == os.environ.get("GITHUB_REPOSITORY", "").lower():
-                return self.escalate(gh, repo, n, labels, cid, st, "changes the coordinator itself; owner approval needed", context=card_ctx)
-            if pol.get("merge_deploys"):
-                return self.escalate(gh, repo, n, labels, cid, st, "merging this repository deploys; owner approval needed", context=card_ctx)
-            custom_hit = self.owner_paths_hit(gh, repo, n, list(pol.get("owner_paths", [])))
-            if custom_hit:
-                return self.escalate(gh, repo, n, labels, cid, st, "changes owner paths: " + ", ".join(custom_hit[:5]), context=card_ctx)
-            hit = self.owner_paths_hit(gh, repo, n, GOVERNANCE_PATHS)
-            if hit:
-                gate_sync_ok, _ = self.verify_allowlisted_gate_sync_pr(
-                    gh, repo, n, sha, hit, expected_count=pr.get("changed_files")
+        owner_approved = self.is_owner_approved(gh, repo, n, sha, labels, statuses, st=st, pr=pr)
+        if tier_info is None or pr_files is None:
+            tier_info, pr_files = self.classify_pr(
+                gh, repo, n, pr, pol, statuses,
+                dependabot_kind=dependabot_kind, pr_files=pr_files, comments=comments,
+            )
+        tier = tier_info["tier"]
+        tier_reasons = tier_info["reasons"]
+        card_ctx = {
+            "pr": pr,
+            "runs": runs or [],
+            "statuses": statuses,
+            "found": found,
+            "pr_files": pr_files,
+            "tier": tier,
+            "tier_reasons": tier_reasons,
+            "categories": tier_info.get("categories") or [],
+        }
+        yellow_vendors: list[str] = []
+        if not owner_approved:
+            if tier == TIER_RED:
+                reason = "; ".join(tier_reasons[:3]) if tier_reasons else "classified as RED; owner approval needed"
+                return self.escalate(gh, repo, n, labels, cid, st, reason, context=card_ctx)
+            if tier == TIER_YELLOW:
+                all_comments = comments if comments is not None else gh.pages(f"/repos/{repo}/issues/{n}/comments")
+                decision, payload = self.evaluate_yellow_review(
+                    gh, repo, n, pr, labels, cid, st, pol,
+                    runs or [], statuses, all_comments, tier_info, pr_files, card_ctx,
                 )
-                if not gate_sync_ok:
-                    return self.escalate(gh, repo, n, labels, cid, st, "changes owner paths: " + ", ".join(hit[:5]), context=card_ctx)
-            wf_files = self.owner_paths_hit(gh, repo, n, [".github/workflows"])
-            if wf_files:
-                pure_ok, wf_reason = self.verify_pure_workflow_sha_pr(gh, repo, n, sha)
-                if not pure_ok:
-                    pure_ok, low_reason = self.verify_unprivileged_workflow_pr(gh, repo, n, sha)
-                    wf_reason = wf_reason if pure_ok else f"{wf_reason}; {low_reason}"
-                if not pure_ok:
-                    return self.escalate(
-                        gh, repo, n, labels, cid, st,
-                        f"modifies .github/workflows beyond pure SHA pin updates ({wf_reason}); owner approval needed",
-                        wf_files[:5], context=card_ctx,
-                    )
+                if decision != "approve":
+                    return payload
+                yellow_vendors = list(payload)
+        st["tier"] = tier
+        st["auto_approved"] = not owner_approved
+        if tier_reasons:
+            st["tier_reasons"] = tier_reasons[:3]
+        if yellow_vendors:
+            st["review_vendors"] = yellow_vendors
         if pol["_private_gate"]:
             return self.gate_merge(gh, repo, n, pr, labels, cid, st, pol, context=card_ctx)
         risk = statuses.get("risk-gate")
@@ -1943,7 +2366,7 @@ class Coordinator:
             and st.get("escalated_head") == sha
             and NEEDS_HUMAN in labels
         ):
-            return self.say(repo, n, f"needs human: {workflow_reason}")
+            return self.say(repo, n, f"needs human ({tier}): {workflow_reason}")
         if pol.get("merge_queue"):
             return self.enqueue_merge_queue(gh, repo, n, pr, labels, cid, st, pol)
         status, data = self.act(gh, "PUT", f"/repos/{repo}/pulls/{n}/merge",
@@ -1952,21 +2375,26 @@ class Coordinator:
             if pr["head"]["repo"] and pr["head"]["repo"]["full_name"] == repo:
                 self.act(gh, "DELETE", f"/repos/{repo}/git/refs/heads/{urllib.parse.quote(pr['head']['ref'], safe='/')}")
             st["merged"] = sha
-            return self.say(repo, n, f"merged {((data or {}).get('sha') or sha)[:8]}")
+            st["merged_at"] = iso(now())
+            self.save_state(gh, repo, n, cid, st, f"merged `{sha[:7]}` (tier: {tier})")
+            return self.say(repo, n, f"merged {((data or {}).get('sha') or sha)[:8]} ({tier})")
         if status == 405:  # requirements not met yet (checks, labels, rules, or merge queue):
             err_msg = str((data or {}).get("message") or "") if isinstance(data, dict) else ""
             if "merge queue" in err_msg.lower() and pr.get("node_id"):
                 return self.enqueue_merge_queue(gh, repo, n, pr, labels, cid, st, pol)
             return self.waiting(gh, repo, n, labels, cid, st, pol, "GitHub reports merge requirements not met (405)")
         if status == 403:
-            workflow_files = self.owner_paths_hit(gh, repo, n, [".github/workflows"])
+            workflow_files = [
+                p for p in (f.get("filename") for f in pr_files)
+                if p and (p == ".github/workflows" or p.startswith(".github/workflows/"))
+            ]
             if workflow_files:
                 st["escalated_head"] = sha
                 return self.escalate(gh, repo, n, labels, cid, st, workflow_reason, workflow_files[:5], context=card_ctx)
         refusals = st.setdefault("refusals", {})
         refusals[sha] = refusals.get(sha, 0) + 1
         if refusals[sha] >= 3:
-            return self.escalate(gh, repo, n, labels, cid, st, f"GitHub refused the merge {refusals[sha]} times ({status})")
+            return self.escalate(gh, repo, n, labels, cid, st, f"GitHub refused the merge {refusals[sha]} times ({status})", context=card_ctx)
         self.save_state(gh, repo, n, cid, st, f"merge refused ({status}); retrying on the next event")
         return self.say(repo, n, f"merge refused ({status}); will retry on the next event")
 
@@ -2048,7 +2476,11 @@ class Coordinator:
                 real = subprocess.run([sys.executable, str(gate), "--repo", repo, "--pr", str(n)],
                                       capture_output=True, text=True, env=env, cwd=tmp)
                 if real.returncode == 0:
-                    return self.say(repo, n, "merged by gate")
+                    st["merged"] = pr["head"]["sha"]
+                    st["merged_at"] = iso(now())
+                    tier = st.get("tier") or TIER_GREEN
+                    self.save_state(gh, repo, n, cid, st, f"merged by gate `{pr['head']['sha'][:7]}` (tier: {tier})")
+                    return self.say(repo, n, f"merged by gate ({tier})")
                 return self.waiting(gh, repo, n, labels, cid, st, pol, "merge gate refused the merge")
         if any("requires owner-approved" in r for r in reasons):
             return self.escalate(gh, repo, n, labels, cid, st, "gate: " + "; ".join(reasons), context=context)
