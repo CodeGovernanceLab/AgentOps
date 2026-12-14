@@ -487,6 +487,24 @@ class FixWorker:
                 "AGENTOPS_FIX_PROMPT_FILE": str(prompt_file),
             })
             cmd = shlex.split(self.runner)
+            pre_marker = json.dumps(
+                {"agent": self.me, "base_head": head_sha[:12], "head": head_sha, "phase": "pre_push"},
+                sort_keys=True,
+            )
+            marker_status, marker_data = gh.call(
+                "POST",
+                f"/repos/{repo}/issues/{n}/comments",
+                {
+                    "body": (
+                        f"<!-- agentops-autofix-pushed {pre_marker} -->\n"
+                        f"Preparing autofix push from `{head_sha[:7]}` by `{self.me}`."
+                    )
+                },
+            )
+            if not (200 <= int(marker_status or 0) < 300):
+                self.err_out(f"{repo}#{n}: pre-push unattended marker failed (HTTP {marker_status}); aborting push")
+                return "error", f"{repo}#{n}: pre-push marker failed (HTTP {marker_status})"
+            marker_id = marker_data.get("id") if isinstance(marker_data, dict) else None
             res = self.run_cmd(cmd, input=prompt, cwd=str(wt), env=env, timeout=self.timeout, capture_output=True, text=True)
             if res.returncode != 0:
                 tail = ((res.stderr or res.stdout or "").strip().splitlines() or [""])[-1][:200]
@@ -498,12 +516,15 @@ class FixWorker:
             refreshed = gh.get(f"/repos/{repo}/pulls/{n}") or {}
             new_sha = ((refreshed.get("head") or {}).get("sha")) or head_sha
             if new_sha != head_sha:
-                marker = json.dumps({"agent": self.me, "base_head": head_sha[:12], "head": new_sha}, sort_keys=True)
-                gh.call(
-                    "POST",
-                    f"/repos/{repo}/issues/{n}/comments",
-                    {"body": f"<!-- agentops-autofix-pushed {marker} -->\nPushed autofix commit `{new_sha[:7]}` by `{self.me}`."},
+                marker = json.dumps(
+                    {"agent": self.me, "base_head": head_sha[:12], "head": new_sha, "phase": "pushed"},
+                    sort_keys=True,
                 )
+                pushed_body = f"<!-- agentops-autofix-pushed {marker} -->\nPushed autofix commit `{new_sha[:7]}` by `{self.me}`."
+                if isinstance(marker_id, int):
+                    gh.call("PATCH", f"/repos/{repo}/issues/comments/{marker_id}", {"body": pushed_body})
+                else:
+                    gh.call("POST", f"/repos/{repo}/issues/{n}/comments", {"body": pushed_body})
                 return "acted", f"{repo}#{n}: pushed fix {new_sha[:7]}"
             return "acted", f"{repo}#{n}: runner finished without pushing a new commit"
         except subprocess.TimeoutExpired:

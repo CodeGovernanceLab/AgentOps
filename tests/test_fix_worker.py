@@ -541,6 +541,94 @@ class FixWorkerTests(unittest.TestCase):
         self.assertIn("`bin/tool:42`", captured[0])
         self.assertIn("Handle empty payload cleanly", captured[0])
 
+    def test_pre_push_marker_written_before_runner_and_aborts_on_post_failure(self):
+        from unittest import mock
+        from gates.notification_tier import detect_unattended_agent
+
+        events: list[str] = []
+        head_state = {"sha": SHA1}
+
+        class OrderedGitHub(FakeGitHub):
+            def __init__(self, routes: dict, *, fail_marker: bool = False):
+                super().__init__(routes)
+                self.fail_marker = fail_marker
+
+            def call(self, method: str, path: str, body=None, accept=None):
+                body_text = (body or {}).get("body", "") if isinstance(body, dict) else ""
+                if method == "POST" and "<!-- agentops-autofix-pushed " in body_text:
+                    events.append("pre_push_marker")
+                    if self.fail_marker:
+                        self.writes.append((method, path, body))
+                        return 500, {"message": "server error"}
+                if method == "PATCH" and "<!-- agentops-autofix-pushed " in body_text:
+                    events.append("post_push_patch")
+                return super().call(method, path, body=body, accept=accept)
+
+        def pr_route():
+            return make_pr(
+                body="Summary\n\nAgent: actions-autofix@github\n",
+                head={"sha": head_state["sha"], "ref": "fix/parser", "repo": {"full_name": REPO}},
+            )
+
+        # Case 1: marker POST succeeds before runner runs; runner pushes SHA2; marker patched with SHA2.
+        gh_ok = OrderedGitHub({
+            f"/repos/{REPO}/pulls/7": pr_route,
+            f"/repos/{REPO}/issues/7/comments": [],
+        })
+
+        def fake_run_push(cmd, **kw):
+            events.append("runner_invoked")
+            head_state["sha"] = SHA2
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        w_ok = fw.FixWorker(
+            {"AGENTOPS_AGENT": "actions-autofix@github", "AGENTOPS_FIX_RUNNER": "opencode run"},
+            token_fn=lambda r, o: "tok",
+            client=lambda tok: gh_ok,
+            out=lambda *_: None,
+            err_out=lambda *_: None,
+            run_cmd=fake_run_push,
+        )
+        with mock.patch.object(fw.FixWorker, "_prepare_worktree", return_value=(Path("/tmp/m"), Path("/tmp/w"))):
+            with mock.patch.object(fw.FixWorker, "_cleanup_worktree"):
+                outcome_ok, _ = w_ok.process_pr(REPO, 7)
+        self.assertEqual(outcome_ok, "acted")
+        self.assertEqual(events, ["pre_push_marker", "runner_invoked", "post_push_patch"])
+
+        # Pre-push marker alone (before any post-push update) flags PR as unattended on pushed head.
+        pre_comment = next(
+            c for c in gh_ok.extra_comments if "<!-- agentops-autofix-pushed " in (c.get("body") or "")
+        )
+        is_unattended, sigs = detect_unattended_agent(
+            make_pr(head={"sha": SHA2, "ref": "fix/parser", "repo": {"full_name": REPO}}),
+            comments=[pre_comment],
+            pr_commits=[{"sha": SHA1}, {"sha": SHA2}],
+        )
+        self.assertTrue(is_unattended)
+        self.assertIn("autofix-pushed:actions-autofix@github", sigs)
+
+        # Case 2: marker POST fails -> push/runner MUST be aborted.
+        events.clear()
+        head_state["sha"] = SHA1
+        gh_fail = OrderedGitHub(
+            {f"/repos/{REPO}/pulls/7": pr_route, f"/repos/{REPO}/issues/7/comments": []},
+            fail_marker=True,
+        )
+        w_fail = fw.FixWorker(
+            {"AGENTOPS_AGENT": "actions-autofix@github", "AGENTOPS_FIX_RUNNER": "opencode run"},
+            token_fn=lambda r, o: "tok",
+            client=lambda tok: gh_fail,
+            out=lambda *_: None,
+            err_out=lambda *_: None,
+            run_cmd=fake_run_push,
+        )
+        with mock.patch.object(fw.FixWorker, "_prepare_worktree", return_value=(Path("/tmp/m"), Path("/tmp/w"))):
+            with mock.patch.object(fw.FixWorker, "_cleanup_worktree"):
+                outcome_fail, msg_fail = w_fail.process_pr(REPO, 7)
+        self.assertEqual(outcome_fail, "error")
+        self.assertIn("pre-push marker failed", msg_fail)
+        self.assertEqual(events, ["pre_push_marker"])
+
 
 if __name__ == "__main__":
     unittest.main()

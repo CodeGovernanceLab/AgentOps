@@ -413,11 +413,15 @@ def detect_unattended_agent(
             if not isinstance(payload, dict):
                 continue
             agent = str(payload.get("agent") or "").strip()
-            pushed_head = str(payload.get("head") or "").strip().lower()
+            pushed_heads = [
+                str(payload.get(k) or "").strip().lower()
+                for k in ("head", "base_head")
+                if str(payload.get(k) or "").strip()
+            ]
             if (
                 agent
                 and any(agent.lower().startswith(p) for p in claim_prefixes)
-                and any(_claim_head_matches(pushed_head, sha) for sha in commit_shas)
+                and any(_claim_head_matches(ph, sha) for ph in pushed_heads for sha in commit_shas)
             ):
                 sig = f"autofix-pushed:{agent}"
                 if sig not in signals:
