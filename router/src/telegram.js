@@ -13,10 +13,20 @@ const CONFIRM_TTL_SEC = 5 * 60;
 
 const REASON_MAP = [
   [/changes the coordinator itself/i, { en: "Modifies Autoland coordinator itself (core governance)", zh: "改动了 Autoland 自身（治理核心）" }],
-  [/merging this repository deploys/i, { en: "Merging triggers a production deployment", zh: "合并后会直接触发部署" }],
-  [/changes owner paths/i, { en: "Touches protected trust-root / governance paths", zh: "改动了受保护路径（治理规则 / 权限 / 认证等）" }],
+  [/upgraded PR to RED/i, { en: "Independent AI reviewer upgraded this PR to RED", zh: "独立 AI 审查将其升级为 RED 高危" }],
+  [/YELLOW AI reviewers disagreed/i, { en: "Two independent AI reviewers disagreed on YELLOW change", zh: "两家独立 AI 审查意见不一致，升级由你决定" }],
+  [/YELLOW AI reviewer reported HIGH|YELLOW review previously escalated/i, { en: "AI reviewer reported HIGH/blocking finding on YELLOW change", zh: "YELLOW 变更检出高危/阻塞问题（不循环返工）" }],
+  [/YELLOW daily review cap reached/i, { en: "YELLOW daily AI review cap reached; escalated without retry", zh: "YELLOW 每日 AI 复核上限已达，已直接升级由你决定" }],
+  [/YELLOW monthly review budget ceiling reached/i, { en: "YELLOW monthly AI review budget ceiling reached; escalated without retry", zh: "YELLOW 月度 AI 复核预算上限已达，已直接升级由你决定" }],
+  [/YELLOW change needs 2 independent|YELLOW AI reviewer timed out/i, { en: "YELLOW change lacks 2 independent cross-vendor AI approvals", zh: "YELLOW 变更未凑齐两家独立 AI 通过回执" }],
+  [/unattended AI .*funds-path deny-list|funds\/trading|live switch|trading limit|risk tier|approval\/(?:frozen|policy-override)/i, { en: "Touches money, trading, live switches, limits, approval files, or unattended funds-path deny-list", zh: "涉及资金/交易（实盘开关、限额、审批文件、风险档或无人值守资金路径禁区）" }],
+  [/merging this repository deploys|production deploy/i, { en: "Touches production deployment or triggers deploy on merge", zh: "涉及生产部署或合并后直接触发部署" }],
+  [/secrets\/IAM|OIDC/i, { en: "Touches secrets, IAM, auth, or permissions", zh: "涉及密钥、IAM 或权限认证边界" }],
+  [/loosens (?:governance|CODEOWNERS|security|test|safety)|deletes or renames (?:workflow|governance)/i, { en: "Loosens or removes a safety or governance rule", zh: "放宽或移除了安全/治理规则" }],
+  [/uncertain classification/i, { en: "Classification uncertain (defaulted to RED)", zh: "分类存在不确定性（默认按 RED 处理）" }],
+  [/changes owner paths|changes governance code/i, { en: "Touches protected trust-root / governance paths", zh: "改动了受保护路径（治理规则 / 权限 / 认证等）" }],
   [/GitHub refused the merge with 403|must merge manually/i, { en: "GitHub refused automated merge (manual merge needed)", zh: "GitHub 拒绝了自动合并（需手工合并）" }],
-  [/\.github\/workflows/i, { en: "Modifies privileged workflow (secrets / env / write scope)", zh: "改动了有特权的 workflow（密钥 / 环境 / 写权限）" }],
+  [/\.github\/workflows|workflow `/i, { en: "Modifies workflow beyond trusted SHA/version pin bumps", zh: "改动了 workflow（超出可信版本固定范围）" }],
   [/risk-gate/i, { en: "Risk gate requires explicit owner approval", zh: "风险门禁要求你明确批准" }],
   [/no progress/i, { en: "Agent fix loop made no progress", zh: "AI 多轮修复没有进展，需要你介入" }],
   [/waiting too long/i, { en: "Timed out waiting for required checks or review", zh: "等待超时" }],
@@ -32,6 +42,9 @@ const ACTION_MAP = [
 const COPY = {
   en: {
     needOwner: "Action needed",
+    needOwnerYellow: "Escalated review",
+    tierRedBadge: "🔴 [RED]",
+    tierYellowBadge: "🟡 [YELLOW]",
     reason: "Why",
     brief: "Independent diff brief",
     authorNote: "Author note",
@@ -74,6 +87,9 @@ const COPY = {
   },
   zh: {
     needOwner: "需要你拍板",
+    needOwnerYellow: "复核升级",
+    tierRedBadge: "🔴 [RED]",
+    tierYellowBadge: "🟡 [YELLOW]",
     reason: "触发红线",
     brief: "独立 Diff 解读",
     authorNote: "作者自述",
@@ -151,6 +167,12 @@ export function normalizeBotLogin(login) {
   return s.endsWith("[bot]") ? s : `${s}[bot]`;
 }
 
+export function normalizeTier(raw) {
+  const s = String(raw || "").trim().toUpperCase();
+  if (s === "RED" || s === "YELLOW" || s === "GREEN") return s;
+  return "RED";
+}
+
 export function parseDecisionMeta(body) {
   const m = String(body || "").match(/<!--\s*agentops-decision\s+(\{.*?\})\s*-->/);
   if (!m) return null;
@@ -160,7 +182,8 @@ export function parseDecisionMeta(body) {
     if (typeof obj.repo !== "string" || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(obj.repo)) return null;
     if (!Number.isSafeInteger(obj.pr) || obj.pr < 1) return null;
     if (typeof obj.head_sha !== "string" || !/^[0-9a-f]{40}$/.test(obj.head_sha)) return null;
-    return { repo: obj.repo, pr: obj.pr, head_sha: obj.head_sha, deploy: Boolean(obj.deploy) };
+    const tier = obj.tier !== undefined ? normalizeTier(obj.tier) : "RED";
+    return { repo: obj.repo, pr: obj.pr, head_sha: obj.head_sha, deploy: Boolean(obj.deploy), tier };
   } catch {
     return null;
   }
@@ -256,13 +279,19 @@ export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINAT
   const repo = p.repository.full_name;
   const shortRepo = repo.split("/").pop() || repo;
   const meta = parseDecisionMeta(body);
+  const rawTierField = cardField(body, "Notification tier");
+  const tier = rawTierField ? normalizeTier(rawTierField.split(/\s+/)[0]) : (meta?.tier ? normalizeTier(meta.tier) : "RED");
+  // GREEN PRs never send Owner decision cards (weekly report only).
+  if (tier === "GREEN") return null;
   const canApprove = /Add `owner-approved`/i.test(action);
   const indepBrief = cardField(body, "Independent diff brief");
   const authorNote = cardField(body, "Author note") || cardField(body, "Decision summary");
   const checkup = formatCheckupLine(cardField(body, "CI checks"), cardField(body, "Diff scope"), locale);
+  const tierBadge = tier === "YELLOW" ? t.tierYellowBadge : t.tierRedBadge;
+  const titleText = tier === "YELLOW" ? t.needOwnerYellow : t.needOwner;
   const blocks = [
     [
-      `🔴 ${t.needOwner} · ${shortRepo} #${issue.number}`,
+      `${tierBadge} ${titleText} · ${shortRepo} #${issue.number}`,
       `${locale === "zh" ? "原因：" : "Why: "}${mappedReason}${mappedReason === t.fallbackReason ? ` (${clip(reason, 120)})` : ""}`,
     ].join("\n"),
   ];
@@ -282,6 +311,7 @@ export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINAT
   return {
     text: blocks.join("\n\n"),
     meta: meta || null,
+    tier,
     url: issue.html_url || "",
     canApprove,
     isPr: Boolean(issue.pull_request),
@@ -342,7 +372,7 @@ function parseMessageTarget(text) {
 
 function stripConfirmBanner(text) {
   const raw = String(text || "");
-  const m = raw.match(/\n\n⚠️ (?:请二次确认|Confirm )/);
+  const m = raw.match(/\n\n⚠️ (?:请二次确认|二步确认|TWO-STEP CONFIRMATION|Confirm )/);
   return m ? raw.slice(0, m.index) : raw;
 }
 

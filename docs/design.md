@@ -185,16 +185,50 @@ With `dependabot[bot]` in `AGENTOPS_AUTHORS`:
   new version on the same branch; no progress escalates as usual. A repository
   that wants the owner to decide majors sets `dependabot_major: owner`.
 
-## Escalation (what reaches the owner)
+## Escalation and three-tier Owner notifications
+
+Autoland classifies every pull request from **governance-native signals only**
+(changed paths, complete diff patches, base vs. head policy/CODEOWNERS/workflow
+files, repository policy, verified Dependabot metadata, and `risk-gate`). Local
+coordinator reviews or prose claims in PR bodies/comments are never used as
+signals. When classification is uncertain (truncated file list, incomplete diff,
+unreadable policy, or unknown keys), Autoland **defaults to `RED`**.
+
+| Tier | Scope | Handling | Notification |
+| --- | --- | --- | --- |
+| **RED** | Money/trading (live switches, limits, approval files, frozen items `v2_policy_v1.json` / `FuseControl/goldens/`, risk tier, and **unattended** AI changes to the funds-path deny-list from `docs/ai-maintenance.md`), production deploys (`merge_deploys`, deploy workflows/infra), secrets/IAM, any change that loosens a safety or governance rule, changes to the Coordinator repository itself, or uncertain classification | Always the Owner (`owner-approved`); an independent AI pre-audit writes the plain-language brief while the decision stays human | Immediate single Owner Decision Card showing `[RED]` |
+| **YELLOW** | Governance changes that strictly tighten rules or only touch docs (without weakening mandatory rules), SHA-only pin bumps of trusted actions (`CodeGovernanceLab/PrGovernance`, `actions/*`, `github/*`, or default-branch configured `trusted_actions`), workflow version bumps, or adding an unprivileged read-only CI workflow | Auto-approve and merge without a card when CI is green **and** two independent AI reviewers from different vendors (Vendor A = Codex connector `openai`; Vendor B = first available non-OpenAI reviewer in order: OpenCode `review_cross` → OpenCode `review_primary` → Anthropic/Gemini via QuantAIService roster + budget admission → `AGENTOPS_BRIEF_*`, with runtime vendor derived from the resolved model id on every run) both report no HIGH/blocking finding on the same head. **Never loop** and **capped** (at most 1 review per vendor per `head_sha`, daily YELLOW cap, monthly budget ceiling; hitting any cap escalates immediately without queueing or retries) | No card when auto-approved (listed in weekly report); immediate single card showing `[YELLOW]` if either reviewer reports HIGH/blocking, they disagree, 2 distinct vendors cannot be verified, or a cap is hit (upgraded to `[RED]` if a reviewer flags `should_be_red`) |
+| **GREEN** | Ordinary code, ordinary docs, verified patch/minor dependency updates, and Coordinator-supervised business PRs (including IB/QPK funds-path code that merges via `agent-approved` after CI + AI review receipt, provided they do not touch live switches, limits, frozen/approval files, risk tier, deploys, secrets/IAM, or rule loosening) | Existing Autoland auto-merge once CI and policy checks pass | No card; listed in the weekly merge report (`bin/agentops-weekly-report`, `.github/workflows/weekly-report.yml`) |
+
+Separating Coordinator-supervised vs. unattended funds-path PRs uses only
+governance-native GitHub signals (`detect_unattended_agent` in
+`gates/notification_tier.py`):
+- Author bot identity (`qsl-ai-fixer[bot]`), OR
+- Head branch prefix (`ai-fix/`, `autofix/`, `builder-autofix/`, `chore/weekly-cleanup-`), OR
+- PR labels (`ai-fix`, `builder-autofix`, `unattended-ai`, `batch-hygiene`), OR
+- Builder-bot-authored `<!-- agentops-claim {"agent":"actions-autofix@github",...} -->` comment from hosted `builder-autofix`.
+
+Post-merge assurance: the **monthly multi-model audit** (`bin/agentops-monthly-audit`,
+`.github/workflows/monthly-audit.yml`) stays in `AgentOps` (to keep cross-org
+`COORDINATOR_PRIVATE_KEY` isolated and prevent private-repo diffs from crossing
+into `QuantAIService`'s public monthly issue), while reusing `QuantAIService`'s
+exact monthly audit contract: `union_of_blockers_no_majority_override`,
+`monthly-audit-models.json` roster format (`standard`/`complex` + `rate_caps`),
+verbatim quote-verified consensus/blocker grouping, `summary_markdown` without
+raw model prose, and secret/private-repo redaction rules.
+
+Note on strict repositories: if a repository's `risk-gate` policy strictly
+demands `owner-approved` (without `or agent-approved`) on a `YELLOW` path,
+Autoland still respects `risk-gate` and escalates with the `[YELLOW]` tier shown
+on the card.
 
 | Agents handle | Owner handles |
 | --- | --- |
-| failing tests, lint, types, formatting | stuck PRs (no progress) |
-| review findings at blocking severity | P0 security findings, leaked credentials |
-| infrastructure flakes (rerun) | deploys, secrets, IAM, trading, money |
-| workflow edits that stay unprivileged (read-only `permissions`, no secrets, environment, OIDC, privileged triggers or self-hosted runners, all `uses:` SHA-pinned), action pins to default-branch or tagged commits | workflow edits touching secrets, environments, OIDC, write permissions, privileged triggers or self-hosted runners; deleted or renamed workflows |
-| conflicts, branch behind base | authority grants, governance and policy changes |
-| dependency updates | merges in `merge_deploys` repositories, `owner_paths` |
+| failing tests, lint, types, formatting (GREEN) | stuck PRs (no progress) |
+| infrastructure flakes (rerun) | all RED PRs (money/trading, deploys, secrets/IAM, rule loosening, uncertain) |
+| conflicts, branch behind base | YELLOW escalations (reviewer HIGH finding, cross-vendor disagreement, or missing 2nd vendor) |
+| ordinary code, docs, patch/minor dependency updates (GREEN) | Coordinator repository changes, `merge_deploys`, `owner_paths` |
+| rule-tightening/docs governance updates and trusted action SHA/version bumps (YELLOW, only with CI green + 2 cross-vendor AI approvals) | monthly multi-model audit flags for missed RED merges |
 
 ## Trust boundaries
 
@@ -228,7 +262,11 @@ With `dependabot[bot]` in `AGENTOPS_AUTHORS`:
   receipts still escalate after `stuck.max_hours`, and unresolved findings
   with unknown severity still block. Only Owner overrides can waive that wait.
 - Changes to governance files (`.github/governance/`, `governance/policy.json`,
-  `governance/merge_gate.py`, `CODEOWNERS`) always go to the owner.
+  `governance/merge_gate.py`, `CODEOWNERS`) are evaluated against base vs. head
+  content: any loosening or uncertain edit is `RED` (always Owner); provably
+  tightening-only or docs-only edits are `YELLOW` (requiring green CI plus two
+  independent cross-vendor AI reviewers on the same head, with no fix-and-re-review
+  loop).
 - State comments count only from the Coordinator bot account. Claims are posted
   by the Builder bot and coordinate cooperating agents; they are not a security
   boundary.

@@ -74,6 +74,7 @@ def routes(pull, runs=(), statuses=(), comments=CLEAN, policy=None, private=Fals
     if comments is CLEAN:
         comments = [receipt()]
     r = {f"/repos/{REPO}/pulls/1": pull,
+         f"/repos/{REPO}/pulls/1/files": [{"filename": "src/app.py", "status": "modified", "additions": 1, "deletions": 0, "patch": "@@ -1,0 +1,1 @@\n+x = 1\n"}],
          f"/repos/{REPO}/commits/{SHA}/check-runs": {"check_runs": list(runs)},
          f"/repos/{REPO}/commits/{SHA}/statuses": list(statuses),
          f"/repos/{REPO}/issues/1/comments": list(comments)}
@@ -81,6 +82,16 @@ def routes(pull, runs=(), statuses=(), comments=CLEAN, policy=None, private=Fals
         r[f"/repos/{REPO}/contents/{'governance' if private else '.github/governance'}/policy.json"] = b64(policy)
     r.update(extra or {})
     return r
+
+
+def dual_vendor_receipts():
+    return [
+        receipt(user={"login": "chatgpt-codex-connector[bot]", "type": "Bot"}),
+        receipt(user={"login": "deepseek-reviewer[bot]", "type": "Bot"}),
+    ]
+
+
+DUAL_VENDOR_CFG = {"AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot] deepseek-reviewer[bot]"}
 
 
 def run(r, cfg=None, ci=None):
@@ -268,7 +279,8 @@ class AutolandTests(unittest.TestCase):
 
     def test_governance_paths_always_need_the_owner(self):
         files = {f"/repos/{REPO}/pulls/1/files": [{"filename": ".github/governance/policy.json"}]}
-        self.assertIn("owner paths", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=files))[2])
+        res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=files))[2]
+        self.assertIn("needs human (RED)", res)
 
     def test_coordinator_repository_changes_need_the_owner(self):
         os.environ["GITHUB_REPOSITORY"] = REPO
@@ -834,17 +846,20 @@ class AutolandTests(unittest.TestCase):
     def test_unprivileged_workflow_edit_merges_without_owner(self):
         pin = "a" * 40
         wf = f"name: t\non: [pull_request]\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@{pin}\n      - run: make test\n"
-        files = [{"filename": ".github/workflows/tests.yml", "status": "added", "additions": 9, "deletions": 0, "patch": "@@"}]
+        wf_lines = wf.splitlines()
+        patch = f"@@ -0,0 +1,{len(wf_lines)} @@\n" + "\n".join(f"+{ln}" for ln in wf_lines) + "\n"
+        files = [{"filename": ".github/workflows/tests.yml", "status": "added", "additions": len(wf_lines), "deletions": 0, "patch": patch}]
         extra = {f"/repos/{REPO}/pulls/1/files": files,
                  f"/repos/{REPO}/contents/.github/workflows/tests.yml": b64(wf.encode())}
-        res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=extra))[2]
+        # Adding an unprivileged read-only CI workflow is YELLOW -> auto-approves with 2 independent vendors.
+        res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=dual_vendor_receipts(), extra=extra), DUAL_VENDOR_CFG)[2]
         self.assertTrue(res.startswith("merged"), res)
         priv = dict(extra)
         priv[f"/repos/{REPO}/contents/.github/workflows/tests.yml"] = b64(wf.replace("contents: read", "contents: write").encode())
-        self.assertIn("write permissions", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=priv))[2])
+        self.assertIn("write permissions", run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=dual_vendor_receipts(), extra=priv), DUAL_VENDOR_CFG)[2])
         removed = dict(extra)
         removed[f"/repos/{REPO}/pulls/1/files"] = [{**files[0], "status": "removed"}]
-        self.assertIn("needs human", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=removed))[2])
+        self.assertIn("needs human (RED)", run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=dual_vendor_receipts(), extra=removed), DUAL_VENDOR_CFG)[2])
 
     def test_tagged_release_pin_is_accepted(self):
         old_sha, new_sha = "1" * 40, "2" * 40
@@ -857,9 +872,10 @@ class AutolandTests(unittest.TestCase):
                  f"/repos/{target}": {"default_branch": "main"},
                  f"/repos/{target}/compare/{new_sha}...main": {"status": "diverged"},
                  f"/repos/{target}/tags": [{"name": "v6.1.0", "commit": {"sha": new_sha}}]}
-        self.assertTrue(run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=extra))[2].startswith("merged"))
+        # Trusted action SHA pin bump is YELLOW -> auto-approves with 2 independent vendors.
+        self.assertTrue(run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=dual_vendor_receipts(), extra=extra), DUAL_VENDOR_CFG)[2].startswith("merged"))
         extra[f"/repos/{target}/tags"] = [{"name": "v6.0.0", "commit": {"sha": old_sha}}]
-        self.assertIn("nor a tagged release", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=extra))[2])
+        self.assertIn("nor a tagged release", run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=dual_vendor_receipts(), extra=extra), DUAL_VENDOR_CFG)[2])
 
     def test_pure_workflow_sha_bump_merges_and_non_sha_workflow_changes_escalate(self):
         old_sha = "1" * 40
@@ -890,15 +906,20 @@ class AutolandTests(unittest.TestCase):
             f"/repos/{target}": {"default_branch": "main"},
             f"/repos/{target}/compare/{new_sha}...main": {"status": "identical"},
         }
-        _, fake, res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=wf_files))
+        # Trusted governance action SHA-only pin bump is YELLOW -> auto-approves with 2 independent vendors.
+        _, fake, res = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=dual_vendor_receipts(), extra=wf_files), DUAL_VENDOR_CFG)
         self.assertTrue(res.startswith("merged"), res)
         self.assertIn(("PUT", f"/repos/{REPO}/pulls/1/merge", {"merge_method": "squash", "sha": SHA}), fake.writes)
 
-        # New SHA not on target repo's default branch -> rejected.
+        # Without 2 distinct vendors, YELLOW escalates as a single YELLOW card.
+        res_one = run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=wf_files))[2]
+        self.assertIn("needs human (YELLOW)", res_one)
+
+        # New SHA not on target repo's default branch -> rejected as RED.
         bad_branch = dict(wf_files)
         bad_branch[f"/repos/{target}/compare/{new_sha}...main"] = {"status": "diverged"}
-        res_div = run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=bad_branch))[2]
-        self.assertIn("needs human", res_div)
+        res_div = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=dual_vendor_receipts(), extra=bad_branch), DUAL_VENDOR_CFG)[2]
+        self.assertIn("needs human (RED)", res_div)
         self.assertIn("default branch", res_div)  # and no tag matches
 
         # Sneaking in permissions:, with:, run:, or an extra step -> rejected.
@@ -920,11 +941,11 @@ class AutolandTests(unittest.TestCase):
                         "patch": bad_patch,
                     }],
                 }
-                _, fake_bad, res_bad = run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=extra_bad))
-                self.assertIn("needs human", res_bad)
+                _, fake_bad, res_bad = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=dual_vendor_receipts(), extra=extra_bad), DUAL_VENDOR_CFG)
+                self.assertIn("needs human (RED)", res_bad)
                 self.assertFalse(any(w[0] == "PUT" and w[1].endswith("/merge") for w in fake_bad.writes))
 
-        # Mixing a non-workflow file with a workflow SHA bump -> rejected.
+        # Mixing a non-workflow file with a workflow SHA bump -> rejected as RED.
         mixed = {
             **wf_files,
             f"/repos/{REPO}/pulls/1/files": wf_files[f"/repos/{REPO}/pulls/1/files"] + [{
@@ -935,7 +956,7 @@ class AutolandTests(unittest.TestCase):
                 "patch": "@@ -1,0 +1,1 @@\n+print('hi')\n",
             }],
         }
-        self.assertIn("needs human", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=mixed))[2])
+        self.assertIn("needs human (RED)", run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=dual_vendor_receipts(), extra=mixed), DUAL_VENDOR_CFG)[2])
 
         # Renaming a workflow file out of .github/workflows must be caught via previous_filename.
         renamed = {
@@ -949,8 +970,8 @@ class AutolandTests(unittest.TestCase):
                 "patch": "",
             }],
         }
-        _, fake_ren, res_ren = run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=renamed))
-        self.assertIn("needs human", res_ren)
+        _, fake_ren, res_ren = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=dual_vendor_receipts(), extra=renamed), DUAL_VENDOR_CFG)
+        self.assertIn("needs human (RED)", res_ren)
         self.assertFalse(any(w[0] == "PUT" and w[1].endswith("/merge") for w in fake_ren.writes))
 
         # A `uses:`-like line buried 6 lines deep inside `- run: |` (out of 3-line hunk context) must be rejected via full-file check.
@@ -978,8 +999,8 @@ class AutolandTests(unittest.TestCase):
                 "patch": f"@@ -9,3 +9,3 @@\n           echo 3\n           echo 4\n-          uses: {target}/pr-governance@{old_sha}\n+          uses: {target}/pr-governance@{new_sha}\n",
             }],
         }
-        res_deep = run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=deep_run_case))[2]
-        self.assertIn("needs human", res_deep)
+        res_deep = run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=dual_vendor_receipts(), extra=deep_run_case), DUAL_VENDOR_CFG)[2]
+        self.assertIn("needs human (RED)", res_deep)
         self.assertIn("non-action", res_deep)
 
         # `uses:`-shaped key under `strategy.matrix.include` or `outputs:` must also be rejected.
@@ -1003,7 +1024,7 @@ class AutolandTests(unittest.TestCase):
                 "patch": f"@@ -7,1 +7,1 @@\n-          - uses: {target}/pr-governance@{old_sha}\n+          - uses: {target}/pr-governance@{new_sha}\n",
             }],
         }
-        self.assertIn("needs human", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=matrix_case))[2])
+        self.assertIn("needs human (RED)", run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=dual_vendor_receipts(), extra=matrix_case), DUAL_VENDOR_CFG)[2])
 
         outputs_wf = (
             "name: PR risk gate\n"
@@ -1023,7 +1044,7 @@ class AutolandTests(unittest.TestCase):
                 "patch": f"@@ -5,1 +5,1 @@\n-      uses: {target}/pr-governance@{old_sha}\n+      uses: {target}/pr-governance@{new_sha}\n",
             }],
         }
-        self.assertIn("needs human", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=outputs_case))[2])
+        self.assertIn("needs human (RED)", run(routes(pr(), [ok_run], [ai_ok, risk_ok], comments=dual_vendor_receipts(), extra=outputs_case), DUAL_VENDOR_CFG)[2])
 
     def test_allowlisted_flaky_job_reruns_once_then_marks_needs_fix(self):
         hygiene_fail = {"id": 55, "name": "Repository hygiene", "status": "completed", "conclusion": "failure",
@@ -1218,14 +1239,15 @@ class AutolandTests(unittest.TestCase):
         gate_code = b"import json\nprint(json.dumps({'verdict': 'pass', 'reasons': []}))\n"
         gate_hash = hashlib.sha256(gate_code).hexdigest()
         sync_files = [
-            {"filename": "governance/merge_gate.py", "status": "modified", "sha": "1" * 40, "additions": 10, "deletions": 2},
-            {"filename": "governance/tests/test_merge_gate.py", "status": "modified", "sha": "2" * 40, "additions": 20, "deletions": 0},
+            {"filename": "governance/merge_gate.py", "status": "modified", "sha": "1" * 40, "additions": 1, "deletions": 1, "patch": "@@ -1,1 +1,1 @@\n-old = 1\n+new = 2\n"},
+            {"filename": "governance/tests/test_merge_gate.py", "status": "modified", "sha": "2" * 40, "additions": 1, "deletions": 0, "patch": "@@ -1,0 +1,1 @@\n+assert True\n"},
         ]
         gate_blob = {"type": "file", "encoding": "base64", "content": base64.b64encode(gate_code).decode()}
         r = routes(
             pr(changed_files=2),
             [ok_run],
             [ai_ok],
+            comments=dual_vendor_receipts(),
             policy={"require_owner_label_for_protected": False},
             private=True,
             extra={
@@ -1235,34 +1257,34 @@ class AutolandTests(unittest.TestCase):
         )
         fake = Fake(r)
         c = al.Coordinator(
-            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss",
-             "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]"},
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss", **DUAL_VENDOR_CFG},
             token_fn=lambda role, owner: role if role == "coordinator" else None,
             client=lambda tok: fake,
             out=lambda *_: None,
         )
         c.gate_hashes.add(gate_hash)
-        self.assertEqual(c.evaluate(REPO, 1), "merged by gate")
+        self.assertTrue(c.evaluate(REPO, 1).startswith("merged by gate"))
 
-        # Tampered (unlisted) merge_gate.py must still escalate to owner.
+        # Tampered (unlisted) merge_gate.py must still escalate to owner as RED.
         tampered = {"type": "file", "encoding": "base64", "content": base64.b64encode(b"# tampered\n").decode()}
         r_bad = dict(r, **{f"/repos/{REPO}/contents/governance/merge_gate.py": tampered})
         fake_bad = Fake(r_bad)
         c_bad = al.Coordinator(
-            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss",
-             "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]"},
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss", **DUAL_VENDOR_CFG},
             token_fn=lambda role, owner: role if role == "coordinator" else None,
             client=lambda tok: fake_bad,
             out=lambda *_: None,
         )
         c_bad.gate_hashes.add(gate_hash)
-        self.assertIn("changes owner paths: governance/merge_gate.py", c_bad.evaluate(REPO, 1))
+        res_bad = c_bad.evaluate(REPO, 1)
+        self.assertIn("needs human (RED)", res_bad)
+        self.assertIn("governance/merge_gate.py", res_bad)
 
         # Sneaking a non-gate file (e.g. policy.json or app code) must still escalate.
         for extra_file in (
-            {"filename": "governance/policy.json", "status": "modified", "sha": "3" * 40, "additions": 1, "deletions": 1},
-            {"filename": "src/app.py", "status": "modified", "sha": "3" * 40, "additions": 1, "deletions": 0},
-            {"filename": "governance/merge_gate.py", "previous_filename": "old.py", "status": "renamed", "sha": "1" * 40, "additions": 1, "deletions": 0},
+            {"filename": "governance/policy.json", "status": "modified", "sha": "3" * 40, "additions": 1, "deletions": 1, "patch": "@@ -1,1 +1,1 @@\n-{}\n+{}\n"},
+            {"filename": "src/app.py", "status": "modified", "sha": "3" * 40, "additions": 1, "deletions": 0, "patch": "@@ -1,0 +1,1 @@\n+x = 1\n"},
+            {"filename": "governance/merge_gate.py", "previous_filename": "old.py", "status": "renamed", "sha": "1" * 40, "additions": 0, "deletions": 0, "patch": ""},
         ):
             mixed_files = [sync_files[0], extra_file] if extra_file["filename"] != "governance/merge_gate.py" else [extra_file]
             r_mix = dict(
@@ -1274,8 +1296,7 @@ class AutolandTests(unittest.TestCase):
             )
             fake_mix = Fake(r_mix)
             c_mix = al.Coordinator(
-                {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss",
-                 "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]"},
+                {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss", **DUAL_VENDOR_CFG},
                 token_fn=lambda role, owner: role if role == "coordinator" else None,
                 client=lambda tok: fake_mix,
                 out=lambda *_: None,
@@ -1288,8 +1309,7 @@ class AutolandTests(unittest.TestCase):
         r_sym = dict(r, **{f"/repos/{REPO}/contents/governance/merge_gate.py": symlink_blob})
         fake_sym = Fake(r_sym)
         c_sym = al.Coordinator(
-            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss",
-             "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]"},
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss", **DUAL_VENDOR_CFG},
             token_fn=lambda role, owner: role if role == "coordinator" else None,
             client=lambda tok: fake_sym,
             out=lambda *_: None,
@@ -1306,8 +1326,7 @@ class AutolandTests(unittest.TestCase):
         )
         fake_req = Fake(r_owner_req)
         c_req = al.Coordinator(
-            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss",
-             "AGENTOPS_REVIEWER_LOGINS": "acme-opencode-reviewer[bot]"},
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss", **DUAL_VENDOR_CFG},
             token_fn=lambda role, owner: role if role == "coordinator" else None,
             client=lambda tok: fake_req,
             out=lambda *_: None,

@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""Weekly Autoland merge report: lists GREEN and YELLOW auto-approved merges without per-PR cards."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+BIN_DIR = Path(__file__).resolve().parent
+API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+TELEGRAM_API = "https://api.telegram.org"
+STATE_MARK = "<!-- agentops-state "
+
+
+def parse_iso(ts: str | None) -> dt.datetime | None:
+    if not ts:
+        return None
+    try:
+        return dt.datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def norm_login(login: str) -> str:
+    s = str(login or "").strip().lower()
+    if s.startswith("app/"):
+        s = s[4:]
+    return s[:-5] if s.endswith("[bot]") else s
+
+
+def parse_coordinator_state(comments: list[dict], coordinator_login: str) -> dict:
+    """Extract the newest Coordinator state JSON from a PR's comments."""
+    coord = norm_login(coordinator_login)
+    for c in reversed(comments or []):
+        user = c.get("user") or {}
+        if user.get("type") != "Bot" or norm_login(user.get("login") or "") != coord:
+            continue
+        body = str(c.get("body") or "")
+        if body.startswith(STATE_MARK) and " -->" in body:
+            try:
+                obj = json.loads(body[len(STATE_MARK):body.index(" -->")])
+                if isinstance(obj, dict):
+                    return obj
+            except ValueError:
+                return {}
+    return {}
+
+
+def classify_merged_pr(pr: dict, state: dict, coordinator_login: str = "cgl-agent-coordinator") -> dict | None:
+    """Turn a merged PR + Coordinator state into a weekly report entry, or None if not Autoland-managed."""
+    merged_at = pr.get("merged_at") or pr.get("closed_at") or ""
+    if not merged_at:
+        return None
+    labels = {
+        (lb.get("name") if isinstance(lb, dict) else str(lb))
+        for lb in (pr.get("labels") or [])
+    }
+    coord = norm_login(coordinator_login)
+    merged_by = norm_login(((pr.get("merged_by") or {}).get("login")) or "")
+    managed = bool(state.get("merged")) or (merged_by == coord)
+    if not managed:
+        return None
+
+    raw_tier = str(state.get("tier") or "").strip().upper()
+    if raw_tier not in ("GREEN", "YELLOW", "RED"):
+        raw_tier = "RED" if "owner-approved" in labels else "GREEN"
+    auto_approved = state.get("auto_approved")
+    if not isinstance(auto_approved, bool):
+        auto_approved = "owner-approved" not in labels
+    vendors = [str(v) for v in (state.get("review_vendors") or []) if str(v).strip()]
+    return {
+        "repo": str(pr.get("repo") or ""),
+        "number": pr.get("number"),
+        "title": str(pr.get("title") or "").strip(),
+        "url": str(pr.get("html_url") or ""),
+        "merged_at": str(merged_at),
+        "head_sha": str((pr.get("head") or {}).get("sha") or state.get("merged") or ""),
+        "tier": raw_tier,
+        "auto_approved": auto_approved,
+        "review_vendors": sorted(set(vendors)),
+        "reasons": [str(r) for r in (state.get("tier_reasons") or []) if str(r).strip()],
+        "private": bool(pr.get("private")),
+    }
+
+
+def group_entries(entries: list[dict]) -> dict[str, list[dict]]:
+    groups = {"GREEN": [], "YELLOW_AUTO": [], "OWNER_APPROVED": []}
+    for item in entries:
+        tier = item.get("tier")
+        if tier == "GREEN" and item.get("auto_approved", True):
+            groups["GREEN"].append(item)
+        elif tier == "YELLOW" and item.get("auto_approved", False):
+            groups["YELLOW_AUTO"].append(item)
+        else:
+            groups["OWNER_APPROVED"].append(item)
+    for lst in groups.values():
+        lst.sort(key=lambda x: (x.get("merged_at") or "", x.get("repo") or "", x.get("number") or 0))
+    return groups
+
+
+def format_weekly_markdown(groups: dict[str, list[dict]], *, days: int = 7, locale: str = "en") -> str:
+    total = sum(len(v) for v in groups.values())
+    if total == 0:
+        return ""
+    zh = str(locale or "en").lower().startswith("zh")
+    lines = [
+        f"### {'AgentOps 每周自动合并周报' if zh else 'AgentOps Weekly Merge Report'} ({days}d)",
+        "",
+        (
+            f"- 🟢 GREEN 自动合入：{len(groups['GREEN'])} 个"
+            f"\n- 🟡 YELLOW 双模型自动放行：{len(groups['YELLOW_AUTO'])} 个"
+            f"\n- 🔴 负责人批准合入：{len(groups['OWNER_APPROVED'])} 个"
+            if zh else
+            f"- 🟢 GREEN auto-merged: {len(groups['GREEN'])}"
+            f"\n- 🟡 YELLOW auto-approved (2 vendors): {len(groups['YELLOW_AUTO'])}"
+            f"\n- 🔴 Owner-approved merges: {len(groups['OWNER_APPROVED'])}"
+        ),
+    ]
+    if groups["GREEN"]:
+        lines.append(f"\n#### 🟢 GREEN ({len(groups['GREEN'])})")
+        for it in groups["GREEN"]:
+            ref = f"{it['repo']}#{it['number']}"
+            link = f"[{ref}]({it['url']})" if it["url"] else ref
+            lines.append(f"- {link}: {it['title']} ({it['merged_at'][:10]})")
+    if groups["YELLOW_AUTO"]:
+        lines.append(f"\n#### 🟡 YELLOW Auto-Approved ({len(groups['YELLOW_AUTO'])})")
+        for it in groups["YELLOW_AUTO"]:
+            ref = f"{it['repo']}#{it['number']}"
+            link = f"[{ref}]({it['url']})" if it["url"] else ref
+            vendors = ", ".join(it.get("review_vendors") or []) or "2 vendors"
+            lines.append(f"- {link}: {it['title']} [{vendors}] ({it['merged_at'][:10]})")
+    if groups["OWNER_APPROVED"]:
+        lines.append(f"\n#### 🔴 Owner-Approved ({len(groups['OWNER_APPROVED'])})")
+        for it in groups["OWNER_APPROVED"]:
+            ref = f"{it['repo']}#{it['number']}"
+            link = f"[{ref}]({it['url']})" if it["url"] else ref
+            lines.append(f"- {link} [{it['tier']}]: {it['title']} ({it['merged_at'][:10]})")
+    return "\n".join(lines)
+
+
+def format_weekly_telegram(groups: dict[str, list[dict]], *, days: int = 7, locale: str = "en", max_items: int = 25) -> str:
+    total = sum(len(v) for v in groups.values())
+    if total == 0:
+        return ""
+    zh = str(locale or "en").lower().startswith("zh")
+    lines = [
+        f"📊 {'AgentOps 周报' if zh else 'AgentOps Weekly Report'} ({days}d)",
+        (
+            f"🟢 GREEN 自动合入 {len(groups['GREEN'])} · 🟡 YELLOW 双审放行 {len(groups['YELLOW_AUTO'])} · 🔴 人工批准 {len(groups['OWNER_APPROVED'])}"
+            if zh else
+            f"🟢 GREEN: {len(groups['GREEN'])} · 🟡 YELLOW auto: {len(groups['YELLOW_AUTO'])} · 🔴 Owner: {len(groups['OWNER_APPROVED'])}"
+        ),
+    ]
+
+    def append_section(heading: str, items: list[dict], show_vendors: bool = False) -> None:
+        if not items:
+            return
+        lines.append("")
+        lines.append(heading)
+        for it in items[:max_items]:
+            short_repo = it["repo"].split("/")[-1] if it["repo"] else ""
+            title = it["title"][:60] + ("..." if len(it["title"]) > 60 else "")
+            suffix = f" ({'+'.join(it['review_vendors'])})" if show_vendors and it.get("review_vendors") else ""
+            lines.append(f"- {short_repo}#{it['number']}: {title}{suffix}")
+        if len(items) > max_items:
+            lines.append(f"  ... +{len(items) - max_items} more")
+
+    append_section("🟢 GREEN" if not zh else "🟢 GREEN 自动合入", groups["GREEN"])
+    append_section("🟡 YELLOW (2-vendor auto)" if not zh else "🟡 YELLOW 双模型自动放行", groups["YELLOW_AUTO"], show_vendors=True)
+    text = "\n".join(lines)
+    return text[:3800] + "\n..." if len(text) > 3800 else text
+
+
+def token_for(owner: str) -> str:
+    out = subprocess.check_output(
+        [str(BIN_DIR / "agentops-token"), "coordinator", owner],
+        text=True,
+    ).strip()
+    if not out:
+        raise RuntimeError(f"empty coordinator token for {owner}")
+    return out
+
+
+def gh_get_json(token: str, path: str):
+    url = path if path.startswith("http") else f"{API}{path}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "agentops-weekly-report/1.0",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw) if raw else None
+
+
+def gh_get_pages(token: str, path: str, key: str | None = None) -> list:
+    out: list = []
+    sep = "&" if "?" in path else "?"
+    for page in range(1, 11):
+        data = gh_get_json(token, f"{path}{sep}per_page=100&page={page}")
+        items = (data or {}).get(key, []) if (key and isinstance(data, dict)) else (data or [])
+        if not isinstance(items, list) or not items:
+            break
+        out.extend(items)
+        if len(items) < 100:
+            break
+    return out
+
+
+def send_telegram(token: str, chat_id: str, text: str) -> bool:
+    if not token or not chat_id or not text:
+        return False
+    req = urllib.request.Request(
+        f"{TELEGRAM_API}/bot{token}/sendMessage",
+        data=json.dumps({"chat_id": chat_id, "text": text, "disable_web_page_preview": True}).encode("utf-8"),
+        method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": "agentops-weekly-report/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return 200 <= resp.status < 300
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False
+
+
+def collect_weekly_entries(
+    owners: list[str],
+    *,
+    days: int = 7,
+    coordinator_login: str = "cgl-agent-coordinator",
+    now_dt: dt.datetime | None = None,
+    token_fn=token_for,
+    get_json_fn=gh_get_json,
+    get_pages_fn=gh_get_pages,
+) -> list[dict]:
+    now_dt = now_dt or dt.datetime.now(dt.timezone.utc)
+    cutoff = now_dt - dt.timedelta(days=days)
+    since_date = cutoff.strftime("%Y-%m-%d")
+    entries: list[dict] = []
+    seen: set[tuple[str, int]] = set()
+    for owner in owners:
+        token = token_fn(owner)
+        q = f"is:pr is:merged user:{owner} merged:>={since_date}"
+        items = get_pages_fn(token, f"/search/issues?q={urllib.parse.quote(q)}", key="items")
+        for it in items:
+            repo = str(it.get("repository_url") or "").split("/repos/")[-1]
+            num = it.get("number")
+            if not repo or not isinstance(num, int) or (repo, num) in seen:
+                continue
+            seen.add((repo, num))
+            try:
+                pr = get_json_fn(token, f"/repos/{repo}/pulls/{num}")
+            except urllib.error.HTTPError:
+                continue
+            if not isinstance(pr, dict):
+                continue
+            merged_dt = parse_iso(pr.get("merged_at"))
+            if merged_dt is None or merged_dt < cutoff:
+                continue
+            pr["repo"] = repo
+            pr["private"] = bool(((pr.get("base") or {}).get("repo") or {}).get("private"))
+            try:
+                comments = get_pages_fn(token, f"/repos/{repo}/issues/{num}/comments")
+            except urllib.error.HTTPError:
+                comments = []
+            state = parse_coordinator_state(comments, coordinator_login)
+            entry = classify_merged_pr(pr, state, coordinator_login=coordinator_login)
+            if entry is not None:
+                entries.append(entry)
+    return entries
+
+
+def main() -> int:
+    owners = os.environ.get("AGENTOPS_OWNERS", "").split()
+    if not owners:
+        print("AGENTOPS_OWNERS is empty", file=sys.stderr)
+        return 1
+    days = max(1, int(os.environ.get("AGENTOPS_WEEKLY_DAYS", "7")))
+    locale = os.environ.get("AGENTOPS_TELEGRAM_LOCALE", "en").strip().lower()
+    coordinator_login = os.environ.get("AGENTOPS_COORDINATOR_LOGIN", "cgl-agent-coordinator").strip()
+    dry_run = os.environ.get("AGENTOPS_DRY_RUN", "").lower() in ("1", "true", "yes")
+
+    entries = collect_weekly_entries(owners, days=days, coordinator_login=coordinator_login)
+    groups = group_entries(entries)
+    md = format_weekly_markdown(groups, days=days, locale=locale)
+    if not md:
+        print(f"No Autoland merges in the past {days} days.")
+        return 0
+    print(md)
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        with open(summary_path, "a", encoding="utf-8") as fh:
+            fh.write(md + "\n")
+    tg_token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    tg_chat = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
+    if tg_token and tg_chat and not dry_run:
+        tg_text = format_weekly_telegram(groups, days=days, locale=locale)
+        if not send_telegram(tg_token, tg_chat, tg_text):
+            print("warning: weekly Telegram report delivery failed", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

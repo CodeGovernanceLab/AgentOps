@@ -1,0 +1,100 @@
+name: Monthly multi-model audit
+
+# Post-merge governance check: samples auto-approved (YELLOW and GREEN) merges
+# across all AGENTOPS_OWNERS (including private repos) and reuses QuantAIService's
+# exact monthly audit contract (`union_of_blockers_no_majority_override`,
+# `monthly-audit-models.json` roster format, quote-verified consensus/summary,
+# and redaction rules) to flag any item that should have been classified RED.
+#
+# Runs in AgentOps `coordinator` environment because QuantAIService's public
+# `monthly-orchestrator.yml` cannot access private cross-org repositories without
+# exposing COORDINATOR_PRIVATE_KEY or leaking private diffs to a public issue.
+# Cross-environment model secrets (OPENAI_API_KEY, ANTHROPIC_API_KEY,
+# GEMINI_API_KEY in QuantAIService `ai-monthly-ops`; OPENCODE_API_KEY in
+# AgentOps `builder`) are NOT copied here without Owner authorization.
+on:
+  schedule:
+    - cron: "0 2 1 * *"
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Lookback window in days"
+        required: false
+        default: "31"
+        type: string
+      sample_size:
+        description: "Maximum auto-approved PRs to sample"
+        required: false
+        default: "20"
+        type: string
+      seed:
+        description: "Optional deterministic sampling seed (default YYYY-MM)"
+        required: false
+        type: string
+      dry_run:
+        description: "Print report without creating alert issue or Telegram message"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: monthly-multi-model-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: Monthly multi-model audit
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: coordinator
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+      AGENTOPS_OWNERS: ${{ vars.AGENTOPS_OWNERS }}
+      AGENTOPS_OWNER_LOGIN: ${{ vars.AGENTOPS_OWNER_LOGIN }}
+      AGENTOPS_COORDINATOR_APP_ID: ${{ vars.AGENTOPS_COORDINATOR_APP_ID }}
+      AGENTOPS_COORDINATOR_LOGIN: ${{ vars.AGENTOPS_COORDINATOR_LOGIN }}
+      AGENTOPS_BUILDER_LOGIN: ${{ vars.AGENTOPS_BUILDER_LOGIN }}
+      AGENTOPS_BRIEF_API_URL: ${{ vars.AGENTOPS_BRIEF_API_URL }}
+      AGENTOPS_BRIEF_MODEL: ${{ vars.AGENTOPS_BRIEF_MODEL }}
+      OPENCODE_BASE_URL: ${{ vars.OPENCODE_BASE_URL }}
+      OPENCODE_CROSS_REVIEW_MODEL: ${{ vars.OPENCODE_CROSS_REVIEW_MODEL }}
+      OPENCODE_REVIEW_MODEL: ${{ vars.OPENCODE_REVIEW_MODEL }}
+      AGENTOPS_AUDIT_DAYS: ${{ inputs.days || '31' }}
+      AGENTOPS_AUDIT_SAMPLE_SIZE: ${{ inputs.sample_size || '20' }}
+      AGENTOPS_AUDIT_SEED: ${{ inputs.seed || '' }}
+      AGENTOPS_DRY_RUN: ${{ inputs.dry_run == true && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure coordinator identity
+        env:
+          COORDINATOR_PRIVATE_KEY: ${{ secrets.COORDINATOR_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          for v in AGENTOPS_OWNERS AGENTOPS_COORDINATOR_APP_ID COORDINATOR_PRIVATE_KEY; do
+            [ -n "${!v}" ] || { echo "$v is not configured"; exit 1; }
+          done
+          dir="$RUNNER_TEMP/agentops"; mkdir -p "$dir"; chmod 700 "$dir"
+          ( umask 077
+            printf '%s\n' "$COORDINATOR_PRIVATE_KEY" > "$dir/coordinator.pem"
+            {
+              echo "AGENTOPS_OWNERS=\"$AGENTOPS_OWNERS\""
+              echo "AGENTOPS_COORDINATOR_APP_ID=$AGENTOPS_COORDINATOR_APP_ID"
+              echo "AGENTOPS_COORDINATOR_KEY=$dir/coordinator.pem"
+              echo "AGENTOPS_OWNER_LOGIN=$AGENTOPS_OWNER_LOGIN"
+            } > "$dir/config" )
+          echo "AGENTOPS_CONFIG=$dir/config" >> "$GITHUB_ENV"
+      - name: Run monthly multi-model audit
+        env:
+          AGENTOPS_BRIEF_API_KEY: ${{ secrets.AGENTOPS_BRIEF_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set -euo pipefail
+          python3 bin/agentops-monthly-audit
