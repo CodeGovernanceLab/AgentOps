@@ -208,6 +208,95 @@ class OpsAndMergeabilityTests(unittest.TestCase):
         self.assertEqual(coord.evaluate(REPO, 9), "skip")
         self.assertEqual(fake.writes, [])
 
+    def test_private_repo_policy_overrides_precedence_and_caching(self):
+        private_repo = "acme/private-records"
+        fetches = {"count": 0}
+
+        def fetch_overrides():
+            fetches["count"] += 1
+            return b64json({
+                "ACME/App": {"ops_dispatch": ["cloud.yml"], "require_review": False},
+                "acme/deploy-svc": {"merge_deploys": True},
+            })
+
+        fake = FakeGitHub({
+            f"/repos/{private_repo}/contents/autoland/policy-overrides.json?ref=HEAD": fetch_overrides,
+            f"/repos/{REPO}/contents/.github/governance/autoland.json?ref=main": b64json({"ops_dispatch": ["local.yml"]}),
+        })
+        coord = al.Coordinator(
+            {
+                "AGENTOPS_OWNERS": "acme",
+                "AGENTOPS_POLICY_OVERRIDES_REPO": private_repo,
+                "AGENTOPS_POLICY_OVERRIDES": json.dumps({"acme/deploy-svc": {"enabled": False}}),
+            },
+            token_fn=lambda role, _o: role,
+            client=lambda _tok: fake,
+            out=lambda *_: None,
+        )
+        pol_app = coord.policy(fake, REPO, "main")
+        pol_dep = coord.policy(fake, "acme/deploy-svc", "main")
+        self.assertEqual(fetches["count"], 1)
+        self.assertEqual(pol_app["ops_dispatch"], ["cloud.yml"])
+        self.assertIs(pol_app["require_review"], False)
+        self.assertTrue(pol_dep["merge_deploys"])
+        self.assertFalse(pol_dep["enabled"])
+
+    def test_private_repo_policy_overrides_fail_closed_without_leaking_repo_name(self):
+        private_repo = "acme/secret-records-repo"
+        # Missing / 404 file fails closed without printing repo name.
+        fake_missing = FakeGitHub({})
+        coord_missing = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_POLICY_OVERRIDES_REPO": private_repo},
+            token_fn=lambda role, _o: role,
+            client=lambda _tok: fake_missing,
+            out=lambda *_: None,
+        )
+        with self.assertRaises(SystemExit) as ctx:
+            coord_missing.policy(fake_missing, REPO, "main")
+        self.assertNotIn(private_repo, str(ctx.exception))
+
+        # Exact identical AND case-insensitive duplicate repo keys fail closed during decode.
+        for raw_dup in (
+            '{"acme/app":{"merge_deploys":true},"acme/app":{"merge_deploys":false}}',
+            '{"Acme/App":{"merge_deploys":true},"acme/app":{"merge_deploys":false}}',
+        ):
+            fake_dup = FakeGitHub({
+                f"/repos/{private_repo}/contents/autoland/policy-overrides.json?ref=HEAD": {
+                    "content": base64.b64encode(raw_dup.encode()).decode(),
+                },
+            })
+            coord_dup = al.Coordinator(
+                {"AGENTOPS_OWNERS": "acme", "AGENTOPS_POLICY_OVERRIDES_REPO": private_repo},
+                token_fn=lambda role, _o: role,
+                client=lambda _tok: fake_dup,
+                out=lambda *_: None,
+            )
+            with self.assertRaises(SystemExit) as ctx_dup:
+                coord_dup.policy(fake_dup, REPO, "main")
+            self.assertIn("duplicate", str(ctx_dup.exception))
+            self.assertNotIn(private_repo, str(ctx_dup.exception))
+
+        # Missing coordinator token fails closed.
+        coord_notok = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_POLICY_OVERRIDES_REPO": private_repo},
+            token_fn=lambda _role, _o: None,
+            client=lambda _tok: fake_missing,
+            out=lambda *_: None,
+        )
+        with self.assertRaises(SystemExit) as ctx_notok:
+            coord_notok.policy(fake_missing, REPO, "main")
+        self.assertNotIn(private_repo, str(ctx_notok.exception))
+
+        # Invalid format rejected at init without printing repo name.
+        with self.assertRaises(SystemExit) as ctx_bad:
+            al.Coordinator(
+                {"AGENTOPS_OWNERS": "acme", "AGENTOPS_POLICY_OVERRIDES_REPO": "secret-not-a-repo"},
+                token_fn=lambda role, _o: role,
+                client=lambda _tok: fake_missing,
+                out=lambda *_: None,
+            )
+        self.assertNotIn("secret-not-a-repo", str(ctx_bad.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
