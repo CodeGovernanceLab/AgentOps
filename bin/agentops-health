@@ -60,6 +60,43 @@ def find_stale_cleared_prs(prs, now=None, stale_minutes=30):
     return stale
 
 
+def find_stale_advisory_wait_prs(prs, now=None, stale_minutes=30):
+    """Return open non-draft R2 PRs awaiting agent-approved past the advisory wait window."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    cutoff = now - dt.timedelta(minutes=stale_minutes)
+    stale = []
+    for pr in prs:
+        if str(pr.get("state", "open")).lower() != "open" or pr.get("draft"):
+            continue
+        labels = {
+            lbl.get("name") if isinstance(lbl, dict) else str(lbl)
+            for lbl in (pr.get("labels") or [])
+        }
+        if labels & SKIP_LABELS:
+            continue
+        if str(pr.get("risk_gate_state") or "").lower() != "failure":
+            continue
+        desc = str(pr.get("risk_gate_description") or "").lower()
+        if "or agent-approved" not in desc:
+            continue
+        ts_raw = pr.get("risk_gate_updated_at") or pr.get("updated_at") or ""
+        ts = parse_iso(ts_raw)
+        if not ts or ts > cutoff:
+            continue
+        age_minutes = int((now - ts).total_seconds() // 60)
+        stale.append({
+            "repo": pr.get("repo", ""),
+            "number": pr.get("number"),
+            "title": (pr.get("title") or "").strip(),
+            "url": pr.get("html_url") or "",
+            "cleared_at": ts_raw,
+            "age_minutes": age_minutes,
+            "reason": "advisory_wait_expired",
+        })
+    stale.sort(key=lambda item: (-item["age_minutes"], item["repo"], item["number"] or 0))
+    return stale
+
+
 def evaluate_health(
     stale_prs,
     last_dispatch_at=None,
@@ -207,10 +244,12 @@ def list_candidate_prs(owners, authors):
                 except urllib.error.HTTPError:
                     continue
                 risk_state = ""
+                risk_desc = ""
                 risk_updated = ""
                 for st in combined.get("statuses") or []:
                     if st.get("context") == "risk-gate":
                         risk_state = st.get("state") or ""
+                        risk_desc = st.get("description") or ""
                         risk_updated = st.get("updated_at") or st.get("created_at") or ""
                         break
                 candidates.append({
@@ -221,7 +260,9 @@ def list_candidate_prs(owners, authors):
                     "state": pr.get("state") or "open",
                     "draft": bool(pr.get("draft")),
                     "labels": pr.get("labels") or [],
+                    "updated_at": pr.get("updated_at") or "",
                     "risk_gate_state": risk_state,
+                    "risk_gate_description": risk_desc,
                     "risk_gate_updated_at": risk_updated,
                 })
     return candidates
@@ -338,9 +379,13 @@ def main() -> int:
 
     candidates = list_candidate_prs(owners, authors)
     stale_prs = find_stale_cleared_prs(candidates, stale_minutes=stale_minutes)
+    stale_advisory = find_stale_advisory_wait_prs(candidates, stale_minutes=stale_minutes)
+    # Normal 30m advisory wait expiry is expected when no AI reviewer posts a receipt:
+    # auto-backfill it immediately every 30m, and only alert if it stays stuck >= 3x stale_minutes.
+    alert_stale_prs = list(stale_prs) + [p for p in stale_advisory if p["age_minutes"] >= stale_minutes * 3]
     last_dispatch, recent_failures = last_repository_dispatch_at(gh_token, agentops_repo)
     result = evaluate_health(
-        stale_prs,
+        alert_stale_prs,
         last_dispatch_at=last_dispatch,
         router_silent_hours=router_silent_hours,
         open_eligible_count=len(candidates),
@@ -348,8 +393,15 @@ def main() -> int:
     )
 
     backfill_results = []
-    if auto_backfill and stale_prs:
-        for item in stale_prs[:max_backfill]:
+    backfill_targets = []
+    seen_backfill = set()
+    for item in stale_prs + stale_advisory:
+        key = (item["repo"], item["number"])
+        if key not in seen_backfill:
+            seen_backfill.add(key)
+            backfill_targets.append(item)
+    if auto_backfill and backfill_targets:
+        for item in backfill_targets[:max_backfill]:
             ref = f"{item['repo']}#{item['number']}"
             proc = subprocess.run(
                 [sys.executable, str(BIN_DIR / "agentops-autoland"), item["repo"], str(item["number"])],

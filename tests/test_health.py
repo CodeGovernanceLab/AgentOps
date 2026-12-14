@@ -122,6 +122,60 @@ class HealthCheckTests(unittest.TestCase):
         self.assertFalse(res["healthy"])
         self.assertIn("startup_failure", res["reasons"][0])
 
+    def test_find_stale_advisory_wait_prs_picks_up_r2_agent_approved_past_window(self):
+        now = dt.datetime(2026, 12, 14, 13, 15, tzinfo=dt.timezone.utc)
+        prs = [
+            {
+                "repo": "acme/service",
+                "number": 48,
+                "title": "feat: R2 waiting for advisory window expiry",
+                "html_url": "https://github.com/acme/service/pull/48",
+                "state": "open",
+                "draft": False,
+                "labels": [],
+                "risk_gate_state": "failure",
+                "risk_gate_description": "R2: needs owner-approved or agent-approved",
+                "risk_gate_updated_at": "2026-12-14T12:23:00Z",
+            },
+            {
+                "repo": "acme/service",
+                "number": 49,
+                "title": "feat: still inside 30m advisory window",
+                "state": "open",
+                "draft": False,
+                "labels": [],
+                "risk_gate_state": "failure",
+                "risk_gate_description": "R2: needs owner-approved or agent-approved",
+                "risk_gate_updated_at": "2026-12-14T13:05:00Z",
+            },
+            {
+                "repo": "acme/service",
+                "number": 50,
+                "title": "feat: owner-only R3 must not be treated as advisory wait",
+                "state": "open",
+                "draft": False,
+                "labels": [],
+                "risk_gate_state": "failure",
+                "risk_gate_description": "R2: needs owner-approved",
+                "risk_gate_updated_at": "2026-12-14T12:00:00Z",
+            },
+            {
+                "repo": "acme/service",
+                "number": 51,
+                "title": "feat: needs-human skipped",
+                "state": "open",
+                "draft": False,
+                "labels": [{"name": "needs-human"}],
+                "risk_gate_state": "failure",
+                "risk_gate_description": "R2: needs owner-approved or agent-approved",
+                "risk_gate_updated_at": "2026-12-14T12:00:00Z",
+            },
+        ]
+        stale = health.find_stale_advisory_wait_prs(prs, now=now, stale_minutes=30)
+        self.assertEqual([p["number"] for p in stale], [48])
+        self.assertEqual(stale[0]["age_minutes"], 52)
+        self.assertEqual(stale[0]["reason"], "advisory_wait_expired")
+
 
 if __name__ == "__main__":
     unittest.main()
