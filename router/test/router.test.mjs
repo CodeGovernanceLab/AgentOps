@@ -642,3 +642,107 @@ test("Telegram two-step approval: enforces secret, owner ID, HMAC, TTL, and head
   assert.deepEqual(ghCalls[1], ["PATCH", "/repos/o/r/pulls/42", { state: "closed" }]);
   assert.match(tgCalls.find(([m]) => m === "editMessageText")[1].text, /已关闭 o\/r#42/);
 });
+
+test("non-urgent RED (urgency: daily_digest) suppresses immediate Telegram push; digest card supports per-item SHA-bound buttons", async () => {
+  const { signDigestCallback } = await import("../src/index.js");
+  const head1 = "a".repeat(40);
+  const head2 = "b".repeat(40);
+  const digestMeta = JSON.stringify({
+    repo: "o/r",
+    pr: 10,
+    head_sha: head1,
+    deploy: false,
+    tier: "RED",
+    urgency: "daily_digest",
+  });
+  const suppressed = buildDecisionCardPayload(
+    {
+      action: "created",
+      repository: { full_name: "o/r" },
+      issue: { number: 10, title: "Governance config", html_url: "https://github.com/o/r/pull/10", pull_request: {} },
+      comment: {
+        user: { login: "cgl-agent-coordinator[bot]", type: "Bot" },
+        body: `@boss needs a human: changes governance code.\n- **Notification tier**: RED\n- **Action / rollback**: Add \`owner-approved\`.\n<!-- agentops-decision ${digestMeta} -->`,
+      },
+    },
+    "cgl-agent-coordinator[bot]",
+    "zh",
+    true,
+  );
+  assert.equal(suppressed, null);
+
+  // Per-item daily digest Telegram card buttons (two-step Approve + head-change refusal + Hold).
+  const secret = "tg-digest-secret";
+  const nowSec = 1_700_000_000;
+  const digestText = [
+    "🗓️ [RED 每日汇总] 非紧急待审批 (2 项)",
+    "",
+    `[1] o/r#10 [head:${head1.slice(0, 12)}] — changes governance code`,
+    "https://github.com/o/r/pull/10",
+    `[2] o/r#20 [head:${head2.slice(0, 12)}] — changes owner path`,
+    "https://github.com/o/r/pull/20",
+  ].join("\n");
+  const env = {
+    TELEGRAM_WEBHOOK_SECRET: secret,
+    TELEGRAM_BOT_TOKEN: "bot-tok",
+    TELEGRAM_CHAT_ID: "999",
+    TELEGRAM_OWNER_USER_ID: "777",
+    TELEGRAM_LOCALE: "zh",
+    ALLOWED_OWNERS: "o",
+    OWNER_APPROVAL_PAT: "pat-owner",
+  };
+  const tgCalls = [];
+  const ghCalls = [];
+  let liveHeadFor10 = head1;
+  const fakeFetch = async (url, opts) => {
+    const u = String(url);
+    if (u.startsWith("https://api.telegram.org/")) {
+      tgCalls.push([u.split("/").pop(), JSON.parse(opts.body)]);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    const path = u.replace("https://api.github.com", "");
+    ghCalls.push([opts.method || "GET", path, opts.body ? JSON.parse(opts.body) : null]);
+    if (path === "/repos/o/r/pulls/10") {
+      return new Response(JSON.stringify({ state: "open", head: { sha: liveHeadFor10 }, labels: [{ name: "needs-human" }] }), { status: 200 });
+    }
+    if (path === "/repos/o/r/pulls/20") {
+      return new Response(JSON.stringify({ state: "open", head: { sha: head2 }, labels: [{ name: "needs-human" }] }), { status: 200 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+  const makeCb = (data, text = digestText) =>
+    new Request("https://router.example/telegram", {
+      method: "POST",
+      headers: { "x-telegram-bot-api-secret-token": secret },
+      body: JSON.stringify({
+        callback_query: { id: "cb-d1", data, from: { id: 777 }, message: { message_id: 55, chat: { id: 999 }, text } },
+      }),
+    });
+
+  // Step 1 Approve on item [1] -> transitions to 2-step confirmation for o/r#10.
+  const cbApprove1 = await signDigestCallback(secret, "a", 1, "o/r", 10, head1, nowSec + 3600);
+  await handleTelegramWebhook(makeCb(cbApprove1), env, fakeFetch, nowSec + 5);
+  const step2Edit = tgCalls.find(([m]) => m === "editMessageText")[1];
+  assert.match(step2Edit.text, /o\/r#10/);
+  const confirmBtn = step2Edit.reply_markup.inline_keyboard[0][0].callback_data;
+  assert.match(confirmBtn, /^d1:A:1:/);
+
+  // If PR #10 head changed before Step 2 confirm -> refused!
+  liveHeadFor10 = "f".repeat(40);
+  tgCalls.length = 0;
+  ghCalls.length = 0;
+  await handleTelegramWebhook(makeCb(confirmBtn, step2Edit.text), env, fakeFetch, nowSec + 10);
+  assert.equal(ghCalls.length, 1);
+  assert.match(tgCalls.find(([m]) => m === "editMessageText")[1].text, /有新提交.*fffffff/);
+
+  // Hold on item [2] acts directly and leaves item [1] button row intact.
+  tgCalls.length = 0;
+  ghCalls.length = 0;
+  const cbHold2 = await signDigestCallback(secret, "h", 2, "o/r", 20, head2, nowSec + 3600);
+  await handleTelegramWebhook(makeCb(cbHold2), env, fakeFetch, nowSec + 15);
+  assert.deepEqual(ghCalls[1], ["POST", "/repos/o/r/issues/20/labels", { labels: ["do-not-merge/hold"] }]);
+  const holdEdit = tgCalls.find(([m]) => m === "editMessageText")[1];
+  assert.match(holdEdit.text, /已暂缓 o\/r#20/);
+  assert.equal(holdEdit.reply_markup.inline_keyboard.length, 1);
+  assert.match(holdEdit.reply_markup.inline_keyboard[0][0].callback_data, /^d1:a:1:/);
+});

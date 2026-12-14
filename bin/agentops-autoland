@@ -67,10 +67,13 @@ from gates.notification_tier import (
     TIER_GREEN,
     TIER_RED,
     TIER_YELLOW,
+    URGENCY_DAILY_DIGEST,
+    URGENCY_IMMEDIATE,
     USES_SHA_LINE_RE,
     VERSION_COMMENT_RE,
     WORKFLOW_PATH_RE,
     classify_pr_tier,
+    classify_red_urgency,
     is_real_workflow_uses_line,
     is_trusted_action,
     parse_pure_workflow_sha_patch,
@@ -1788,6 +1791,13 @@ class Coordinator:
         head_sha = str(context.get("head_sha") or "")
         repo_name = str(context.get("repo") or "")
         pr_num = context.get("pr_number")
+        raw_urgency = str(context.get("urgency") or "").strip().lower()
+        urgency = raw_urgency if raw_urgency in (URGENCY_IMMEDIATE, URGENCY_DAILY_DIGEST) else classify_red_urgency(
+            tier,
+            context.get("categories") or [],
+            reason=reason,
+            uncertain=bool(context.get("uncertain")),
+        )
         if re.fullmatch(r"[0-9a-f]{40}", head_sha) and repo_name and isinstance(pr_num, int):
             meta = {
                 "repo": repo_name,
@@ -1795,6 +1805,8 @@ class Coordinator:
                 "head_sha": head_sha,
                 "deploy": bool(context.get("deploy")),
                 "tier": tier,
+                "urgency": urgency,
+                "categories": [str(c) for c in (context.get("categories") or []) if str(c).strip()],
             }
             lines.append("")
             lines.append(f"<!-- agentops-decision {dump_state(meta)} -->")
@@ -1804,21 +1816,33 @@ class Coordinator:
         first = st.get("escalated") != reason
         self.label(gh, repo, n, labels, add=[NEEDS_HUMAN], remove=[NEEDS_FIX])
         tier = TIER_RED
+        card_ctx = dict(context) if context else None
+        raw_cats = list((card_ctx or {}).get("categories") or [])
+        head_sha = str((((card_ctx or {}).get("pr") or {}).get("head") or {}).get("sha") or st.get("_head") or "")
+        if card_ctx is not None:
+            raw_tier = str(card_ctx.get("tier") or TIER_RED).strip().upper()
+            tier = raw_tier if raw_tier in (TIER_RED, TIER_YELLOW) else TIER_RED
+            card_ctx["tier"] = tier
+            urgency = classify_red_urgency(
+                tier,
+                raw_cats,
+                reason=reason,
+                uncertain=bool(card_ctx.get("uncertain")),
+            )
+            card_ctx["urgency"] = urgency
+        else:
+            urgency = URGENCY_IMMEDIATE
+        can_approve = True
         if first and self.owner_login:
             self.act(gh, "POST", f"/repos/{repo}/issues/{n}/assignees", {"assignees": [self.owner_login]})
-            card_ctx = dict(context) if context else None
             if card_ctx is not None:
-                raw_tier = str(card_ctx.get("tier") or TIER_RED).strip().upper()
-                tier = raw_tier if raw_tier in (TIER_RED, TIER_YELLOW) else TIER_RED
-                card_ctx["tier"] = tier
                 if st.get("ai_summary"):
                     card_ctx["ai_summary"] = st["ai_summary"]
-                head_sha = ((card_ctx.get("pr") or {}).get("head") or {}).get("sha") or st.get("_head") or ""
                 if head_sha:
                     card_ctx["head_sha"] = head_sha
                 card_ctx["repo"] = repo
                 card_ctx["pr_number"] = n
-                card_ctx["deploy"] = "deploy" in reason.lower() or "production_deploy" in (card_ctx.get("categories") or [])
+                card_ctx["deploy"] = "deploy" in reason.lower() or "production_deploy" in raw_cats
                 pr_files = card_ctx.get("pr_files")
                 if pr_files is None:
                     try:
@@ -1836,13 +1860,16 @@ class Coordinator:
                 if brief:
                     card_ctx["independent_brief"] = brief
             body = self.format_decision_card(self.owner_login, reason, blockers, context=card_ctx)
+            can_approve = "Add `owner-approved`" in body
             self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": body})
-        elif context:
-            raw_tier = str(context.get("tier") or TIER_RED).strip().upper()
-            tier = raw_tier if raw_tier in (TIER_RED, TIER_YELLOW) else TIER_RED
         st["escalated"] = reason
         st["tier"] = tier
-        self.save_state(gh, repo, n, cid, st, f"escalated to the owner ({tier}): {reason}")
+        st["card_urgency"] = urgency
+        st["card_categories"] = raw_cats[:6]
+        if head_sha:
+            st["escalated_head"] = head_sha
+        st["escalated_can_approve"] = can_approve
+        self.save_state(gh, repo, n, cid, st, f"escalated to the owner ({tier}/{urgency}): {reason}")
         return self.say(repo, n, f"needs human ({tier}): {reason}")
 
     def _rerun_actions_jobs(self, ci, repo: str, failed: list[dict]) -> bool:
@@ -2370,6 +2397,8 @@ class Coordinator:
             "tier": tier,
             "tier_reasons": tier_reasons,
             "categories": tier_info.get("categories") or [],
+            "uncertain": bool(tier_info.get("uncertain")),
+            "urgency": tier_info.get("urgency"),
         }
         yellow_vendors: list[str] = []
         if not owner_approved:

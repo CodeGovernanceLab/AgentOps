@@ -24,6 +24,57 @@ TIER_YELLOW = "YELLOW"
 TIER_RED = "RED"
 TIER_ORDER = {TIER_GREEN: 0, TIER_YELLOW: 1, TIER_RED: 2}
 
+URGENCY_IMMEDIATE = "immediate"
+URGENCY_DAILY_DIGEST = "daily_digest"
+URGENCY_NONE = "none"
+
+URGENT_RED_CATEGORIES = frozenset({
+    "money_trading",
+    "secrets_iam",
+    "production_deploy",
+    "rule_loosening",
+    "coordinator_self",
+    "uncertain",
+    "incident",
+    "workflow_untrusted_pin",
+    "workflow_unverified_pin",
+    "workflow_mixed",
+})
+_URGENT_REASON_RE = re.compile(
+    r"\b(?:no progress|waiting too long|refused the merge|behind base|incident|failed|"
+    r"deploy|secret|iam|oidc|money|trading|live switch|funds-path|unattended|loosen|bypass)\b",
+    re.I,
+)
+
+
+def classify_red_urgency(
+    tier: str,
+    categories: list[str] | set[str] | tuple[str, ...] = (),
+    *,
+    reason: str = "",
+    uncertain: bool = False,
+) -> str:
+    """Split RED cards into immediate alerts vs daily-digest batches (fail closed to immediate).
+
+    Immediate only for: money/trading, secrets/IAM, production deploys, rule loosening,
+    incidents/failures, coordinator self-changes, and any uncertain classification.
+    Other RED items (e.g. non-loosening governance config, non-deploy workflow edits)
+    batch into the daily digest card.
+    """
+    t = str(tier or TIER_RED).strip().upper()
+    if t == TIER_GREEN:
+        return URGENCY_NONE
+    if t != TIER_RED:
+        return URGENCY_IMMEDIATE
+    cats = {str(c).strip().lower() for c in (categories or ()) if str(c).strip()}
+    if uncertain or not cats:
+        return URGENCY_IMMEDIATE
+    if cats & URGENT_RED_CATEGORIES:
+        return URGENCY_IMMEDIATE
+    if reason and _URGENT_REASON_RE.search(reason):
+        return URGENCY_IMMEDIATE
+    return URGENCY_DAILY_DIGEST
+
 DEFAULT_TRUSTED_ACTIONS = (
     "CodeGovernanceLab/PrGovernance",
     "actions/*",
@@ -1039,6 +1090,7 @@ def classify_pr_tier(
         mark(TIER_RED, "uncertain classification: missing PR file list", "uncertain", is_uncertain=True)
         return {
             "tier": tier,
+            "urgency": URGENCY_IMMEDIATE,
             "reasons": reasons,
             "categories": sorted(categories),
             "uncertain": True,
@@ -1288,10 +1340,18 @@ def classify_pr_tier(
         else:
             reasons.append("ordinary code change")
 
+    sorted_cats = sorted(categories)
+    urgency = classify_red_urgency(
+        tier,
+        sorted_cats,
+        reason="; ".join(reasons[:3]),
+        uncertain=uncertain,
+    )
     return {
         "tier": tier,
+        "urgency": urgency,
         "reasons": reasons,
-        "categories": sorted(categories),
+        "categories": sorted_cats,
         "uncertain": uncertain,
         "unattended": is_unattended,
         "unattended_signals": unattended_signals,

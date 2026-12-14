@@ -898,6 +898,18 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
         added_labels = [w[2]["labels"] for w in fake.writes if w[0] == "POST" and w[1].endswith("/labels")]
         self.assertFalse(any("agent:needs-fix" in lbs for lbs in added_labels))
 
+    def test_red_urgency_immediate_vs_daily_digest(self):
+        from gates.notification_tier import URGENCY_DAILY_DIGEST, URGENCY_IMMEDIATE, classify_red_urgency
+        # Immediate: money/trading, secrets/IAM, production deploys, rule loosening, incidents, uncertain.
+        for cat in ("money_trading", "secrets_iam", "production_deploy", "rule_loosening", "uncertain", "coordinator_self"):
+            self.assertEqual(classify_red_urgency(TIER_RED, [cat]), URGENCY_IMMEDIATE)
+        self.assertEqual(classify_red_urgency(TIER_RED, ["governance_code"], reason="no progress (3 pushes)"), URGENCY_IMMEDIATE)
+        # Non-urgent RED: non-loosening governance code / owner paths / non-deploy workflow edits -> daily_digest.
+        self.assertEqual(classify_red_urgency(TIER_RED, ["governance_code"], reason="changes governance code `gates/x.py`"), URGENCY_DAILY_DIGEST)
+        self.assertEqual(classify_red_urgency(TIER_RED, ["owner_path"], reason="changes owner paths: config/foo.json"), URGENCY_DAILY_DIGEST)
+        # Mixed urgent + non-urgent -> immediate (fail closed).
+        self.assertEqual(classify_red_urgency(TIER_RED, ["governance_code", "secrets_iam"]), URGENCY_IMMEDIATE)
+
 
 if __name__ == "__main__":
     unittest.main()

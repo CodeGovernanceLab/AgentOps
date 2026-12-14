@@ -49,6 +49,12 @@ jobs:
             } > "$dir/config" )
           echo "AGENTOPS_CONFIG=$dir/config" >> "$GITHUB_ENV"
       - name: Generate exception digest
+        env:
+          AGENTOPS_COORDINATOR_LOGIN: ${{ vars.AGENTOPS_COORDINATOR_LOGIN || 'cgl-agent-coordinator' }}
+          AGENTOPS_TELEGRAM_LOCALE: ${{ vars.AGENTOPS_TELEGRAM_LOCALE || 'zh' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
         run: |
           set -euo pipefail
           python3 bin/agentops-digest
