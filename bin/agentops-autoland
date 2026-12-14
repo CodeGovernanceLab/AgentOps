@@ -78,6 +78,11 @@ from gates.notification_tier import (
 )
 from gates.private_gate import load_private_gate
 from gates.review_receipt import parse_review_receipt
+from gates.trusted_pin_bump import (
+    PRG_REPO,
+    analyze_pure_prg_pin_bump,
+    verify_prgovernance_sha_provenance,
+)
 # Issue labels asking Autoland to start, disable or enable an allowlisted default-branch workflow.
 OPS_LABEL_RE = re.compile(r"agentops:(run|disable|enable)/([\w.-]+\.ya?ml)")
 # GitHub caps label names at 50 characters, so a long file name goes in the issue body:
@@ -1197,6 +1202,27 @@ class Coordinator:
                 )
             # Otherwise a major/grouped/modified update is ordinary work: AI review and green checks.
 
+        if not dependabot and not blockers and not pol.get("merge_deploys") and ms != "behind":
+            is_coord_repo = bool(os.environ.get("GITHUB_REPOSITORY")) and (
+                repo.lower() == os.environ.get("GITHUB_REPOSITORY", "").lower()
+            )
+            if not is_coord_repo:
+                pin_status, pin_tier_info, pin_files = self.check_deterministic_prg_pin_bump(gh, repo, n, pr)
+                if pin_status == "approved":
+                    if advisory and wait_ai:
+                        st["ai_summary"] = "跳过 AI 审查（可信 PrGovernance pin 升级已通过 API 溯源校验）"
+                    return self.green(
+                        gh, repo, n, pr, labels, cid, st, pol, statuses,
+                        runs=runs, found=None, comments=comments,
+                        pr_files=pin_files, tier_info=pin_tier_info,
+                    )
+                if pin_status == "rejected_provenance":
+                    return self.green(
+                        gh, repo, n, pr, labels, cid, st, pol, statuses,
+                        runs=runs, found=None, comments=comments,
+                        pr_files=pin_files, tier_info=pin_tier_info,
+                    )
+
         found = None
         if not advisory:
             found = self.findings(gh, repo, n, sha, comments=comments, **self.review_limit(gh, repo, n, sha, labels, statuses, pol))
@@ -2046,6 +2072,59 @@ class Coordinator:
         if digest not in self.gate_hashes:
             return False, f"merge_gate.py sha256 {digest[:12]} is not on allowlist"
         return True, f"allowlisted merge_gate.py ({digest[:12]})"
+
+    def check_deterministic_prg_pin_bump(
+        self,
+        gh,
+        repo: str,
+        n: int,
+        pr: dict,
+    ) -> tuple[str, dict | None, list[dict] | None]:
+        """Fast-path pure CodeGovernanceLab/PrGovernance pin-bump PRs verified via API provenance."""
+        files = gh.pages(f"/repos/{repo}/pulls/{n}/files") or []
+        if not files:
+            return "not_applicable", None, None
+        head_sha = (pr.get("head") or {}).get("sha") or ""
+        head_contents: dict[str, str | None] = {}
+        for f in files:
+            fname = str(f.get("filename") or "")
+            if WORKFLOW_PATH_RE.match(fname) and head_sha:
+                head_contents[fname] = self.file_text(gh, repo, fname, head_sha)
+        is_pure, target_shas, _ = analyze_pure_prg_pin_bump(
+            pr=pr, pr_files=files, head_contents=head_contents,
+        )
+        if not is_pure:
+            return "not_applicable", None, files
+        prg_owner = PRG_REPO.split("/")[0]
+        prg_client = (self.api(prg_owner) if self.owned(PRG_REPO) else None) or gh
+        ok, prov_reason = verify_prgovernance_sha_provenance(
+            prg_client, target_shas, owner_login=self.owner_login, prg_repo=PRG_REPO,
+        )
+        if ok:
+            return (
+                "approved",
+                {
+                    "tier": TIER_GREEN,
+                    "reasons": [f"deterministic trusted PrGovernance pin bump ({prov_reason})"],
+                    "categories": ["trusted_prg_pin_bump"],
+                    "uncertain": False,
+                    "unattended": False,
+                    "unattended_signals": [],
+                },
+                files,
+            )
+        return (
+            "rejected_provenance",
+            {
+                "tier": TIER_RED,
+                "reasons": [f"PrGovernance pin provenance failed: {prov_reason}"],
+                "categories": ["workflow_unverified_pin"],
+                "uncertain": True,
+                "unattended": False,
+                "unattended_signals": [],
+            },
+            files,
+        )
 
     def classify_pr(
         self,
