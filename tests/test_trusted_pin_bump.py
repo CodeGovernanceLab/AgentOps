@@ -251,6 +251,34 @@ class TrustedPrGovernancePinBumpTests(unittest.TestCase):
         self.assertIn("lacks verified owner-approved", res)
         self.assertFalse(any(w[0] == "PUT" and w[1].endswith("/merge") for w in fake.writes))
 
+    def test_explicit_owner_path_protection_blocks_pin_bump_fast_path(self):
+        pr_files = [make_file(".github/workflows/risk-gate.yml", self.WF_PATCH)]
+        pol_with_owner = json.dumps({
+            "version": "pr-governance/v3",
+            "mode": "enforce",
+            "r0_paths": [],
+            "r2_paths": [],
+            "autoland": {"owner_paths": [".github/workflows/risk-gate.yml"]},
+        })
+        routes = self._base_e2e_routes(
+            pr_files,
+            extra={
+                **self._provenance_routes(on_main=True, owner_approved=True),
+                f"/repos/{REPO}/contents/.github/governance/policy.json?ref=main": b64(pol_with_owner),
+            },
+        )
+        fake = FakeGitHub(routes)
+        coord = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss"},
+            token_fn=lambda *_: "t",
+            client=lambda _: fake,
+            out=lambda *_: None,
+        )
+        res = coord.evaluate(REPO, 1)
+        self.assertIn("needs human (RED)", res)
+        self.assertIn("owner paths", res)
+        self.assertFalse(any(w[0] == "PUT" and w[1].endswith("/merge") for w in fake.writes))
+
 
 if __name__ == "__main__":
     unittest.main()

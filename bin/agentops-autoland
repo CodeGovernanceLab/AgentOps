@@ -1207,7 +1207,7 @@ class Coordinator:
                 repo.lower() == os.environ.get("GITHUB_REPOSITORY", "").lower()
             )
             if not is_coord_repo:
-                pin_status, pin_tier_info, pin_files = self.check_deterministic_prg_pin_bump(gh, repo, n, pr)
+                pin_status, pin_tier_info, pin_files = self.check_deterministic_prg_pin_bump(gh, repo, n, pr, pol=pol)
                 if pin_status == "approved":
                     if advisory and wait_ai:
                         st["ai_summary"] = "跳过 AI 审查（可信 PrGovernance pin 升级已通过 API 溯源校验）"
@@ -2079,11 +2079,31 @@ class Coordinator:
         repo: str,
         n: int,
         pr: dict,
+        pol: dict | None = None,
     ) -> tuple[str, dict | None, list[dict] | None]:
         """Fast-path pure CodeGovernanceLab/PrGovernance pin-bump PRs verified via API provenance."""
         files = gh.pages(f"/repos/{repo}/pulls/{n}/files") or []
         if not files:
             return "not_applicable", None, None
+        pol = pol or {}
+        protected_rules = [
+            str(p).strip()
+            for p in (
+                list(pol.get("owner_paths") or [])
+                + list(pol.get("red_paths") or [])
+                + list(pol.get("_owner_approval_paths") or [])
+            )
+            if str(p).strip()
+        ]
+        for f in files:
+            for candidate in (f.get("filename"), f.get("previous_filename")):
+                if not candidate:
+                    continue
+                if any(
+                    candidate == rule or candidate.startswith(rule.rstrip("/") + "/")
+                    for rule in protected_rules
+                ):
+                    return "not_applicable", None, files
         head_sha = (pr.get("head") or {}).get("sha") or ""
         head_contents: dict[str, str | None] = {}
         for f in files:
