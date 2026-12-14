@@ -55,6 +55,22 @@ class TaskTests(unittest.TestCase):
     def test_pr_without_owner_is_claimable(self):
         self.assertEqual(tasks.classify("dsh@mini", {"body": ""}, [], B, C)[0], "claimable")
 
+    def test_autofix_bot_claims_are_recognized_by_dual_identity_claim_bots(self):
+        bots = tasks.claim_bots_from_config({
+            "AGENTOPS_BUILDER_LOGIN": "cgl-agent-builder[bot]",
+            "AGENTOPS_AUTOFIX_LOGIN": "agentops-autofix[bot]",
+        })
+        self.assertEqual(bots, ("cgl-agent-builder", "agentops-autofix"))
+        autofix_claim = comment(
+            "agentops-autofix[bot]",
+            f"{tasks.CLAIM_MARK}{json.dumps({'agent': 'actions-autofix@github', 'until': FUTURE})} -->\nclaimed",
+        )
+        item = {"body": "Agent: antigravity@laptop"}
+        self.assertEqual(
+            tasks.classify("dsh@mini", item, [state(PAST), autofix_claim], bots, C)[0],
+            "claimed by actions-autofix@github",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

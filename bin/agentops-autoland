@@ -72,6 +72,7 @@ from gates.notification_tier import (
     VERSION_COMMENT_RE,
     WORKFLOW_PATH_RE,
     classify_pr_tier,
+    collect_cursor_pages,
     is_real_workflow_uses_line,
     is_trusted_action,
     matches_unattended_funds_deny_list,
@@ -335,26 +336,12 @@ class GitHub:
         return out
 
     def cursor_pages(self, path, *, max_pages: int = 10):
-        """Follow Link rel="next" cursor pagination (e.g. /repos/{owner}/{repo}/activity).
+        """Follow Link rel="next" cursor pagination; fail closed (None) if incomplete."""
+        def _fetch(url: str):
+            status, data = self.call("GET", url)
+            return status, data, self.last_link
 
-        Returns None on HTTP errors, 404, or non-list payloads so callers fail closed.
-        """
-        out: list = []
-        seen_urls: set[str] = set()
-        next_url: str | None = path
-        pages = 0
-        while next_url and pages < max_pages:
-            if next_url in seen_urls:
-                break
-            seen_urls.add(next_url)
-            status, data = self.call("GET", next_url)
-            if status != 200 or not isinstance(data, list):
-                return None
-            out.extend(data)
-            pages += 1
-            m = re.search(r'<([^>]+)>;\s*rel="next"', self.last_link or "")
-            next_url = m.group(1) if m else None
-        return out
+        return collect_cursor_pages(_fetch, path, max_pages=max_pages)
 
 
 def mint(role: str, owner: str) -> str | None:
@@ -1268,6 +1255,16 @@ class Coordinator:
                     ai_st = statuses.get("ai-review") or {}
                     base_outdated = ai_st.get("state") == "failure" and "base-outdated" in (ai_st.get("description") or "")
                     if advisory or found == [] or (found is None and (base_outdated or not pol.get("require_review", True))):
+                        if self._pr_touches_funds_path(gh, repo, n, pol):
+                            if st.get("funds_behind_noted") != sha:
+                                st["funds_behind_noted"] = sha
+                                self.save_state(
+                                    gh, repo, n, cid, st,
+                                    f"branch is behind `{pr['base']['ref']}` and touches funds-path files; "
+                                    "skipped automatic update-branch so Builder (workstation via Broker) or Owner "
+                                    "can update the branch while preserving supervised push proof",
+                                )
+                            return self.say(repo, n, "skipped automatic branch update (funds-path; Builder or Owner must update)")
                         self.act(gh, "PUT", f"/repos/{repo}/pulls/{n}/update-branch", {"expected_head_sha": sha})
                         return self.say(repo, n, "updated branch with base")
                     if found is None:
@@ -2042,19 +2039,33 @@ class Coordinator:
             return None
         return data if isinstance(data, list) else None
 
-    def _collect_funds_supervision_evidence(
-        self, gh, repo: str, n: int, files: list[dict], pol: dict, head_ref: str
-    ) -> tuple[list[dict] | None, set[str] | None]:
-        extra_funds = [p for p in (list(pol.get("funds_paths") or []) + list(pol.get("unattended_funds_deny_paths") or [])) if str(p).strip()]
-        hits_funds = False
-        for f in files:
+    @staticmethod
+    def _files_touch_funds_path(files: list[dict], pol: dict) -> bool:
+        extra_funds = [
+            p for p in (list(pol.get("funds_paths") or []) + list(pol.get("unattended_funds_deny_paths") or []))
+            if str(p).strip()
+        ]
+        for f in files or ():
             f_paths = [p for p in (str(f.get("filename") or ""), str(f.get("previous_filename") or "")) if p]
             if f_paths and not all(DOC_EXT_RE.search(p) for p in f_paths) and any(
                 matches_unattended_funds_deny_list(p, extra_funds) for p in f_paths
             ):
-                hits_funds = True
-                break
-        if not hits_funds:
+                return True
+        return False
+
+    def _pr_touches_funds_path(self, gh, repo: str, n: int, pol: dict) -> bool:
+        try:
+            files = gh.pages(f"/repos/{repo}/pulls/{n}/files")
+        except Exception:
+            return True  # fail closed: never auto-update if PR files cannot be inspected
+        if not isinstance(files, list):
+            return False
+        return self._files_touch_funds_path(files, pol)
+
+    def _collect_funds_supervision_evidence(
+        self, gh, repo: str, n: int, files: list[dict], pol: dict, head_ref: str
+    ) -> tuple[list[dict] | None, set[str] | None]:
+        if not self._files_touch_funds_path(files, pol):
             return None, None
         activity = self.fetch_push_activity(gh, repo, head_ref)
         try:

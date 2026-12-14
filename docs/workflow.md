@@ -17,7 +17,7 @@ GitHub: CI checks + advisory AI review (e.g. Codex App)
 
 | Actor | Where | Does | Holds |
 | --- | --- | --- | --- |
-| Interactive agents (Claude Code, Antigravity, ...) | any development host | write code, push branches, open and update pull requests | Broker device token (or per-host Builder key), model logins |
+| Interactive agents (Claude Code, Antigravity, ...) | any development host | write code, push branches, open and update pull requests | Broker device token (Builder App key stays in `AgentOpsBroker` only), model logins |
 | Unattended autofix (`Builder autofix`) | GitHub Actions (`builder` environment) | claim and fix `agent:needs-fix` PRs unattended | dedicated `agentops-autofix` App key (`AUTOFIX_APP_PRIVATE_KEY`), `OPENCODE_API_KEY` |
 | Executor agents (dsh, Codex, ...) | an executor host | run a task and return a patch; the dispatching host pushes it | model logins only |
 | AI reviewers | GitHub reviewer App (e.g. Codex) | post advisory PR review comments (optional receipt-based bots if listed in `AGENTOPS_REVIEWER_LOGINS`) | their own App keys |

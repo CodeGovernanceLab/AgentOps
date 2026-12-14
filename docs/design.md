@@ -216,8 +216,13 @@ Hardened funds-path supervision proof (`verify_supervised_push_proof` and
   push actor of the current `head_sha` is the Builder App (`AGENTOPS_BUILDER_LOGIN`)
   or the Owner (`AGENTOPS_OWNER_LOGIN`), and no later commit on the PR was
   pushed by the autofix App (`AGENTOPS_AUTOFIX_LOGIN`) or `qsl-ai-fixer[bot]`.
-- Missing, unreadable, or ambiguous `/activity` data fails closed to `RED`. PR
-  text, labels, and branch names are never treated as supervision proof.
+- Missing, unreadable, incomplete (truncated/looped pagination), or ambiguous
+  `/activity` data fails closed to `RED`. PR text, labels, and branch names are
+  never treated as supervision proof.
+- When a funds-path PR is behind its base branch, Autoland skips automatic
+  Coordinator `update-branch` (which would create a Coordinator-pushed head) and
+  posts a note asking the Builder (workstation via Broker) or Owner to update
+  the branch so supervised push proof is preserved.
 - Existing unattended signals remain active as additional `RED` triggers:
   unattended author bot (`agentops-autofix[bot]`, `qsl-ai-fixer[bot]`), branch
   prefix (`ai-fix/`, `autofix/`, `builder-autofix/`, `chore/weekly-cleanup-`),

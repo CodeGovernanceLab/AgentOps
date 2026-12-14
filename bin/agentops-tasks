@@ -85,14 +85,21 @@ def classify(me, item, comments, builder, coordinator):
     return f"reserved for {owner_agent} until {lease or '?'}", None
 
 
+def claim_bots_from_config(cfg: dict) -> tuple[str, ...]:
+    builder = al.norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN", "cgl-agent-builder"))
+    autofix = al.norm_login(cfg.get("AGENTOPS_AUTOFIX_LOGIN", "agentops-autofix"))
+    return tuple(dict.fromkeys(b for b in (builder, autofix) if b))
+
+
 def main(argv):
     cfg = al.load_config()
     me = cfg.get("AGENTOPS_AGENT", "")
     owners = cfg.get("AGENTOPS_OWNERS", "").split()
     builder = al.norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN", "cgl-agent-builder"))
+    claim_bots = claim_bots_from_config(cfg)
     coordinator = al.norm_login(cfg.get("AGENTOPS_COORDINATOR_LOGIN", "cgl-agent-coordinator"))
     if not me:
-        raise SystemExit("set AGENTOPS_AGENT (for example cursor@laptop) in the config")
+        raise SystemExit("set AGENTOPS_AGENT (for example antigravity@laptop) in the config")
 
     if argv[:1] == ["claim"]:
         if len(argv) < 3 or not argv[2].isdigit() or "/" not in argv[1]:
@@ -104,7 +111,7 @@ def main(argv):
         gh = al.GitHub(tok)
         comments = gh.pages(f"/repos/{repo}/issues/{n}/comments")
         item = gh.get(f"/repos/{repo}/issues/{n}") or {}
-        status, claim = classify(me, item, comments, builder, coordinator)
+        status, claim = classify(me, item, comments, claim_bots, coordinator)
         if status not in ("mine", "claimable"):
             raise SystemExit(f"{repo}#{n}: {status}")
         hours = min(max(float(argv[3]) if len(argv) > 3 else 4.0, 0.5), 24.0)
@@ -131,7 +138,7 @@ def main(argv):
         for item in items:
             repo = item["repository_url"].split("/repos/")[1]
             comments = gh.pages(f"/repos/{repo}/issues/{item['number']}/comments")
-            status, _ = classify(me, item, comments, builder, coordinator)
+            status, _ = classify(me, item, comments, claim_bots, coordinator)
             print(f"{status:<12} {repo}#{item['number']}  {item['title']}")
     return 0
 

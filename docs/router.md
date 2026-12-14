@@ -21,10 +21,12 @@ agentops-router Cron Trigger (`7,37 * * * *`)
 2. **Repository variables** (this repository): `AGENTOPS_OWNERS` (space
    separated accounts), `AGENTOPS_OWNER_LOGIN` (who is assigned on
    `needs-human`), `AGENTOPS_COORDINATOR_APP_ID`, `AGENTOPS_CI_APP_ID`,
-   `AGENTOPS_BUILDER_APP_ID` / `AGENTOPS_BUILDER_LOGIN` (Builder App bot login,
-   Broker-only for supervised workstation pushes),
-   `AGENTOPS_AUTOFIX_APP_ID` / `AGENTOPS_AUTOFIX_LOGIN` (dedicated
+   `AGENTOPS_BUILDER_LOGIN` (Builder App bot login; Builder App key stays
+   exclusively in `AgentOpsBroker`),
+   `AGENTOPS_AUTOFIX_APP_ID`, `AGENTOPS_AUTOFIX_LOGIN` (dedicated
    `agentops-autofix[bot]` App used exclusively by hosted `Builder autofix`),
+   `AGENTOPS_FIX_RUNNER` (required command for hosted `Builder autofix`, e.g.
+   `opencode run`),
    `AGENTOPS_AUTHORS` (space separated PR authors Autoland acts for;
    default: the Builder bot; add a user login to include PRs that agents opened
    under that account), `AGENTOPS_COORDINATOR_LOGIN` (forwarded to both Autoland

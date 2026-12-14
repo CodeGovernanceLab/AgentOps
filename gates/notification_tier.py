@@ -18,6 +18,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
+import urllib.parse
 from typing import Any
 
 TIER_GREEN = "GREEN"
@@ -136,6 +137,48 @@ DEFAULT_UNATTENDED_CLAIM_PREFIXES = (
 _CLAIM_MARK = "<!-- agentops-claim "
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 _PUSH_ACTIVITY_TYPES = frozenset({"push", "branch_creation", "force_push"})
+_NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
+
+
+def _extract_after_cursor(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    vals = urllib.parse.parse_qs(parsed.query).get("after") or []
+    return str(vals[0]).strip() if vals else ""
+
+
+def collect_cursor_pages(fetch_page_fn, first_url: str, *, max_pages: int = 10) -> list | None:
+    """Follow Link rel="next" cursor pagination and fail closed (None) unless completeness is confirmed.
+
+    Returns None on HTTP errors, non-list responses, repeated URLs/cursors, or
+    when a rel="next" link still remains after reaching ``max_pages``.
+    """
+    out: list = []
+    seen_urls: set[str] = set()
+    seen_cursors: set[str] = set()
+    next_url: str | None = first_url
+    pages = 0
+    while next_url:
+        if pages >= max_pages:
+            return None
+        if next_url in seen_urls:
+            return None
+        cursor = _extract_after_cursor(next_url)
+        if cursor and cursor in seen_cursors:
+            return None
+        seen_urls.add(next_url)
+        if cursor:
+            seen_cursors.add(cursor)
+        try:
+            status, data, link_header = fetch_page_fn(next_url)
+        except Exception:
+            return None
+        if status != 200 or not isinstance(data, list):
+            return None
+        out.extend(data)
+        pages += 1
+        m = _NEXT_LINK_RE.search(link_header or "")
+        next_url = m.group(1).strip() if m else None
+    return out
 
 DEPLOY_WORKFLOW_PATH_RE = re.compile(
     r"^\.github/workflows/[^/]*(?:deploy|release|publish|rollback|prod(?:uction)?)[^/]*\.ya?ml$",
@@ -277,18 +320,21 @@ def _is_supervised_push_actor(
     return False
 
 
-def _entry_is_later_or_ambiguous(entry: dict, ref_ts: dt.datetime | None, ref_id: int | None) -> bool:
-    ts = _parse_activity_ts(entry.get("timestamp"))
-    if ts is None or ref_ts is None:
-        return True
-    if ts > ref_ts:
-        return True
-    if ts == ref_ts:
-        eid = entry.get("id")
-        if not isinstance(eid, int) or ref_id is None:
-            return True
-        return eid >= ref_id
-    return False
+def _strict_int_id(raw: Any) -> int | None:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    return None
+
+
+def _valid_push_actor(entry: dict) -> tuple[str | None, str]:
+    actor = entry.get("actor")
+    if not isinstance(actor, dict):
+        return None, ""
+    login = str(actor.get("login") or "").strip()
+    atype = str(actor.get("type") or "").strip()
+    if not login or atype not in ("Bot", "User"):
+        return None, ""
+    return login, atype
 
 
 def _collect_head_push_entries(
@@ -311,48 +357,76 @@ def _collect_head_push_entries(
     return matches, ""
 
 
-def _resolve_single_push_actor(head_matches: list[dict], head_sha: str) -> tuple[str | None, str, str]:
-    resolved: set[tuple[str, str]] = set()
-    actor_login, actor_type = "", ""
+def _select_latest_head_push(
+    head_matches: list[dict], head_sha: str
+) -> tuple[dict | None, dt.datetime | None, int | None, str, str, str]:
+    """Select the latest confirmable push record for ``head_sha`` or fail closed."""
+    parsed_rows: list[tuple[dict, dt.datetime, int | None, str, str]] = []
     for item in head_matches:
-        actor = item.get("actor")
-        if not isinstance(actor, dict):
-            return None, "", f"ambiguous push actor metadata for head {head_sha[:7]}"
-        login = str(actor.get("login") or "").strip()
-        atype = str(actor.get("type") or "").strip()
-        if not login or atype not in ("Bot", "User"):
-            return None, "", f"ambiguous push actor identity for head {head_sha[:7]}"
-        resolved.add((login.lower(), atype))
-        actor_login, actor_type = login, atype
-    if len(resolved) != 1:
-        return None, "", f"conflicting push actors recorded for head {head_sha[:7]}"
-    return actor_login, actor_type, ""
+        ts = _parse_activity_ts(item.get("timestamp"))
+        if ts is None:
+            return None, None, None, "", "", f"ambiguous push timestamp for head {head_sha[:7]}"
+        login, atype = _valid_push_actor(item)
+        if login is None:
+            return None, None, None, "", "", f"ambiguous push actor identity for head {head_sha[:7]}"
+        parsed_rows.append((item, ts, _strict_int_id(item.get("id")), login, atype))
+
+    max_ts = max(row[1] for row in parsed_rows)
+    top = [row for row in parsed_rows if row[1] == max_ts]
+    if len(top) == 1:
+        item, ts, eid, login, atype = top[0]
+        return item, ts, eid, login, atype, ""
+
+    # Same-second repeated pushes of the same SHA require distinct integer IDs to confirm latest order.
+    ids = [row[2] for row in top]
+    if any(eid is None for eid in ids) or len(set(ids)) != len(ids):
+        return None, None, None, "", "", f"ambiguous same-second push ordering for head {head_sha[:7]}"
+    item, ts, eid, login, atype = max(top, key=lambda row: row[2])
+    return item, ts, eid, login, atype, ""
 
 
-def _find_later_unattended_push(
+def _classify_later_push_risk(
     push_activity: list[dict],
-    head_matches: list[dict],
+    latest_head: dict,
+    head_ts: dt.datetime,
+    head_id: int | None,
     *,
     expected_ref: str,
     commit_set: set[str],
     unattended_keys: set[str],
-) -> str | None:
-    ref_ts = min((t for m in head_matches if (t := _parse_activity_ts(m.get("timestamp"))) is not None), default=None)
-    head_ids = [m.get("id") for m in head_matches if isinstance(m.get("id"), int)]
-    ref_id = min(head_ids) if head_ids else None
+) -> tuple[str | None, str | None]:
+    """Return (failure_reason, actor_login) if any later or unorderable push threatens supervision."""
     for item in push_activity:
-        if not isinstance(item, dict):
+        if item is latest_head:
             continue
+        if not isinstance(item, dict):
+            return "ambiguous GitHub push activity entry", None
         if str(item.get("activity_type") or "").strip().lower() not in _PUSH_ACTIVITY_TYPES:
             continue
         ref = str(item.get("ref") or "").strip()
         after = str(item.get("after") or "").strip().lower()
+        if not ref and commit_set and after in commit_set:
+            return f"ambiguous push activity ref for commit {after[:7]}", None
         if ref != expected_ref and not (commit_set and after in commit_set):
             continue
-        alogin = str((item.get("actor") or {}).get("login") or "").strip()
-        if alogin and _norm_login_key(alogin) in unattended_keys and _entry_is_later_or_ambiguous(item, ref_ts, ref_id):
-            return alogin
-    return None
+        item_ts = _parse_activity_ts(item.get("timestamp"))
+        if item_ts is None:
+            return "ambiguous push timestamp; cannot confirm push ordering", None
+        if item_ts < head_ts:
+            continue
+        if item_ts == head_ts:
+            item_id = _strict_int_id(item.get("id"))
+            if item_id is None or head_id is None or item_id == head_id:
+                return "ambiguous same-second push ordering on PR branch", None
+            if item_id < head_id:
+                continue
+        # Strictly later push (item_ts > head_ts, or same-second with item_id > head_id).
+        alogin, _ = _valid_push_actor(item)
+        if alogin is None:
+            return "ambiguous actor on later push to PR branch", None
+        if _norm_login_key(alogin) in unattended_keys:
+            return f"unattended push by `{alogin}` occurred after supervised push", alogin
+    return None, None
 
 
 def verify_supervised_push_proof(
@@ -378,8 +452,8 @@ def verify_supervised_push_proof(
     head_matches, err = _collect_head_push_entries(push_activity, expected_ref, head_sha)
     if head_matches is None:
         return False, err, None
-    actor_login, actor_type, err = _resolve_single_push_actor(head_matches, head_sha)
-    if actor_login is None:
+    latest_head, head_ts, head_id, actor_login, actor_type, err = _select_latest_head_push(head_matches, head_sha)
+    if latest_head is None or head_ts is None:
         return False, err, None
 
     unattended_keys = _unattended_author_keys(pol, autofix_login)
@@ -394,11 +468,12 @@ def verify_supervised_push_proof(
         return False, f"head {head_sha[:7]} push actor `{actor_login}` is not Builder App or Owner", actor_login
 
     commit_set = {s for raw in (pr_commit_shas or ()) if _SHA40_RE.fullmatch(s := str(raw).strip().lower())}
-    later_actor = _find_later_unattended_push(
-        push_activity, head_matches, expected_ref=expected_ref, commit_set=commit_set, unattended_keys=unattended_keys
+    later_err, later_actor = _classify_later_push_risk(
+        push_activity, latest_head, head_ts, head_id,
+        expected_ref=expected_ref, commit_set=commit_set, unattended_keys=unattended_keys,
     )
-    if later_actor:
-        return False, f"unattended push by `{later_actor}` occurred on or after supervised push `{head_sha[:7]}`", later_actor
+    if later_err:
+        return False, later_err, later_actor
     return True, f"verified supervised push by `{actor_login}` for `{head_sha[:7]}`", actor_login
 
 

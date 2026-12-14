@@ -56,6 +56,7 @@ from gates.notification_tier import (
     TIER_RED,
     WORKFLOW_PATH_RE,
     classify_pr_tier,
+    collect_cursor_pages,
 )
 
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
@@ -595,7 +596,7 @@ def token_for(owner: str) -> str:
     return out
 
 
-def gh_call(token: str, method: str, path: str, body=None):
+def gh_call_with_link(token: str, method: str, path: str, body=None):
     url = path if path.startswith("http") else f"{API}{path}"
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {
@@ -608,8 +609,14 @@ def gh_call(token: str, method: str, path: str, body=None):
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     with urllib.request.urlopen(req, timeout=30) as resp:
+        link = resp.headers.get("Link") or "" if resp.headers else ""
         raw = resp.read().decode("utf-8")
-        return resp.status, (json.loads(raw) if raw else None)
+        return resp.status, (json.loads(raw) if raw else None), link
+
+
+def gh_call(token: str, method: str, path: str, body=None):
+    status, data, _ = gh_call_with_link(token, method, path, body)
+    return status, data
 
 
 def gh_file_text(token: str, repo: str, path: str, ref: str) -> str | None:
@@ -745,18 +752,16 @@ def collect_auto_approved(
     return items
 
 
-def _fetch_pr_push_activity(token: str, item: dict) -> list[dict] | None:
+def _fetch_pr_push_activity(token: str, item: dict, *, max_pages: int = 10) -> list[dict] | None:
     head_ref = str(((item.get("_pr") or {}).get("head") or {}).get("ref") or "").strip()
     if not head_ref:
         return None
-    try:
-        _, act_data = gh_call(
-            token, "GET",
-            f"/repos/{item['repo']}/activity?ref={urllib.parse.quote(head_ref, safe='')}&per_page=100",
-        )
-        return act_data if isinstance(act_data, list) else None
-    except urllib.error.HTTPError:
-        return None
+    first_url = f"/repos/{item['repo']}/activity?ref={urllib.parse.quote(head_ref, safe='')}&per_page=100"
+    return collect_cursor_pages(
+        lambda url: gh_call_with_link(token, "GET", url),
+        first_url,
+        max_pages=max_pages,
+    )
 
 
 def main() -> int:

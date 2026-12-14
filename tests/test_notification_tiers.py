@@ -24,6 +24,7 @@ from gates.notification_tier import (
     analyze_codeowners_change,
     analyze_policy_json_change,
     classify_pr_tier,
+    collect_cursor_pages,
     detect_unattended_agent,
     is_trusted_action,
     is_workflow_version_bump_patch,
@@ -1159,6 +1160,152 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
         self.assertIn("merged", res)
         self.assertIn("(YELLOW)", res)
         self.assertEqual(vendor_b_calls, ["deepseek"])
+
+    def test_cursor_pagination_complete_vs_fail_closed_cap_and_repeat(self):
+        # 1) Complete 2-page cursor traversal returns combined entries.
+        def fetch_ok(url: str):
+            if "after=c2" in url:
+                return 200, [{"id": 2}], ""
+            return 200, [{"id": 1}], '<https://api.github.com/repos/acme/app/activity?ref=main&after=c2>; rel="next"'
+
+        self.assertEqual(collect_cursor_pages(fetch_ok, "/repos/acme/app/activity?ref=main", max_pages=5), [{"id": 1}, {"id": 2}])
+
+        # 2) Hitting max_pages with rel="next" still present MUST fail closed (None -> RED).
+        def fetch_truncated(url: str):
+            idx = 1 if "after=" not in url else int(url.split("after=c")[1])
+            return 200, [{"id": idx}], f'<https://api.github.com/repos/acme/app/activity?ref=main&after=c{idx + 1}>; rel="next"'
+
+        self.assertIsNone(collect_cursor_pages(fetch_truncated, "/repos/acme/app/activity?ref=main", max_pages=2))
+
+        # 3) Repeated cursor MUST fail closed (None -> RED).
+        def fetch_loop(url: str):
+            if "after=c2" in url:
+                return 200, [{"id": 2}], '<https://api.github.com/repos/acme/app/activity?ref=main&after=c2>; rel="next"'
+            return 200, [{"id": 1}], '<https://api.github.com/repos/acme/app/activity?ref=main&after=c2>; rel="next"'
+
+        self.assertIsNone(collect_cursor_pages(fetch_loop, "/repos/acme/app/activity?ref=main", max_pages=5))
+
+        # 4) Coordinator with truncated cursor pagination classifies funds-path PR as RED.
+        ib_file = make_file("src/interactive_brokers_platform/application/rebalance.py", "@@ -1,1 +1,1 @@\n-a = 1\n+a = 2\n")
+        fake_trunc = FakeRefGitHub(self._base_routes(
+            pr_files=[ib_file],
+            comments=[self._codex_comment()],
+            pr_over={"head": {"sha": SHA, "ref": "feat/ib-pag", "repo": {"full_name": REPO}}},
+        ))
+        fake_trunc.cursor_pages = lambda path, max_pages=10: None  # simulates truncated/looped pagination
+        res_trunc = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss", "AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot]"},
+            token_fn=lambda *_: "t", client=lambda _: fake_trunc, out=lambda *_: None,
+        ).evaluate(REPO, 1)
+        self.assertIn("needs human (RED)", res_trunc)
+        self.assertIn("lacks supervision proof", res_trunc)
+
+    def test_ambiguous_activity_timestamps_and_missing_later_actor_fail_closed(self):
+        ib_file = make_file("src/interactive_brokers_platform/application/rebalance.py", "@@ -1,1 +1,1 @@\n-a = 1\n+a = 2\n")
+        pr_obj = {"changed_files": 1, "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"}, "head": {"sha": SHA, "ref": "feat/ib-ambig"}, "labels": []}
+        ref = "refs/heads/feat/ib-ambig"
+        builder = {"login": "cgl-agent-builder[bot]", "type": "Bot"}
+        cases = [
+            ("head-missing-timestamp", [
+                {"id": 100, "activity_type": "push", "ref": ref, "after": SHA, "actor": builder},
+            ]),
+            ("head-naive-timestamp", [
+                {"id": 100, "activity_type": "push", "ref": ref, "after": SHA, "timestamp": "2026-12-14T10:00:00", "actor": builder},
+            ]),
+            ("later-push-missing-actor", [
+                {"id": 100, "activity_type": "branch_creation", "ref": ref, "after": SHA, "timestamp": "2026-12-14T10:00:00Z", "actor": builder},
+                {"id": 101, "activity_type": "push", "ref": ref, "after": SHA2, "timestamp": "2026-12-14T10:05:00Z", "actor": None},
+            ]),
+            ("other-branch-push-missing-timestamp", [
+                {"id": 100, "activity_type": "branch_creation", "ref": ref, "after": SHA, "timestamp": "2026-12-14T10:00:00Z", "actor": builder},
+                {"id": 101, "activity_type": "push", "ref": ref, "after": SHA2, "actor": builder},
+            ]),
+        ]
+        for label, act in cases:
+            with self.subTest(case=label):
+                res = classify_pr_tier(repo=REPO, pr=pr_obj, pr_files=[ib_file], pol={}, push_activity=act, owner_login="boss")
+                self.assertEqual(res["tier"], TIER_RED, res)
+                self.assertFalse(res["supervision_proof"]["verified"])
+
+    def test_repeated_sha_force_push_rebase_and_same_second_push_ordering(self):
+        ib_file = make_file("src/interactive_brokers_platform/application/rebalance.py", "@@ -1,1 +1,1 @@\n-a = 1\n+a = 2\n")
+        pr_obj = {"changed_files": 1, "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"}, "head": {"sha": SHA, "ref": "feat/ib-order"}, "labels": []}
+        ref = "refs/heads/feat/ib-order"
+        builder = {"login": "cgl-agent-builder[bot]", "type": "Bot"}
+        autofix = {"login": "agentops-autofix[bot]", "type": "Bot"}
+        owner = {"login": "boss", "type": "User"}
+
+        # 1) Force-push restoring earlier SHA after autofix push -> latest confirmable head push is Builder @ 10:10 -> GREEN.
+        force_push_restore = [
+            {"id": 100, "activity_type": "branch_creation", "ref": ref, "after": SHA, "timestamp": "2026-12-14T10:00:00Z", "actor": builder},
+            {"id": 101, "activity_type": "push", "ref": ref, "after": SHA2, "timestamp": "2026-12-14T10:05:00Z", "actor": autofix},
+            {"id": 102, "activity_type": "force_push", "ref": ref, "after": SHA, "timestamp": "2026-12-14T10:10:00Z", "actor": builder},
+        ]
+        res_fp_ok = classify_pr_tier(repo=REPO, pr=pr_obj, pr_files=[ib_file], pol={}, push_activity=force_push_restore, owner_login="boss")
+        self.assertEqual(res_fp_ok["tier"], TIER_GREEN, res_fp_ok)
+
+        # 2) Repeated SHA where latest force-push is Autofix -> RED.
+        force_push_af = [
+            {"id": 100, "activity_type": "branch_creation", "ref": ref, "after": SHA, "timestamp": "2026-12-14T10:00:00Z", "actor": builder},
+            {"id": 101, "activity_type": "force_push", "ref": ref, "after": SHA, "timestamp": "2026-12-14T10:05:00Z", "actor": autofix},
+        ]
+        res_fp_af = classify_pr_tier(repo=REPO, pr=pr_obj, pr_files=[ib_file], pol={}, push_activity=force_push_af, owner_login="boss")
+        self.assertEqual(res_fp_af["tier"], TIER_RED, res_fp_af)
+
+        # 3) Owner rebase (force_push of new SHA) supersedes earlier autofix push -> GREEN.
+        owner_rebase = [
+            {"id": 200, "activity_type": "branch_creation", "ref": ref, "after": "c" * 40, "timestamp": "2026-12-14T10:00:00Z", "actor": builder},
+            {"id": 201, "activity_type": "push", "ref": ref, "after": SHA2, "timestamp": "2026-12-14T10:05:00Z", "actor": autofix},
+            {"id": 202, "activity_type": "force_push", "ref": ref, "after": SHA, "timestamp": "2026-12-14T10:10:00Z", "actor": owner},
+        ]
+        res_rebase = classify_pr_tier(repo=REPO, pr=pr_obj, pr_files=[ib_file], pol={}, push_activity=owner_rebase, owner_login="boss")
+        self.assertEqual(res_rebase["tier"], TIER_GREEN, res_rebase)
+
+        # 4) Same-second pushes: Autofix higher ID after Builder -> RED; Builder higher ID after Autofix -> GREEN; missing ID -> RED.
+        same_sec_af_later = [
+            {"id": 300, "activity_type": "push", "ref": ref, "after": SHA, "timestamp": "2026-12-14T10:00:00Z", "actor": builder},
+            {"id": 301, "activity_type": "push", "ref": ref, "after": SHA2, "timestamp": "2026-12-14T10:00:00Z", "actor": autofix},
+        ]
+        self.assertEqual(classify_pr_tier(repo=REPO, pr=pr_obj, pr_files=[ib_file], pol={}, push_activity=same_sec_af_later, owner_login="boss")["tier"], TIER_RED)
+
+        same_sec_builder_later = [
+            {"id": 300, "activity_type": "push", "ref": ref, "after": SHA2, "timestamp": "2026-12-14T10:00:00Z", "actor": autofix},
+            {"id": 301, "activity_type": "force_push", "ref": ref, "after": SHA, "timestamp": "2026-12-14T10:00:00Z", "actor": builder},
+        ]
+        self.assertEqual(classify_pr_tier(repo=REPO, pr=pr_obj, pr_files=[ib_file], pol={}, push_activity=same_sec_builder_later, owner_login="boss")["tier"], TIER_GREEN)
+
+        same_sec_missing_id = [
+            {"activity_type": "push", "ref": ref, "after": SHA, "timestamp": "2026-12-14T10:00:00Z", "actor": builder},
+            {"activity_type": "push", "ref": ref, "after": SHA2, "timestamp": "2026-12-14T10:00:00Z", "actor": autofix},
+        ]
+        self.assertEqual(classify_pr_tier(repo=REPO, pr=pr_obj, pr_files=[ib_file], pol={}, push_activity=same_sec_missing_id, owner_login="boss")["tier"], TIER_RED)
+
+    def test_behind_funds_path_pr_skips_auto_update_branch_and_posts_note(self):
+        ib_file = make_file("src/interactive_brokers_platform/application/rebalance.py", "@@ -1,1 +1,1 @@\n-round_step = 1\n+round_step = 2\n")
+        fake = FakeRefGitHub(self._base_routes(
+            pr_files=[ib_file],
+            comments=[self._codex_comment()],
+            pr_over={
+                "mergeable_state": "behind",
+                "head": {"sha": SHA, "ref": "feat/ib-behind", "repo": {"full_name": REPO}},
+            },
+        ))
+        coord = al.Coordinator(
+            {
+                "AGENTOPS_OWNERS": "acme",
+                "AGENTOPS_OWNER_LOGIN": "boss",
+                "AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot]",
+            },
+            token_fn=lambda *_: "t",
+            client=lambda _: fake,
+            out=lambda *_: None,
+        )
+        res = coord.evaluate(REPO, 1)
+        self.assertIn("skipped automatic branch update", res)
+        self.assertFalse(any(w[0] == "PUT" and w[1].endswith("/update-branch") for w in fake.writes))
+        self.assertFalse(any(w[0] == "POST" and w[1].endswith("/labels") and "agent:needs-fix" in (w[2] or {}).get("labels", []) for w in fake.writes))
+        notes = [w[2]["body"] for w in fake.writes if w[0] == "POST" and w[1].endswith("/comments")]
+        self.assertTrue(any("skipped automatic update-branch" in body and "Builder" in body and "Owner" in body for body in notes), notes)
 
 
 if __name__ == "__main__":
