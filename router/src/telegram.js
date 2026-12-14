@@ -271,6 +271,20 @@ export function parseDigestItems(text) {
   return items;
 }
 
+function completedDigestIndices(text, items) {
+  const done = new Set();
+  const raw = String(text || "");
+  for (const item of items || []) {
+    const ref = `${item.repo}#${item.pr}`;
+    const escaped = ref.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const statusRe = new RegExp(`(?:✅\\s*(?:已批准|Approved)|⏸\\s*(?:已暂缓|Placed)|❌\\s*(?:已关闭|Closed)|⚠️\\s*\\[${item.idx}\\])\\s*${escaped}\\b`, "i");
+    if (statusRe.test(raw)) {
+      done.add(item.idx);
+    }
+  }
+  return done;
+}
+
 async function buildDigestKeyboard(items, secret, locale, nowSec, doneIndices = new Set()) {
   const rows = [];
   const exp = nowSec + INITIAL_TTL_SEC;
@@ -610,10 +624,12 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
     return new Response("ok\n", { status: 200 });
   }
 
-  // Cancel confirmation -> restore initial card and buttons.
+  const doneBefore = isDigestCb ? completedDigestIndices(baseText, digestItems) : new Set();
+
+  // Cancel confirmation -> restore initial card and buttons (keeping completed items excluded).
   if (verified.op === "x") {
     const kb = isDigestCb
-      ? await buildDigestKeyboard(digestItems, secret, locale, nowSec)
+      ? await buildDigestKeyboard(digestItems, secret, locale, nowSec, doneBefore)
       : await buildInitialKeyboard(
         { isPr: true, meta: { repo, pr, head_sha: headRef }, url, canApprove: target.canApprove, locale },
         secret,
@@ -636,11 +652,16 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
     await answer(`GitHub API error (${live.status})`, true);
     return new Response("ok\n", { status: 200 });
   }
-  const nextDigestKb = async (excludeIdx) =>
-    isDigestCb ? buildDigestKeyboard(digestItems, secret, locale, nowSec, new Set([excludeIdx])) : { inline_keyboard: [] };
+  const nextDigestKb = async (excludeIdx) => {
+    if (!isDigestCb) return { inline_keyboard: [] };
+    const nextDone = new Set(doneBefore);
+    nextDone.add(excludeIdx);
+    return buildDigestKeyboard(digestItems, secret, locale, nowSec, nextDone);
+  };
 
   if (live.data.state !== "open") {
-    await edit(`${baseText}\n\n${t.errNotOpen(live.data.state)}`, await nextDigestKb(digestIdx));
+    const note = isDigestCb ? `⚠️ [${digestIdx}] ${ref}: ${t.errNotOpen(live.data.state)}` : t.errNotOpen(live.data.state);
+    await edit(`${baseText}\n\n${note}`, await nextDigestKb(digestIdx));
     await answer(t.errNotOpen(live.data.state), true);
     return new Response("ok\n", { status: 200 });
   }
@@ -648,7 +669,8 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
   const matchesHead = headRef.length === 40 ? liveHead === headRef.toLowerCase() : liveHead.startsWith(headRef.toLowerCase());
   if (!matchesHead) {
     const errText = t.errHeadChanged(liveHead.slice(0, 7) || "unknown");
-    await edit(`${baseText}\n\n⚠️ ${errText}`, await nextDigestKb(digestIdx));
+    const note = isDigestCb ? `⚠️ [${digestIdx}] ${ref}: ${errText}` : `⚠️ ${errText}`;
+    await edit(`${baseText}\n\n${note}`, await nextDigestKb(digestIdx));
     await answer(errText, true);
     return new Response("ok\n", { status: 200 });
   }

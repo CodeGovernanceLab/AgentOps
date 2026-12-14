@@ -142,6 +142,31 @@ class DigestTests(unittest.TestCase):
         self.assertTrue(row[1]["callback_data"].startswith("d1:h:1:"))
         self.assertLessEqual(len(row[0]["callback_data"]), 64)
 
+    def test_oversized_digest_chunks_without_orphaning_button_targets(self):
+        many = [
+            {
+                "repo": f"Org/VeryLongRepositoryName{i:02d}",
+                "number": 100 + i,
+                "title": f"Governance config update #{i}",
+                "url": f"https://github.com/Org/VeryLongRepositoryName{i:02d}/pull/{100 + i}",
+                "head_sha": f"{i:040x}",
+                "reason": "changes governance code/path `.github/governance/rules.json` requiring non-urgent owner review",
+                "can_approve": True,
+            }
+            for i in range(1, 31)
+        ]
+        msgs = digest.build_daily_red_digest_messages(many, secret="sec-test", locale="en", now_sec=1_700_000_000)
+        self.assertGreater(len(msgs), 1, "30-item digest must split across multiple messages")
+        total_rows = 0
+        for text, markup in msgs:
+            self.assertLessEqual(len(text), 3900)
+            rows = markup["inline_keyboard"]
+            total_rows += len(rows)
+            for idx, row in enumerate(rows, 1):
+                self.assertIn(f"[{idx}] ", text)
+                self.assertTrue(row[0]["callback_data"].startswith(f"d1:a:{idx}:"))
+        self.assertEqual(total_rows, 30)
+
 
 if __name__ == "__main__":
     unittest.main()

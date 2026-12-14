@@ -745,4 +745,12 @@ test("non-urgent RED (urgency: daily_digest) suppresses immediate Telegram push;
   assert.match(holdEdit.text, /已暂缓 o\/r#20/);
   assert.equal(holdEdit.reply_markup.inline_keyboard.length, 1);
   assert.match(holdEdit.reply_markup.inline_keyboard[0][0].callback_data, /^d1:a:1:/);
+
+  // Subsequent Cancel on item [1] MUST keep item [2] excluded (cumulative completed set preserved).
+  tgCalls.length = 0;
+  const cbCancel1 = await signDigestCallback(secret, "x", 1, "o/r", 10, head1, nowSec + 3600);
+  await handleTelegramWebhook(makeCb(cbCancel1, holdEdit.text), env, fakeFetch, nowSec + 20);
+  const cancelEdit = tgCalls.find(([m]) => m === "editMessageText")[1];
+  assert.equal(cancelEdit.reply_markup.inline_keyboard.length, 1);
+  assert.match(cancelEdit.reply_markup.inline_keyboard[0][0].callback_data, /^d1:a:1:/);
 });
