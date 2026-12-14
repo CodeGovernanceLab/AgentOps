@@ -6,10 +6,13 @@
 import {
   buildDecisionCardPayload,
   buildInitialKeyboard,
+  evaluatePatExpiries,
+  formatPatExpiryReminder,
   formatWorkflowAlert,
   handleTelegramWebhook,
   normalizeBotLogin,
   resolveLocale,
+  resolveOwnerPat,
   signCallback,
   verifyCallback,
 } from "./telegram.js";
@@ -313,9 +316,12 @@ const DEFAULT_COORDINATOR_LOGIN = "cgl-agent-coordinator[bot]";
 export {
   buildDecisionCardPayload,
   buildInitialKeyboard,
+  evaluatePatExpiries,
+  formatPatExpiryReminder,
   handleTelegramWebhook,
   normalizeBotLogin,
   resolveLocale,
+  resolveOwnerPat,
   signCallback,
   verifyCallback,
 };
@@ -452,6 +458,19 @@ export default {
       }
     }
     if (runReconcile) {
+      const scheduledMs = Number.isFinite(controller?.scheduledTime) ? controller.scheduledTime : Date.now();
+      const scheduledDate = new Date(scheduledMs);
+      if (scheduledDate.getUTCHours() === 9 && scheduledDate.getUTCMinutes() < 30 && env.OWNER_APPROVAL_PAT_EXPIRIES) {
+        const patAlerts = evaluatePatExpiries(env.OWNER_APPROVAL_PAT_EXPIRIES, scheduledMs);
+        const reminderText = formatPatExpiryReminder(patAlerts, env.TELEGRAM_LOCALE);
+        if (reminderText) {
+          try {
+            await sendTelegramAlert(env, reminderText);
+          } catch (alertErr) {
+            console.error("pat expiry reminder failed:", String(alertErr));
+          }
+        }
+      }
       try {
         await checkAutolandWatchdog(env);
       } catch (err) {

@@ -8,7 +8,10 @@ import worker, {
   autofixTargets,
   buildDecisionCardPayload,
   buildInitialKeyboard,
+  evaluatePatExpiries,
+  formatPatExpiryReminder,
   handleTelegramWebhook,
+  resolveOwnerPat,
   shouldAlertWorkflowRun,
   signCallback,
   telegramAlert,
@@ -618,13 +621,13 @@ test("Telegram two-step approval: enforces secret, owner ID, HMAC, TTL, and head
   assert.equal(ghCalls.length, 1, "only GET pull request runs; no label added on stale head");
   assert.match(tgCalls.find(([m]) => m === "editMessageText")[1].text, /PR 有新提交/);
 
-  // Step 2 succeeds when head_sha matches: adds owner-approved and removes needs-human.
+  // Step 2 succeeds when head_sha matches: ONLY adds owner-approved, never merges or removes labels.
   liveHead = headSha;
   tgCalls.length = 0;
   ghCalls.length = 0;
   await handleTelegramWebhook(makeCbReq(confirmData, { text: edit1.text }), env, fakeFetch, nowSec + 10);
+  assert.equal(ghCalls.length, 2, "must only GET PR and POST owner-approved label (no DELETE, no merge)");
   assert.deepEqual(ghCalls[1], ["POST", "/repos/o/r/issues/42/labels", { labels: ["owner-approved"] }]);
-  assert.deepEqual(ghCalls[2], ["DELETE", "/repos/o/r/issues/42/labels/needs-human", null]);
   assert.match(tgCalls.find(([m]) => m === "editMessageText")[1].text, /已批准 o\/r#42/);
 
   // Hold acts in one step.
@@ -672,4 +675,30 @@ test("non-urgent RED (urgency: daily_digest) suppresses immediate Telegram push;
   };
   const card = buildDecisionCardPayload(urgentPayload, "cgl-agent-coordinator", "zh", true);
   assert.ok(card && card.tier === "RED" && card.meta?.urgency === "immediate");
+});
+
+test("B5 PAT expiry reminder triggers within 7 days and prefers per-org OWNER_APPROVAL_PAT_<ORG>", () => {
+  const nowMs = Date.parse("2027-03-08T09:07:00Z");
+  const raw = JSON.stringify({
+    CodeGovernanceLab: "2027-03-15",
+    QuantStrategyLab: "2027-03-16",
+    Pigbibi: "2027-03-07",
+  });
+  const alerts = evaluatePatExpiries(raw, nowMs, 7);
+  assert.deepEqual(alerts.map((a) => a.org), ["Pigbibi", "CodeGovernanceLab"]);
+  assert.equal(alerts[0].expired, true);
+  assert.equal(alerts[1].daysLeft, 7);
+  const zhText = formatPatExpiryReminder(alerts, "zh");
+  assert.match(zhText, /OWNER_APPROVAL_PAT_CODEGOVERNANCELAB/);
+  assert.match(zhText, /已过期/);
+  assert.doesNotMatch(zhText, /QuantStrategyLab/);
+
+  const pat = resolveOwnerPat(
+    {
+      OWNER_APPROVAL_PAT_CODEGOVERNANCELAB: "direct-cgl",
+      OWNER_APPROVAL_PATS: JSON.stringify({ CodeGovernanceLab: "map-cgl" }),
+    },
+    "CodeGovernanceLab/AgentOps",
+  );
+  assert.equal(pat, "direct-cgl");
 });
