@@ -391,6 +391,11 @@ async function tgApi(fetchImpl, token, method, body) {
 
 export function resolveOwnerPat(env, repo) {
   const owner = String(repo || "").split("/")[0].trim().toLowerCase();
+  if (owner) {
+    const envKey = `OWNER_APPROVAL_PAT_${owner.replace(/[^a-z0-9]/g, "_").toUpperCase()}`;
+    const direct = String(env?.[envKey] || "").trim();
+    if (direct) return direct;
+  }
   const rawMap = String(env?.OWNER_APPROVAL_PATS || "").trim();
   if (owner && rawMap) {
     try {
@@ -403,15 +408,67 @@ export function resolveOwnerPat(env, repo) {
         }
       }
     } catch {
-      // Ignore malformed JSON map and fall through to per-owner / default PAT.
+      console.error(`OWNER_APPROVAL_PATS JSON parse failed while resolving org=${owner}`);
     }
   }
-  if (owner) {
-    const envKey = `OWNER_APPROVAL_PAT_${owner.replace(/[^a-z0-9]/g, "_").toUpperCase()}`;
-    const direct = String(env?.[envKey] || "").trim();
-    if (direct) return direct;
-  }
   return String(env?.OWNER_APPROVAL_PAT || "").trim();
+}
+
+const PAT_EXPIRY_WARN_DAYS = 7;
+
+export function evaluatePatExpiries(rawExpiries, nowMs = Date.now(), warnDays = PAT_EXPIRY_WARN_DAYS) {
+  const raw = String(rawExpiries || "").trim();
+  if (!raw) return [];
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [{ org: "OWNER_APPROVAL_PAT_EXPIRIES", expiresAt: "invalid-json", daysLeft: -1, expired: true }];
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
+  const alerts = [];
+  for (const [org, dateStr] of Object.entries(parsed)) {
+    const cleanOrg = String(org || "").trim();
+    const cleanDate = String(dateStr || "").trim();
+    if (!cleanOrg || !cleanDate) continue;
+    const iso = /^\d{4}-\d{2}-\d{2}$/.test(cleanDate) ? `${cleanDate}T00:00:00Z` : cleanDate;
+    const expMs = Date.parse(iso);
+    if (!Number.isFinite(expMs)) {
+      alerts.push({ org: cleanOrg, expiresAt: cleanDate, daysLeft: -1, expired: true });
+      continue;
+    }
+    const daysLeft = Math.ceil((expMs - nowMs) / (24 * 3600 * 1000));
+    if (daysLeft <= warnDays) {
+      alerts.push({ org: cleanOrg, expiresAt: cleanDate.slice(0, 10), daysLeft, expired: daysLeft <= 0 });
+    }
+  }
+  alerts.sort((a, b) => a.daysLeft - b.daysLeft || a.org.localeCompare(b.org));
+  return alerts;
+}
+
+export function formatPatExpiryReminder(alerts, localeRaw = "en") {
+  if (!Array.isArray(alerts) || !alerts.length) return "";
+  const zh = resolveLocale(localeRaw) === "zh";
+  const header = zh
+    ? "🔑 [提醒] Telegram 一键审批 PAT 即将到期"
+    : "🔑 [Reminder] Telegram owner-approval PAT expiring soon";
+  const lines = [header, ""];
+  for (const item of alerts) {
+    if (zh) {
+      lines.push(
+        item.expired
+          ? `- ${item.org}: 已过期或日期无效（${item.expiresAt}），请立即在 GitHub 续签并用 wrangler secret put 更新`
+          : `- ${item.org}: 剩余 ${item.daysLeft} 天到期（${item.expiresAt}），请提前续签并用 wrangler secret put OWNER_APPROVAL_PAT_${item.org.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()} 更新`,
+      );
+    } else {
+      lines.push(
+        item.expired
+          ? `- ${item.org}: EXPIRED/invalid (${item.expiresAt}); rotate fine-grained PAT and run wrangler secret put`
+          : `- ${item.org}: expires in ${item.daysLeft} day(s) (${item.expiresAt}); rotate and run wrangler secret put OWNER_APPROVAL_PAT_${item.org.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`,
+      );
+    }
+  }
+  return lines.join("\n");
 }
 
 async function ghPat(fetchImpl, method, path, pat, body) {
@@ -541,12 +598,15 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
   // Execute action (h = immediate hold; A = confirmed approve; C = confirmed close).
   const pat = resolveOwnerPat(env, repo);
   if (!pat) {
-    await answer(t.errNoPat, true);
+    const ownerKey = String(repo || "").split("/")[0].replace(/[^A-Za-z0-9]/g, "_").toUpperCase();
+    console.error(`telegram approve missing PAT for org=${ownerKey || "UNKNOWN"}`);
+    await answer(`${t.errNoPat} (OWNER_APPROVAL_PAT_${ownerKey || "ORG"})`, true);
     return new Response("ok\n", { status: 200 });
   }
 
   const live = await ghPat(fetchImpl, "GET", `/repos/${repo}/pulls/${pr}`, pat);
   if (!live.ok || !live.data) {
+    console.error(`telegram approve GET PR failed repo=${repo}#${pr} status=${live.status}`);
     await answer(`GitHub API error (${live.status})`, true);
     return new Response("ok\n", { status: 200 });
   }
@@ -564,10 +624,10 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
     return new Response("ok\n", { status: 200 });
   }
 
-  const existingLabels = new Set((live.data.labels || []).map((lb) => lb.name));
   if (verified.op === "h") {
     const res = await ghPat(fetchImpl, "POST", `/repos/${repo}/issues/${pr}/labels`, pat, { labels: ["do-not-merge/hold"] });
     if (!res.ok) {
+      console.error(`telegram hold POST label failed repo=${repo}#${pr} status=${res.status}`);
       await answer(`GitHub API error (${res.status})`, true);
       return new Response("ok\n", { status: 200 });
     }
@@ -576,17 +636,13 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
     return new Response("ok\n", { status: 200 });
   }
 
+  // Approve ONLY adds `owner-approved` and NEVER merges or removes labels.
   if (verified.op === "A") {
-    if (existingLabels.has("owner-approved")) {
-      await ghPat(fetchImpl, "DELETE", `/repos/${repo}/issues/${pr}/labels/owner-approved`, pat);
-    }
     const addRes = await ghPat(fetchImpl, "POST", `/repos/${repo}/issues/${pr}/labels`, pat, { labels: ["owner-approved"] });
     if (!addRes.ok) {
+      console.error(`telegram approve POST label failed repo=${repo}#${pr} status=${addRes.status}`);
       await answer(`GitHub API error (${addRes.status})`, true);
       return new Response("ok\n", { status: 200 });
-    }
-    if (existingLabels.has("needs-human")) {
-      await ghPat(fetchImpl, "DELETE", `/repos/${repo}/issues/${pr}/labels/needs-human`, pat);
     }
     await edit(`${baseText}\n\n${t.doneApproved(ref, shortSha)}`, { inline_keyboard: [] });
     await answer(t.toastDone);
