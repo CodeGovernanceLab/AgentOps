@@ -124,7 +124,7 @@ class NotificationTierClassifierTests(unittest.TestCase):
         supervised_pr = {
             "changed_files": 1,
             "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
-            "head": {"ref": "feat/ib-rebalance-rounding"},
+            "head": {"ref": "feat/ib-rebalance-rounding", "sha": SHA},
             "labels": [],
         }
         for label, fobj in funds_files:
@@ -998,6 +998,185 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
         self.assertEqual(meta["tier"], TIER_RED)
         self.assertEqual(meta["urgency"], URGENCY_IMMEDIATE)
         self.assertIn("should_be_red", meta["categories"])
+
+    def test_stale_and_expired_autofix_claims_do_not_trigger_false_red(self):
+        """Regression for QPK #911: old-head or expired claims are ignored; autofix commits still trigger RED."""
+        ib_file = make_file(
+            "src/quant_platform_kit/common/execution_state.py",
+            "@@ -1,1 +1,1 @@\n-state = 'idle'\n+state = 'ready'\n",
+        )
+        # 1) Claim pinned to an older head SHA -> ignored, supervised funds-path stays GREEN.
+        stale_head_claim = {
+            "id": 78,
+            "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+            "body": '<!-- agentops-claim {"agent":"actions-autofix@github","head":"17abc0521792","until":"2099-01-01T00:00:00Z"} -->',
+        }
+        fake_stale = FakeRefGitHub(self._base_routes(
+            pr_files=[ib_file],
+            comments=[stale_head_claim, self._codex_comment()],
+            pr_over={"head": {"sha": SHA, "ref": "feat/qpk-state-fix", "repo": {"full_name": REPO}}},
+        ))
+        res_stale = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss", "AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot]"},
+            token_fn=lambda *_: "t", client=lambda _: fake_stale, out=lambda *_: None,
+        ).evaluate(REPO, 1)
+        self.assertIn("merged", res_stale)
+        self.assertIn("(GREEN)", res_stale)
+
+        # 2) Expired claim on the current head SHA -> ignored, supervised funds-path stays GREEN.
+        expired_claim = {
+            "id": 79,
+            "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+            "body": f'<!-- agentops-claim {{"agent":"actions-autofix@github","head":"{SHA[:12]}","until":"2020-01-01T00:00:00Z"}} -->',
+        }
+        fake_exp = FakeRefGitHub(self._base_routes(
+            pr_files=[ib_file],
+            comments=[expired_claim, self._codex_comment()],
+            pr_over={"head": {"sha": SHA, "ref": "feat/qpk-state-fix", "repo": {"full_name": REPO}}},
+        ))
+        res_exp = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss", "AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot]"},
+            token_fn=lambda *_: "t", client=lambda _: fake_exp, out=lambda *_: None,
+        ).evaluate(REPO, 1)
+        self.assertIn("merged", res_exp)
+        self.assertIn("(GREEN)", res_exp)
+
+        # 3) Commit pushed by an unattended autofix App on funds-path -> still RED even with no active claim.
+        routes_commit = self._base_routes(
+            pr_files=[ib_file],
+            comments=[self._codex_comment()],
+            pr_over={"head": {"sha": SHA, "ref": "feat/qpk-state-fix", "repo": {"full_name": REPO}}},
+            extra={
+                f"/repos/{REPO}/pulls/1/commits": [
+                    {"sha": SHA, "author": {"login": "qsl-ai-fixer[bot]", "type": "Bot"}, "committer": {"login": "qsl-ai-fixer[bot]", "type": "Bot"}},
+                ],
+            },
+        )
+        fake_commit = FakeRefGitHub(routes_commit)
+        res_commit = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss", "AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot]"},
+            token_fn=lambda *_: "t", client=lambda _: fake_commit, out=lambda *_: None,
+        ).evaluate(REPO, 1)
+        self.assertIn("needs human (RED)", res_commit)
+        self.assertIn("commit:qsl-ai-fixer[bot]", res_commit)
+
+        # 4) Durable autofix-pushed marker on current head preserves unattended provenance even after claim expires.
+        pushed_marker = {
+            "id": 80,
+            "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+            "body": f'<!-- agentops-autofix-pushed {{"agent":"actions-autofix@github","base_head":"111111111111","head":"{SHA}"}} -->\nPushed autofix.',
+        }
+        fake_pushed = FakeRefGitHub(self._base_routes(
+            pr_files=[ib_file],
+            comments=[expired_claim, pushed_marker, self._codex_comment()],
+            pr_over={"head": {"sha": SHA, "ref": "feat/qpk-state-fix", "repo": {"full_name": REPO}}},
+        ))
+        res_pushed = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss", "AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot]"},
+            token_fn=lambda *_: "t", client=lambda _: fake_pushed, out=lambda *_: None,
+        ).evaluate(REPO, 1)
+        self.assertIn("needs human (RED)", res_pushed)
+        self.assertIn("autofix-pushed:actions-autofix@github", res_pushed)
+
+        # 5) Configured funds_paths triggers commit provenance lookup, and commits API failure fails closed to RED.
+        custom_file = make_file("custom_desk/ledger.py", "@@ -1,1 +1,1 @@\n-x = 1\n+x = 2\n")
+        custom_pol = {"version": "pr-governance/v3", "mode": "enforce", "r0_paths": [], "r2_paths": [], "autoland": {"funds_paths": ["custom_desk/"]}}
+        routes_custom = self._base_routes(
+            pr_files=[custom_file],
+            comments=[self._codex_comment()],
+            policy_base=custom_pol,
+            pr_over={"head": {"sha": SHA, "ref": "feat/custom-desk", "repo": {"full_name": REPO}}},
+            extra={
+                f"/repos/{REPO}/pulls/1/commits": [
+                    {"sha": SHA, "author": {"login": "qsl-ai-fixer[bot]", "type": "Bot"}, "committer": {"login": "qsl-ai-fixer[bot]", "type": "Bot"}},
+                ],
+            },
+        )
+        res_custom = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss", "AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot]"},
+            token_fn=lambda *_: "t", client=lambda _: FakeRefGitHub(routes_custom), out=lambda *_: None,
+        ).evaluate(REPO, 1)
+        self.assertIn("needs human (RED)", res_custom)
+        self.assertIn("commit:qsl-ai-fixer[bot]", res_custom)
+
+        routes_api_err = self._base_routes(
+            pr_files=[ib_file],
+            comments=[self._codex_comment()],
+            pr_over={"head": {"sha": SHA, "ref": "feat/qpk-state-fix", "repo": {"full_name": REPO}}},
+        )
+        fake_err = FakeRefGitHub(routes_api_err)
+        orig_pages = fake_err.pages
+
+        def fail_commits(path, key=None):
+            if path.endswith("/commits"):
+                raise al.ApiError("commits 503")
+            return orig_pages(path, key=key)
+
+        fake_err.pages = fail_commits
+        res_err = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss", "AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot]"},
+            token_fn=lambda *_: "t", client=lambda _: fake_err, out=lambda *_: None,
+        ).evaluate(REPO, 1)
+        self.assertIn("needs human (RED)", res_err)
+        self.assertIn("unable to verify commit provenance", res_err)
+
+    def test_owner_approved_on_current_head_skips_advisory_ai_wait_window(self):
+        """Regression for PrGovernance #116: owner-approved must not stall on advisory wait_ai."""
+        wf_file = make_file(
+            ".github/workflows/ci.yml",
+            "@@ -1,1 +1,1 @@\n-      - run: echo a\n+      - run: echo b\n",
+        )
+        routes_116 = self._base_routes(
+            pr_files=[wf_file],
+            comments=[],
+            pr_over={
+                "head": {"sha": SHA, "ref": "feat/pr-template", "repo": {"full_name": REPO}},
+                "labels": [{"name": "owner-approved"}],
+            },
+            extra={
+                f"/repos/{REPO}/contents/.github/workflows/ci.yml?ref={SHA}": b64(
+                    "name: CI\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo b\n"
+                ),
+                f"/repos/{REPO}/commits/{SHA}/statuses": [
+                    {"context": "risk-gate", "state": "success", "description": "R2: ok", "creator": {"login": "github-actions[bot]"}},
+                    {"context": "clearing-label", "state": "success", "description": "owner-approved by boss", "creator": {"login": "github-actions[bot]"}},
+                ],
+                f"/repos/{REPO}/issues/1/timeline": [
+                    {"event": "committed", "sha": SHA},
+                    {"id": 501, "event": "labeled", "label": {"name": "owner-approved"}, "actor": {"login": "boss", "type": "User"}},
+                ],
+            },
+        )
+        fake_116 = FakeRefGitHub(routes_116)
+        coord = al.Coordinator(
+            {
+                "AGENTOPS_OWNERS": "acme",
+                "AGENTOPS_OWNER_LOGIN": "boss",
+                "AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot]",
+            },
+            token_fn=lambda *_: "t",
+            client=lambda _: fake_116,
+            out=lambda *_: None,
+        )
+        res = coord.evaluate(REPO, 1)
+        self.assertIn("merged", res)
+        self.assertTrue(any(w[0] == "PUT" and w[1].endswith("/merge") for w in fake_116.writes))
+
+        # Unverified owner-approved (no timeline event) still waits in advisory window.
+        routes_unverified = dict(routes_116)
+        routes_unverified[f"/repos/{REPO}/issues/1/timeline"] = [{"event": "committed", "sha": SHA}]
+        fake_unv = FakeRefGitHub(routes_unverified)
+        res_unv = al.Coordinator(
+            {
+                "AGENTOPS_OWNERS": "acme",
+                "AGENTOPS_OWNER_LOGIN": "boss",
+                "AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot]",
+            },
+            token_fn=lambda *_: "t",
+            client=lambda _: fake_unv,
+            out=lambda *_: None,
+        ).evaluate(REPO, 1)
+        self.assertEqual(res_unv, "wait")
 
 
 if __name__ == "__main__":

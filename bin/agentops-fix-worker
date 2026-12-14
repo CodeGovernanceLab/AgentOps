@@ -498,6 +498,12 @@ class FixWorker:
             refreshed = gh.get(f"/repos/{repo}/pulls/{n}") or {}
             new_sha = ((refreshed.get("head") or {}).get("sha")) or head_sha
             if new_sha != head_sha:
+                marker = json.dumps({"agent": self.me, "base_head": head_sha[:12], "head": new_sha}, sort_keys=True)
+                gh.call(
+                    "POST",
+                    f"/repos/{repo}/issues/{n}/comments",
+                    {"body": f"<!-- agentops-autofix-pushed {marker} -->\nPushed autofix commit `{new_sha[:7]}` by `{self.me}`."},
+                )
                 return "acted", f"{repo}#{n}: pushed fix {new_sha[:7]}"
             return "acted", f"{repo}#{n}: runner finished without pushing a new commit"
         except subprocess.TimeoutExpired:
