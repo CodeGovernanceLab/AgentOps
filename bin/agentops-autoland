@@ -2200,7 +2200,8 @@ class Coordinator:
             return "approve", q["vendors"]
         if q["decision"] == "escalate_red":
             st["yellow_escalated"] = True
-            red_ctx = {**card_ctx, "tier": TIER_RED}
+            red_cats = list(dict.fromkeys([*(card_ctx.get("categories") or []), "should_be_red"]))
+            red_ctx = {**card_ctx, "tier": TIER_RED, "categories": red_cats, "urgency": URGENCY_IMMEDIATE}
             return "stop", self.escalate(gh, repo, n, labels, cid, st, q["reason"], q["blockers"], context=red_ctx)
         if q["decision"] == "escalate_yellow":
             st["yellow_escalated"] = True
@@ -2352,7 +2353,8 @@ class Coordinator:
             return "approve", q_final["vendors"]
         st["yellow_escalated"] = True
         if q_final["decision"] == "escalate_red":
-            red_ctx = {**card_ctx, "tier": TIER_RED}
+            red_cats = list(dict.fromkeys([*(card_ctx.get("categories") or []), "should_be_red"]))
+            red_ctx = {**card_ctx, "tier": TIER_RED, "categories": red_cats, "urgency": URGENCY_IMMEDIATE}
             return "stop", self.escalate(gh, repo, n, labels, cid, st, q_final["reason"], q_final["blockers"], context=red_ctx)
         if q_final["decision"] == "escalate_yellow":
             return "stop", self.escalate(gh, repo, n, labels, cid, st, q_final["reason"], q_final["blockers"], context=card_ctx)

@@ -963,6 +963,42 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
         coord.escalate(gh, "acme/app", 1, {"needs-human"}, None, st, "changes owner paths", context=ctx_new)
         self.assertEqual(len(posted), 3)
 
+    def test_yellow_should_be_red_escalation_appends_category_and_keeps_immediate(self):
+        from gates.notification_tier import URGENCY_IMMEDIATE
+        p_base = {"version": "pr-governance/v3", "mode": "report-only", "r0_paths": [], "r2_paths": [], "dependabot_template_exemption": False, "max_evidence_age_hours": 168}
+        p_head = {**p_base, "mode": "enforce"}
+        fobj = make_file(".github/governance/policy.json", '@@ -1,1 +1,1 @@\n-  "mode": "report-only",\n+  "mode": "enforce",\n')
+        fake = FakeRefGitHub(self._base_routes(
+            pr_files=[fobj],
+            comments=[self._codex_comment()],
+            policy_base=p_base,
+            policy_head=p_head,
+        ))
+        coord = al.Coordinator(
+            {
+                "AGENTOPS_OWNERS": "acme",
+                "AGENTOPS_OWNER_LOGIN": "boss",
+                "AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot]",
+                "AGENTOPS_BRIEF_API_URL": "https://api.deepseek.com/v1/chat/completions",
+                "AGENTOPS_BRIEF_MODEL": "deepseek-flash",
+                "AGENTOPS_BRIEF_API_KEY": "brief-key",
+            },
+            token_fn=lambda *_: "t",
+            client=lambda _: fake,
+            out=lambda *_: None,
+            yellow_review_fn=lambda *a: {"verdict": "escalate_red", "max_severity": "HIGH", "should_be_red": True, "summary": "Touches hidden trading toggle"},
+            yellow_usage_fn=lambda _dt: (0, 0.0),
+        )
+        res = coord.evaluate(REPO, 1)
+        self.assertIn("needs human (RED)", res)
+        card_comments = [w[2]["body"] for w in fake.writes if w[0] == "POST" and w[1].endswith("/comments") and "<!-- agentops-decision " in w[2].get("body", "")]
+        self.assertTrue(card_comments, "expected decision card comment")
+        raw_meta = card_comments[-1].split("<!-- agentops-decision ", 1)[1].split(" -->", 1)[0]
+        meta = json.loads(raw_meta)
+        self.assertEqual(meta["tier"], TIER_RED)
+        self.assertEqual(meta["urgency"], URGENCY_IMMEDIATE)
+        self.assertIn("should_be_red", meta["categories"])
+
 
 if __name__ == "__main__":
     unittest.main()
