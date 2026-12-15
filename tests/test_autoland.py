@@ -1851,7 +1851,12 @@ class AutolandTests(unittest.TestCase):
         # Head 2: author/autofix pushes fix, CI passes -> RED Owner Decision Card is sent cleanly.
         sha2 = "b" * 40
         pr2 = pr(head={"sha": sha2, "ref": "feat", "repo": {"full_name": REPO}}, labels=[{"name": "agent:needs-fix"}])
-        r2 = routes(pr2, [ok_run], [risk_need_owner], comments=[receipt(sha2)], policy=red_policy)
+        receipt_sha2 = {
+            "id": 78,
+            "user": {"login": "acme-opencode-reviewer[bot]", "type": "Bot"},
+            "body": f'<!-- ai-review-receipt:v1 {{"review":{{"commit_sha":"{sha2}","status":"completed","unresolved_findings":false}}}} -->',
+        }
+        r2 = routes(pr2, [ok_run], [risk_need_owner], comments=[receipt_sha2], policy=red_policy)
         r2[f"/repos/{REPO}/commits/{sha2}/check-runs"] = {"check_runs": [ok_run]}
         r2[f"/repos/{REPO}/commits/{sha2}/statuses"] = [risk_need_owner]
         _, fake_ok, res_ok = run(r2)
