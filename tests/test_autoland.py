@@ -121,7 +121,7 @@ def carry_diff(index="1111111..2222222", start=10, context="def run():", body=("
         f"index {index} 100644",
         "--- a/infra/prod.tf",
         "+++ b/infra/prod.tf",
-        f"@@ -{start},3 +{start},3 @@ {context}",
+        f"@@ -{start},{2 + sum(not b.startswith('+') for b in body)} +{start},{2 + sum(not b.startswith('-') for b in body)} @@ {context}",
         " keep",
         *body,
         " keep",
@@ -1677,6 +1677,13 @@ class AutolandTests(unittest.TestCase):
         _, fake, res = run(r)
         self.assertIn("needs human", res)
         self.assertFalse(any(m == "PUT" and p.endswith("/update-branch") for m, p, _ in fake.writes))
+
+    def test_owner_carry_shared_vectors(self):
+        vectors = json.loads((ROOT / "tests/fixtures/carry-patch-id-vectors.json").read_text(encoding="utf-8"))["vectors"]
+        self.assertGreaterEqual(len(vectors), 12)
+        for vec in vectors:
+            self.assertEqual(al.normalized_patch_id(vec["diff"]), vec["id"], vec["name"])
+        self.assertEqual(al.normalized_patch_id(vectors[0]["diff"].encode()), vectors[0]["id"])
 
     def test_owner_carry_patch_id_moves_only_with_the_base(self):
         ref = al.normalized_patch_id(carry_diff())
