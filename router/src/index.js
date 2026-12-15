@@ -11,6 +11,8 @@ import {
 } from "./alert_registries.js";
 import {
   buildDecisionCardPayload,
+  buildDeployApprovalCardPayload,
+  buildDeployInitialKeyboard,
   buildInitialKeyboard,
   evaluatePatExpiries,
   formatPatExpiryReminder,
@@ -21,7 +23,9 @@ import {
   resolveLocale,
   resolveOwnerPat,
   signCallback,
+  signDeployCallback,
   verifyCallback,
+  verifyDeployCallback,
 } from "./telegram.js";
 
 const API = "https://api.github.com";
@@ -64,9 +68,12 @@ const DEFAULT_ALERT_LOOKBACK_MINUTES = 130;
 const HEALTH_CRON = "7,37 * * * *";
 const LEGACY_RECONCILE_CRON = "23 */2 * * *";
 const cronSignalState = new Map();
+const sentDeployApprovalCards = new Map();
+const DEPLOY_CARD_DEDUPE_MS = 6 * 3600 * 1000;
 
 export function resetRuntimeAlertState() {
   cronSignalState.clear();
+  sentDeployApprovalCards.clear();
 }
 
 export function utcDayKey(tsRaw, fallbackMs = Date.now()) {
@@ -394,6 +401,8 @@ const DEFAULT_COORDINATOR_LOGIN = "cgl-agent-coordinator[bot]";
 
 export {
   buildDecisionCardPayload,
+  buildDeployApprovalCardPayload,
+  buildDeployInitialKeyboard,
   buildInitialKeyboard,
   evaluatePatExpiries,
   formatPatExpiryReminder,
@@ -402,7 +411,9 @@ export {
   resolveLocale,
   resolveOwnerPat,
   signCallback,
+  signDeployCallback,
   verifyCallback,
+  verifyDeployCallback,
 };
 
 export function decisionCardAlert(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGIN, locale = "en", interactive = false) {
@@ -608,6 +619,153 @@ export async function resolveWorkflowRunAlert(
   return null;
 }
 
+function pendingDeploymentIncludesOwner(entry, ownerLogin) {
+  const want = String(ownerLogin || "").trim().toLowerCase();
+  if (!want || !entry || typeof entry !== "object") return false;
+  const reviewers = Array.isArray(entry.reviewers) ? entry.reviewers : [];
+  return reviewers.some((r) => {
+    if (!r || typeof r !== "object") return false;
+    const type = String(r.type || "").toLowerCase();
+    const login = String(r.reviewer?.login || "").trim().toLowerCase();
+    return (!type || type === "user") && login === want;
+  });
+}
+
+async function collectIncludedMergedPrs(fetchImpl, repo, headSha, workflowId, headBranch, token) {
+  const byNum = new Map();
+  const addPr = (num, title = "") => {
+    const n = Number(num);
+    if (!Number.isSafeInteger(n) || n < 1) return;
+    if (!byNum.has(n) || (!byNum.get(n).title && title)) {
+      byNum.set(n, { number: n, title: String(title || "").trim() });
+    }
+  };
+  try {
+    const headPrs = await gh(fetchImpl, "GET", `/repos/${repo}/commits/${headSha}/pulls`, token);
+    if (Array.isArray(headPrs)) {
+      for (const p of headPrs) {
+        if (p && (p.merged_at || p.state === "closed")) addPr(p.number, p.title);
+      }
+    }
+  } catch {
+    // best-effort PR lookup
+  }
+  if (workflowId && headBranch) {
+    try {
+      const prevRuns = await gh(
+        fetchImpl,
+        "GET",
+        `/repos/${repo}/actions/workflows/${workflowId}/runs?branch=${encodeURIComponent(headBranch)}&status=success&per_page=5`,
+        token,
+      );
+      const list = Array.isArray(prevRuns?.workflow_runs) ? prevRuns.workflow_runs : [];
+      const prev = list.find((r) => r && /^[0-9a-f]{40}$/i.test(String(r.head_sha || "")) && String(r.head_sha).toLowerCase() !== headSha);
+      if (prev) {
+        const cmp = await gh(fetchImpl, "GET", `/repos/${repo}/compare/${prev.head_sha}...${headSha}`, token);
+        const commits = Array.isArray(cmp?.commits) ? cmp.commits : [];
+        for (const c of commits.slice(-15)) {
+          const subject = String(c?.commit?.message || "").split(/\r?\n/)[0] || "";
+          const m = subject.match(/\(#(\d+)\)/);
+          if (m) addPr(Number(m[1]), subject.replace(/\s*\(#\d+\)\s*$/, ""));
+        }
+      }
+    } catch {
+      // best-effort compare
+    }
+  }
+  return [...byNum.values()].sort((a, b) => b.number - a.number);
+}
+
+export async function resolveDeploymentApprovalAlert(
+  env,
+  p,
+  fetchImpl = fetch,
+  locale = "en",
+  interactive = false,
+  nowMs = Date.now(),
+) {
+  if (!p || p.action !== "waiting") return null;
+  const repo = p?.repository?.full_name;
+  const job = p?.workflow_job;
+  const runId = Number(job?.run_id);
+  if (!repo || !job || !Number.isSafeInteger(runId) || runId < 1) return null;
+
+  const owners = String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((o) => o.toLowerCase());
+  if (!owners.includes(repo.split("/")[0].toLowerCase())) return null;
+
+  const ownerLogin = String(env.OWNER_LOGIN || env.AGENTOPS_OWNER_LOGIN || "").trim().toLowerCase();
+  if (!ownerLogin) return null;
+
+  let token = "";
+  if (env.COORDINATOR_APP_ID && env.COORDINATOR_PRIVATE_KEY) {
+    try {
+      const tok = await installationTokenForRepo(env, repo, { actions: "read", contents: "read", pull_requests: "read" }, fetchImpl);
+      token = tok.token;
+    } catch (err) {
+      console.error("deploy approval installation token failed:", String(err));
+    }
+  }
+  if (!token) token = resolveOwnerPat(env, repo);
+  if (!token) return null;
+
+  let run;
+  let pending;
+  try {
+    run = await gh(fetchImpl, "GET", `/repos/${repo}/actions/runs/${runId}`, token);
+    pending = await gh(fetchImpl, "GET", `/repos/${repo}/actions/runs/${runId}/pending_deployments`, token);
+  } catch (err) {
+    console.error("deploy approval lookup failed:", String(err));
+    return null;
+  }
+
+  const runStatus = String(run?.status || "").toLowerCase();
+  const runConclusion = String(run?.conclusion || "").toLowerCase();
+  if (!run || runStatus === "completed" || runStatus === "cancelled" || runConclusion === "cancelled") {
+    return null;
+  }
+  if (!Array.isArray(pending) || !pending.length) return null;
+
+  const ownerPending = pending.filter((entry) => pendingDeploymentIncludesOwner(entry, ownerLogin));
+  if (!ownerPending.length) return null;
+
+  // Send ONE card per (repo, runId, environmentId); ignore duplicate waiting events.
+  const firstPending = ownerPending[0];
+  const envId = Number(firstPending?.environment?.id);
+  const envName = String(firstPending?.environment?.name || "");
+  if (!Number.isSafeInteger(envId) || envId < 1 || !envName) return null;
+
+  const dedupeKey = `${repo.toLowerCase()}#${runId}:${envId}`;
+  const prevSent = sentDeployApprovalCards.get(dedupeKey);
+  if (prevSent && (nowMs - prevSent) < DEPLOY_CARD_DEDUPE_MS) {
+    return null;
+  }
+
+  const headSha = String(run.head_sha || job.head_sha || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(headSha)) return null;
+
+  const headBranch = String(run.head_branch || job.head_branch || p.repository?.default_branch || "main");
+  const mergedPrs = await collectIncludedMergedPrs(fetchImpl, repo, headSha, run.workflow_id, headBranch, token);
+  const card = buildDeployApprovalCardPayload(
+    {
+      repo,
+      runId,
+      envId,
+      envName,
+      workflowName: run.name || job.workflow_name || "Workflow",
+      headSha,
+      commitSubject: String(run.head_commit?.message || "").split(/\r?\n/)[0] || "",
+      mergedPrs,
+      triggeredBy: run.triggering_actor?.login || run.actor?.login || p.sender?.login || "unknown",
+      runUrl: run.html_url || job.html_url || `https://github.com/${repo}/actions/runs/${runId}`,
+    },
+    locale,
+    interactive,
+  );
+  if (!card) return null;
+  sentDeployApprovalCards.set(dedupeKey, nowMs);
+  return card;
+}
+
 export function telegramAlert(
   event,
   p,
@@ -666,9 +824,20 @@ export default {
     try { payload = JSON.parse(body); } catch { return new Response("bad json\n", { status: 400 }); }
     const locale = resolveLocale(env.TELEGRAM_LOCALE);
     const interactive = Boolean(env.TELEGRAM_WEBHOOK_SECRET && env.TELEGRAM_OWNER_USER_ID);
-    const alertText = event === "workflow_run"
-      ? await resolveWorkflowRunAlert(env, payload, fetch, locale)
-      : telegramAlert(
+    let alertText = null;
+    let replyMarkup;
+    if (event === "workflow_run") {
+      alertText = await resolveWorkflowRunAlert(env, payload, fetch, locale);
+    } else if (event === "workflow_job") {
+      const depCard = await resolveDeploymentApprovalAlert(env, payload, fetch, locale, interactive);
+      if (depCard) {
+        alertText = depCard.text;
+        if (interactive) {
+          replyMarkup = await buildDeployInitialKeyboard(depCard, env.TELEGRAM_WEBHOOK_SECRET);
+        }
+      }
+    } else {
+      alertText = telegramAlert(
         event,
         payload,
         env.ALLOWED_OWNERS || "",
@@ -677,10 +846,10 @@ export default {
         locale,
         interactive,
       );
-    let replyMarkup;
-    if (alertText && event === "issue_comment" && interactive) {
-      const card = buildDecisionCardPayload(payload, env.COORDINATOR_LOGIN || undefined, locale, true);
-      if (card) replyMarkup = await buildInitialKeyboard(card, env.TELEGRAM_WEBHOOK_SECRET);
+      if (alertText && event === "issue_comment" && interactive) {
+        const card = buildDecisionCardPayload(payload, env.COORDINATOR_LOGIN || undefined, locale, true);
+        if (card) replyMarkup = await buildInitialKeyboard(card, env.TELEGRAM_WEBHOOK_SECRET);
+      }
     }
     let alerted = false;
     if (alertText) {

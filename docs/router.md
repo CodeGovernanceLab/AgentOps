@@ -46,7 +46,7 @@ agentops-router Cron Trigger (every 30 minutes)
    shows the `workers.dev` URL.
 6. **Webhook** on the Coordinator App: active, URL = router, secret =
    `ROUTER_WEBHOOK_SECRET`, events *Check suite*, *Issues*, *Issue comments*,
-   *Pull request*, *Pull request review*, *Status*, *Workflow run*.
+   *Pull request*, *Pull request review*, *Status*, *Workflow job*, *Workflow run*.
 7. **Repository rules**: do not require conversation resolution (review gating
    uses head-bound receipts).
 8. Remove Coordinator keys from development hosts.
@@ -90,11 +90,12 @@ in Telegram without opening GitHub:
 2. **`router-production` environment secrets**:
    - `TELEGRAM_WEBHOOK_SECRET`: random secret token sent by Telegram in
      `X-Telegram-Bot-Api-Secret-Token` and used to HMAC-sign inline button payloads
-   - `OWNER_APPROVAL_PATS`: JSON object mapping each governed GitHub owner/org to
+   - `OWNER_APPROVAL_PAT_<ORG>` (or `OWNER_APPROVAL_PATS` JSON map): each governed GitHub org uses
      its own org-isolated fine-grained personal access token scoped **only** to
-     `Pull requests: Read and write` and `Issues: Read and write` (no
-     `Contents: write`, no `Workflows`, no `Administration`; singular
-     `OWNER_APPROVAL_PAT` is legacy fallback only)
+     `Pull requests: Read and write`, `Issues: Read and write`, `Metadata: Read-only`, and — for
+     Telegram GitHub Environment deployment approvals (`POST /actions/runs/{run_id}/pending_deployments`) —
+     `Deployments: Read and write` + `Actions: Read-only` (no `Contents: write`, no `Workflows`,
+     no `Administration`; singular `OWNER_APPROVAL_PAT` is legacy fallback only)
 3. **`coordinator` environment secrets**:
    - `AGENTOPS_BRIEF_API_KEY`: existing API key for the read-only brief/fallback model
    - Cross-environment secrets (`OPENCODE_API_KEY` from `builder`; `OPENAI_API_KEY`,
