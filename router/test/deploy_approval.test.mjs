@@ -299,3 +299,47 @@ test("Telegram deploy approval enforces two-step confirm, Owner-only check, expi
   assert.equal(calls.filter((c) => c.method === "POST" && c.url.includes("api.github.com")).length, 0);
   assert.match(calls.find((c) => c.url.endsWith("/editMessageText")).body.text, /no longer waiting/i);
 });
+
+test("ghPat catches network/read errors and logs only operation name, status, and fixed message (never exception text)", async () => {
+  const secret = "wh-sec-deploy";
+  const nowSec = 1_750_000_000;
+  const env = makeEnv({ TELEGRAM_WEBHOOK_SECRET: secret, TELEGRAM_LOCALE: "en" });
+  const sentinel = "SUPER_SECRET_EXCEPTION_TEXT_DO_NOT_LOG";
+  const cardText = [
+    `🚀 [DEPLOY] Deploy approval needed · QuantRuntimeSettings #${RUN_ID}`,
+    `Repo: ${REPO}`,
+    `Environment: ${ENV_NAME}`,
+    `🔗 https://github.com/${REPO}/actions/runs/${RUN_ID}`,
+  ].join("\n");
+  const confirmData = await signDeployCallback(secret, "A", REPO, RUN_ID, ENV_ID, HEAD_SHA, nowSec + 120);
+
+  const errLogs = [];
+  const origError = console.error;
+  console.error = (...args) => errLogs.push(args.join(" "));
+  try {
+    const tgAnswers = [];
+    const throwingFetch = async (url, init = {}) => {
+      if (url.startsWith("https://api.telegram.org/")) {
+        tgAnswers.push(JSON.parse(init.body));
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      throw new Error(`network boom: ${sentinel}`);
+    };
+    const req = new Request("https://router.example/telegram", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-telegram-bot-api-secret-token": secret },
+      body: JSON.stringify({
+        callback_query: { id: "cb-err", from: { id: 2002 }, data: confirmData, message: { message_id: 9, chat: { id: 1001 }, text: cardText } },
+      }),
+    });
+    const res = await handleTelegramWebhook(req, env, throwingFetch, nowSec);
+    assert.equal(res.status, 200);
+    assert.equal(tgAnswers.length, 1);
+    assert.match(tgAnswers[0].text, /GitHub API error \(0\)/);
+    assert.equal(errLogs.length, 1);
+    assert.equal(errLogs[0], "ghPat op=deploy_get_run status=0 msg=request failed");
+    assert.ok(!errLogs[0].includes(sentinel));
+  } finally {
+    console.error = origError;
+  }
+});

@@ -726,21 +726,37 @@ export function formatPatExpiryReminder(alerts, localeRaw = "en") {
   return lines.join("\n");
 }
 
-async function ghPat(fetchImpl, method, path, pat, body) {
-  const res = await fetchImpl(API + path, {
-    method,
-    headers: {
-      authorization: `Bearer ${pat}`,
-      accept: "application/vnd.github+json",
-      "user-agent": UA,
-      "x-github-api-version": "2022-11-28",
-      ...(body ? { "content-type": "application/json" } : {}),
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  const text = await res.text();
+async function ghPat(fetchImpl, method, path, pat, body, op = "") {
+  const opName = String(op || `${method}_github`).trim();
+  let res;
+  try {
+    res = await fetchImpl(API + path, {
+      method,
+      headers: {
+        authorization: `Bearer ${pat}`,
+        accept: "application/vnd.github+json",
+        "user-agent": UA,
+        "x-github-api-version": "2022-11-28",
+        ...(body ? { "content-type": "application/json" } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    console.error(`ghPat op=${opName} status=0 msg=request failed`);
+    return { status: 0, ok: false, data: null };
+  }
+  let text = "";
+  try {
+    text = await res.text();
+  } catch {
+    console.error(`ghPat op=${opName} status=${res.status || 0} msg=response read failed`);
+    return { status: res.status || 0, ok: false, data: null };
+  }
   let json = null;
   try { json = text ? JSON.parse(text) : null; } catch { json = null; }
+  if (!res.ok) {
+    console.error(`ghPat op=${opName} status=${res.status} msg=github api error`);
+  }
   return { status: res.status, ok: res.ok, data: json };
 }
 
@@ -859,9 +875,8 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
       return new Response("ok\n", { status: 200 });
     }
 
-    const liveRun = await ghPat(fetchImpl, "GET", `/repos/${repo}/actions/runs/${runId}`, pat);
+    const liveRun = await ghPat(fetchImpl, "GET", `/repos/${repo}/actions/runs/${runId}`, pat, undefined, "deploy_get_run");
     if (!liveRun.ok || !liveRun.data) {
-      console.error(`telegram deploy GET run failed repo=${repo} run=${runId} status=${liveRun.status}`);
       await answer(liveRun.status === 403 || liveRun.status === 404 ? t.errDeployPerm(liveRun.status) : `GitHub API error (${liveRun.status})`, true);
       return new Response("ok\n", { status: 200 });
     }
@@ -881,9 +896,8 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
       return new Response("ok\n", { status: 200 });
     }
 
-    const livePending = await ghPat(fetchImpl, "GET", `/repos/${repo}/actions/runs/${runId}/pending_deployments`, pat);
+    const livePending = await ghPat(fetchImpl, "GET", `/repos/${repo}/actions/runs/${runId}/pending_deployments`, pat, undefined, "deploy_get_pending_deployments");
     if (!livePending.ok || !Array.isArray(livePending.data)) {
-      console.error(`telegram deploy GET pending_deployments failed repo=${repo} run=${runId} status=${livePending.status}`);
       await answer(livePending.status === 403 || livePending.status === 404 ? t.errDeployPerm(livePending.status) : `GitHub API error (${livePending.status})`, true);
       return new Response("ok\n", { status: 200 });
     }
@@ -904,9 +918,9 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
       `/repos/${repo}/actions/runs/${runId}/pending_deployments`,
       pat,
       { environment_ids: [envId], state, comment },
+      "deploy_review_pending_deployments",
     );
     if (!reviewRes.ok) {
-      console.error(`telegram deploy POST pending_deployments failed repo=${repo} run=${runId} status=${reviewRes.status}`);
       await answer(reviewRes.status === 403 || reviewRes.status === 404 ? t.errDeployPerm(reviewRes.status) : `GitHub API error (${reviewRes.status})`, true);
       return new Response("ok\n", { status: 200 });
     }
@@ -993,9 +1007,8 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
     return new Response("ok\n", { status: 200 });
   }
 
-  const live = await ghPat(fetchImpl, "GET", `/repos/${repo}/pulls/${pr}`, pat);
+  const live = await ghPat(fetchImpl, "GET", `/repos/${repo}/pulls/${pr}`, pat, undefined, "pr_get");
   if (!live.ok || !live.data) {
-    console.error(`telegram approve GET PR failed repo=${repo}#${pr} status=${live.status}`);
     await answer(`GitHub API error (${live.status})`, true);
     return new Response("ok\n", { status: 200 });
   }
@@ -1014,9 +1027,8 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
   }
 
   if (verified.op === "h") {
-    const res = await ghPat(fetchImpl, "POST", `/repos/${repo}/issues/${pr}/labels`, pat, { labels: ["do-not-merge/hold"] });
+    const res = await ghPat(fetchImpl, "POST", `/repos/${repo}/issues/${pr}/labels`, pat, { labels: ["do-not-merge/hold"] }, "pr_add_hold_label");
     if (!res.ok) {
-      console.error(`telegram hold POST label failed repo=${repo}#${pr} status=${res.status}`);
       await answer(`GitHub API error (${res.status})`, true);
       return new Response("ok\n", { status: 200 });
     }
@@ -1027,9 +1039,8 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
 
   // Approve ONLY adds `owner-approved` and NEVER merges or removes labels.
   if (verified.op === "A") {
-    const addRes = await ghPat(fetchImpl, "POST", `/repos/${repo}/issues/${pr}/labels`, pat, { labels: ["owner-approved"] });
+    const addRes = await ghPat(fetchImpl, "POST", `/repos/${repo}/issues/${pr}/labels`, pat, { labels: ["owner-approved"] }, "pr_add_owner_approved_label");
     if (!addRes.ok) {
-      console.error(`telegram approve POST label failed repo=${repo}#${pr} status=${addRes.status}`);
       await answer(`GitHub API error (${addRes.status})`, true);
       return new Response("ok\n", { status: 200 });
     }
@@ -1039,7 +1050,7 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
   }
 
   if (verified.op === "C") {
-    const closeRes = await ghPat(fetchImpl, "PATCH", `/repos/${repo}/pulls/${pr}`, pat, { state: "closed" });
+    const closeRes = await ghPat(fetchImpl, "PATCH", `/repos/${repo}/pulls/${pr}`, pat, { state: "closed" }, "pr_close");
     if (!closeRes.ok) {
       await answer(`GitHub API error (${closeRes.status})`, true);
       return new Response("ok\n", { status: 200 });
