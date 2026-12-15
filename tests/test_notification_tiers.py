@@ -588,6 +588,35 @@ class DocsAndTestsDowngradeTests(unittest.TestCase):
         skip = self.classify([make_file("tests/test_a.py", "@@ -1,0 +1,2 @@\n+@unittest.skip('x')\n+def test_a(): pass\n")])
         self.assertEqual(skip["tier"], TIER_RED, skip)
 
+    def test_review_table_inputs_stay_red(self):
+        add = "@@ -1,0 +1,1 @@\n+x = 1\n"
+        funds = {"merge_deploys": True, "funds_path_repo": True}
+        cases = {
+            "protected AGENTS.md under tests/": ([make_file("tests/AGENTS.md", add)], self.DEPLOY_POL, REPO),
+            "docs+tests mixed": ([make_file("tests/README.md", add), make_file("tests/test_a.py", add)], self.DEPLOY_POL, REPO),
+            "funds repo deletes docs/tests file": (
+                [make_file("docs/tests/test_unit.py", "@@ -1,1 +0,0 @@\n-x = 1\n", status="removed")], funds, REPO),
+            "funds repo adds test under docs/": ([make_file("docs/tests/test_unit.py", add)], funds, REPO),
+            "python test def removed": (
+                [make_file("tests/test_a.py", "@@ -1,2 +1,1 @@\n-def testTotal(self):\n+pass\n")], self.DEPLOY_POL, REPO),
+            "go FailNow removed": (
+                [make_file("pkg/a_test.go", "@@ -1,1 +1,1 @@\n-\tt.FailNow()\n+\t_ = 1\n")], self.DEPLOY_POL, REPO),
+            "any deleted line in test": (
+                [make_file("tests/test_a.py", "@@ -1,1 +1,1 @@\n-x = 1\n+x = 2\n")], self.DEPLOY_POL, REPO),
+            "protected path renamed to a test": (
+                [make_file("tests/test_a.py", "", status="renamed", previous_filename="AGENTS.md")], self.DEPLOY_POL, REPO),
+            "owner-approval path": ([make_file("docs/owner-approval/x.md", add)], self.DEPLOY_POL, REPO),
+        }
+        for label, (files, pol, repo) in cases.items():
+            with self.subTest(case=label):
+                res = self.classify(files, pol=pol, repo=repo)
+                self.assertEqual(res["tier"], TIER_RED, res)
+
+    def test_additions_only_tests_and_docs_still_downgrade(self):
+        add = "@@ -1,0 +1,1 @@\n+x = 1\n"
+        self.assertEqual(self.classify([make_file("tests/test_a.py", add)])["tier"], TIER_YELLOW)
+        self.assertEqual(self.classify([make_file("docs/a.md", add)])["tier"], TIER_YELLOW)
+
 
 class CrossVendorReviewTests(unittest.TestCase):
     def test_vendor_resolution_and_parsing(self):

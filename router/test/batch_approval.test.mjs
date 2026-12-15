@@ -79,6 +79,10 @@ function makeWorld() {
       if (!p) return json({ message: "nf" }, 404);
       return json({ state: p.state, merged: false, head: { sha: p.head }, labels: p.labels.map((name) => ({ name })) });
     }
+    if ((r = path.match(/^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/comments/))) {
+      const p = prs.get(`${r[1]}#${r[2]}`);
+      return json((p?.comments || []).map((body) => ({ body })));
+    }
     if ((r = path.match(/^\/repos\/([^/]+\/[^/]+)\/commits\/([0-9a-f]{40})\/check-runs/))) {
       const p = [...prs.entries()].find(([k, v]) => k.startsWith(r[1] + "#") && v.head === r[2])?.[1];
       const conclusion = !p || p.ci === "green" ? "success" : "failure";
@@ -456,4 +460,41 @@ test("buildBatchKeyboard offers per-item Skip plus one Approve all button", asyn
   ] };
   const kb = await buildBatchKeyboard(batch, SECRET, "en", NOW);
   assert.deepEqual(buttons(kb).map((b) => b.text), ["⏭ Skip b#1", "⏭ Skip b#3", "✅ Approve all 2"]);
+});
+
+test("B6: a deploy marker or label that appears after the item entered a batch revokes it and is re-checked at confirm", async () => {
+  const marker = (n, head) => `<!-- agentops-decision {"ci_passed":true,"deploy":true,"head_sha":"${head}","pr":${n},"repo":"acme/app","tier":"RED","urgency":"immediate"} -->`;
+
+  // (a) a later deploy-flagged card for an item already in the active batch removes it and bumps the version.
+  const a = await setupTwo();
+  a.world.addPr("acme/app", 3, { head: sha("c") });
+  await maybeBatchCard(a.env, cardFor("acme/app", 3, sha("c")), { fetchImpl: a.world.fetchImpl, nowSec: NOW + 2, locale: "en" });
+  const oldAll = findBtn(a.world.tg.filter(([m]) => m === "editMessageText").at(-1)[1].reply_markup, /Approve all 3/);
+  const out = await maybeBatchCard(a.env, cardFor("acme/app", 2, sha("b"), { deploy: true }), { fetchImpl: a.world.fetchImpl, nowSec: NOW + 3, locale: "en" });
+  assert.equal(out.handled, false);
+  const refreshed = a.world.tg.filter(([m]) => m === "editMessageText").at(-1)[1];
+  assert.match(refreshed.text, /2 PRs ready/);
+  assert.match(refreshed.text, /acme\/app#2 \(bbbbbbb\) ⏭ skipped/);
+  const stale = await tap(a.env, a.world, oldAll.callback_data);
+  assert.match(lastAnswer(stale.calls).text, /batch changed/i);
+  const all = findBtn(refreshed.reply_markup, /Approve all 2/);
+  const st = await tap(a.env, a.world, all.callback_data);
+  await tap(a.env, a.world, findBtn(lastEdit(st.calls).reply_markup, /Confirm/).callback_data);
+  assert.deepEqual(a.world.writes.map((w) => w.pr), [1, 3]);
+
+  // (b) a deploy label added after batching is skipped at confirm.
+  const b = await setupTwo();
+  const s1 = await tap(b.env, b.world, findBtn(batchMessage(b.world).reply_markup, /Approve all 2/).callback_data);
+  b.world.prs.get("acme/app#2").labels.push("deploy-prod");
+  const d1 = await tap(b.env, b.world, findBtn(lastEdit(s1.calls).reply_markup, /Confirm/).callback_data);
+  assert.deepEqual(b.world.writes.map((w) => w.pr), [1]);
+  assert.match(lastEdit(d1.calls).text, /acme\/app#2 \(bbbbbbb\) skipped: deploy-marked/);
+
+  // (c) a deploy-marked decision comment for the same head is skipped at confirm; one for an older head is ignored.
+  const c = await setupTwo();
+  const s2 = await tap(c.env, c.world, findBtn(batchMessage(c.world).reply_markup, /Approve all 2/).callback_data);
+  c.world.prs.get("acme/app#1").comments = [marker(1, sha("e"))];
+  c.world.prs.get("acme/app#2").comments = [marker(2, sha("b"))];
+  await tap(c.env, c.world, findBtn(lastEdit(s2.calls).reply_markup, /Confirm/).callback_data);
+  assert.deepEqual(c.world.writes.map((w) => w.pr), [1]);
 });

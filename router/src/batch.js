@@ -12,6 +12,7 @@ import {
   clip,
   constantTimeEqual,
   ghPat,
+  parseDecisionMeta,
   resolveLocale,
   resolveOwnerPat,
   tgApi,
@@ -50,6 +51,7 @@ const COPY = {
     approved: (ref, sha) => `✅ ${ref} (${sha}) approved; Autoland will merge it.`,
     skipped: (ref, sha, why) => `⏭ ${ref} (${sha}) skipped: ${why}`,
     reasons: {
+      deploy: "deploy-marked PR (single card only)",
       closed: "PR is no longer open",
       head_changed: "head changed since this card",
       hold: "on hold",
@@ -85,6 +87,7 @@ const COPY = {
     approved: (ref, sha) => `✅ ${ref}（${sha}）已批准，Autoland 将自动合并。`,
     skipped: (ref, sha, why) => `⏭ ${ref}（${sha}）已跳过：${why}`,
     reasons: {
+      deploy: "带部署标记（只走单卡）",
       closed: "PR 已不是打开状态",
       head_changed: "卡片之后有新提交",
       hold: "已被暂缓",
@@ -184,6 +187,21 @@ export function evaluateLiveCi(runsData, statusData) {
   return evidence > 0;
 }
 
+// Newest agentops-decision marker for this head (deploy flag). null = unreadable (fail closed).
+async function latestDecisionMarker(fetchImpl, pat, item) {
+  let found = { deploy: false };
+  for (let page = 1; page <= 10; page++) {
+    const res = await ghPat(fetchImpl, "GET", `/repos/${item.repo}/issues/${item.pr}/comments?per_page=100&page=${page}`, pat, undefined, "batch_comments");
+    if (!res.ok || !Array.isArray(res.data)) return null;
+    for (const c of res.data) {
+      const meta = parseDecisionMeta(c?.body);
+      if (meta && meta.pr === item.pr && meta.repo === item.repo && meta.head_sha === String(item.head).toLowerCase()) found = { deploy: meta.deploy };
+    }
+    if (res.data.length < 100) return found;
+  }
+  return null;
+}
+
 // Returns {ok:true} or {ok:false, reason} with reason one of COPY.reasons keys.
 export async function validateReadyPr(fetchImpl, pat, item) {
   const live = await ghPat(fetchImpl, "GET", `/repos/${item.repo}/pulls/${item.pr}`, pat, undefined, "batch_pr_get");
@@ -193,6 +211,10 @@ export async function validateReadyPr(fetchImpl, pat, item) {
   const labels = (live.data.labels || []).map((l) => String(l?.name || "").toLowerCase());
   if (labels.includes(HOLD_LABEL)) return { ok: false, reason: "hold" };
   if (labels.includes(OWNER_LABEL)) return { ok: false, reason: "already_approved" };
+  if (labels.some((l) => /deploy/.test(l))) return { ok: false, reason: "deploy" };
+  const marker = await latestDecisionMarker(fetchImpl, pat, item);
+  if (marker === null) return { ok: false, reason: "api_error" };
+  if (marker.deploy) return { ok: false, reason: "deploy" };
   const runs = await ghPat(fetchImpl, "GET", `/repos/${item.repo}/commits/${item.head}/check-runs?per_page=100`, pat, undefined, "batch_check_runs");
   const status = await ghPat(fetchImpl, "GET", `/repos/${item.repo}/commits/${item.head}/status?per_page=100`, pat, undefined, "batch_commit_status");
   if (!runs.ok || !status.ok) return { ok: false, reason: "api_error" };
@@ -245,6 +267,27 @@ export async function buildBatchKeyboard(batch, secret, localeRaw, nowSec) {
   return { inline_keyboard: rows };
 }
 
+// Remove a deploy-marked PR from the pool and the active batch, and refresh the batch card.
+async function revokeDeploy(env, store, ref, fetchImpl, nowSec) {
+  const key = ref.key || `${ref.repo}#${ref.pr}`;
+  const res = await store.call("deploy_revoke", { key, nowSec });
+  const batch = res.batch;
+  const token = String(env.TELEGRAM_BOT_TOKEN || "").trim();
+  const secret = String(env.TELEGRAM_WEBHOOK_SECRET || "").trim();
+  if (!res.changed || !batch?.message_id || !token || !secret) return;
+  const locale = resolveLocale(env.TELEGRAM_LOCALE);
+  const left = activeItems(batch).length;
+  try {
+    await tgApi(fetchImpl, token, "editMessageText", {
+      chat_id: batch.chat_id || String(env.TELEGRAM_CHAT_ID || ""),
+      message_id: batch.message_id,
+      text: left ? renderBatchText(batch, locale) : `${renderBatchText(batch, locale)}\n\n${COPY[locale].allSkipped}`,
+      disable_web_page_preview: true,
+      reply_markup: left ? await buildBatchKeyboard(batch, secret, locale, nowSec) : { inline_keyboard: [] },
+    });
+  } catch { /* best effort; stale buttons are rejected by the version check */ }
+}
+
 // ---- forming / updating the batch when a READY card arrives ----
 // Returns {handled:true} when the batch card was sent/updated (caller must NOT send the single card);
 // otherwise {handled:false, afterSend(messageId)} so the single card can be remembered for later batching.
@@ -255,6 +298,7 @@ export async function maybeBatchCard(env, card, opts = {}) {
   const secret = String(env.TELEGRAM_WEBHOOK_SECRET || "").trim();
   const meta = card?.meta;
   const none = { handled: false };
+  if (store && secret && meta && meta.deploy) await revokeDeploy(env, store, meta, fetchImpl, nowSec);
   if (!store || !secret || !meta || !card.isPr || !card.canApprove || card.tier !== "RED" || meta.deploy) return none;
   const org = orgOf(meta.repo);
   const owners = String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((o) => o.toLowerCase());
@@ -287,6 +331,7 @@ export async function maybeBatchCard(env, card, opts = {}) {
     if (!owners.includes(other.org) || !otherPat) continue;
     const v = await validateReadyPr(fetchImpl, otherPat, other);
     if (v.ok) ready.push(other);
+    else if (v.reason === "deploy") await revokeDeploy(env, store, other, fetchImpl, nowSec);
     else if (v.reason !== "api_error") stale.push(other.key);
   }
   if (stale.length) await store.call("pool_remove", { keys: stale });

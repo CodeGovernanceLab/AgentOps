@@ -31,6 +31,7 @@ export class BatchStoreCore {
       case "pool_set_msg": return this.run(() => this.poolSetMsg(a.key, a.head, a.messageId, a.chatId));
       case "pool_remove": return this.run(() => this.poolRemove(a.keys));
       case "pool_mark_skipped": return this.run(() => this.poolMarkSkipped(a.key, a.head, a.item));
+      case "deploy_revoke": return this.run(() => this.deployRevoke(a.key, a.nowSec));
       case "batch_active": return this.run(() => this.batchActive(a.nowSec));
       case "batch_create": return this.run(() => this.batchCreate(a.batch, a.nowSec));
       case "batch_upsert": return this.run(() => this.batchUpsert(a.id, a.items, a.nowSec));
@@ -88,6 +89,19 @@ export class BatchStoreCore {
     const base = cur && cur.head === head ? cur : { ...(item || {}), key, head };
     await this.storage.put(POOL_PREFIX + key, { ...base, skip: true });
     return { ok: true };
+  }
+
+  // A deploy marker appeared for a candidate: drop it from the pool and from the active batch
+  // (marked skipped, version bumped so older confirms are rejected).
+  async deployRevoke(key, nowSec) {
+    await this.storage.delete(POOL_PREFIX + key);
+    const id = await this.storage.get(ACTIVE_KEY);
+    const b = id ? await this.storage.get(BATCH_PREFIX + id) : null;
+    if (!b || b.used || nowSec > b.exp) return { ok: true, batch: null, changed: false };
+    if (!b.items.some((i) => i.key === key && !i.skipped)) return { ok: true, batch: b, changed: false };
+    const next = { ...b, ver: b.ver + 1, items: b.items.map((i) => (i.key === key ? { ...i, skipped: true, revoked: true } : i)) };
+    await this.storage.put(BATCH_PREFIX + id, next);
+    return { ok: true, batch: next, changed: true };
   }
 
   // ---- batches ----

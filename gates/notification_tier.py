@@ -1310,25 +1310,37 @@ DOC_ONLY_EXCLUDED_RE = re.compile(
     r"(?:^|/)policy[^/]*\.json$|(?:^|/)CODEOWNERS$",
     re.I,
 )
-ASSERTION_LINE_RE = re.compile(
-    r"\bassert\w*\b|\bexpect\s*\(|\.should\b|\bverify\s*\(|\bt\.(?:Error|Errorf|Fatal|Fatalf|Fail)\b|"
-    r"\b(?:def\s+test_\w*|(?:it|test|describe)\s*\()",
-    re.I,
-)
 _DOWNGRADE_REPO_CATEGORIES = frozenset({"coordinator_self", "production_deploy"})
 
 
-def is_docs_only_path(path: str) -> bool:
-    """True for documentation (`*.md`, `docs/**`) that is not an agent/governance instruction file."""
+def is_protected_path(path: str, extra_red_paths: list[str] | tuple[str, ...] = ()) -> bool:
+    """Agent/governance instruction files, approval paths and red lists: never downgraded."""
     clean = str(path or "").strip()
-    if not clean or ".." in clean.split("/"):
+    if not clean:
+        return True
+    return bool(
+        DOC_ONLY_EXCLUDED_RE.search(clean)
+        or _is_governance_path(clean)
+        or APPROVAL_PATH_RE.search(_norm_path(clean))
+        or APPROVAL_PATH_RE.search(clean)
+        or any(_matches_rule(clean, r) for r in extra_red_paths)
+    )
+
+
+def _is_md_or_docs(path: str) -> bool:
+    low = str(path or "").strip().lower()
+    return ".." not in low.split("/") and (low.endswith(".md") or low.startswith("docs/"))
+
+
+def is_test_related_path(path: str) -> bool:
+    return bool(TEST_PATH_RE.search(str(path or "")))
+
+
+def is_docs_only_path(path: str) -> bool:
+    """Documentation (`*.md`, `docs/**`) that is not protected and not a (non-markdown) test file."""
+    if not _is_md_or_docs(path) or is_protected_path(path):
         return False
-    low = clean.lower()
-    if not (low.endswith(".md") or low.startswith("docs/")):
-        return False
-    if DOC_ONLY_EXCLUDED_RE.search(clean):
-        return False
-    return not (_is_governance_path(clean) or APPROVAL_PATH_RE.search(_norm_path(clean)) or APPROVAL_PATH_RE.search(clean))
+    return str(path).lower().endswith(".md") or not is_test_related_path(path)
 
 
 def is_funds_path_repo(repo: str, pol: dict | None) -> bool:
@@ -1346,23 +1358,39 @@ def is_funds_path_repo(repo: str, pol: dict | None) -> bool:
     )
 
 
-def tests_only_downgrade_ok(repo: str, pol: dict | None, pr_files: list[dict]) -> bool:
-    """True when every file is a test file, nothing is deleted/renamed, no assertion line is removed, repo is not funds-path."""
-    if is_funds_path_repo(repo, pol):
-        return False
+def downgrade_kind(repo: str, pol: dict | None, pr_files: list[dict]) -> str | None:
+    """Return "docs" / "tests" when the PR qualifies for a RED->YELLOW downgrade, else None.
+
+    1. Any protected path (old or new) disqualifies the whole PR, before either branch.
+    2. In a funds-path repo no test-related file is ever downgraded, wherever it lives.
+    3. All files docs, or all files tests; a mixed PR keeps its tier.
+    4. Tests-only additionally needs an additions-only diff (no deleted lines, no deleted/renamed files).
+    """
+    pol = pol or {}
+    extra_red = [str(p) for p in (list(pol.get("red_paths") or []) + list(pol.get("owner_paths") or [])
+                                  + list(pol.get("_owner_approval_paths") or [])) if str(p).strip()]
+    paths_all = [p for f in pr_files for p in (str(f.get("filename") or ""), str(f.get("previous_filename") or "")) if p]
+    if not paths_all or any(is_protected_path(p, extra_red) for p in paths_all):
+        return None
+    funds = is_funds_path_repo(repo, pol)
+    if funds and any(is_test_related_path(p) for p in paths_all):
+        return None
+    if all(is_docs_only_path(p) for p in paths_all):
+        return "docs"
+    if funds:
+        return None
     for f in pr_files:
         fname = str(f.get("filename") or "")
-        if not fname or f.get("previous_filename") or str(f.get("status") or "") not in ("added", "modified"):
-            return False
-        if not TEST_PATH_RE.search(fname) or matches_unattended_funds_deny_list(fname):
-            return False
         patch = f.get("patch")
-        if not isinstance(patch, str):
-            return False
-        _, removed = _split_patch_lines(patch)
-        if any(ASSERTION_LINE_RE.search(ln) for ln in removed):
-            return False
-    return True
+        if (
+            not is_test_related_path(fname) or _is_md_or_docs(fname) and fname.lower().endswith(".md")
+            or f.get("previous_filename") or str(f.get("status") or "") not in ("added", "modified")
+            or matches_unattended_funds_deny_list(fname)
+            or f.get("deletions") != 0 or not isinstance(patch, str)
+            or _split_patch_lines(patch)[1]
+        ):
+            return None
+    return "tests"
 
 
 def classify_pr_tier(
@@ -1679,17 +1707,12 @@ def classify_pr_tier(
         and not red_beyond_repo
         and categories <= (_DOWNGRADE_REPO_CATEGORIES | {"ordinary_docs", "ordinary_code"})
     ):
-        paths_all = [p for f in pr_files for p in (str(f.get("filename") or ""), str(f.get("previous_filename") or "")) if p]
-        if paths_all and all(is_docs_only_path(p) for p in paths_all):
+        kind = downgrade_kind(repo, pol, pr_files)
+        if kind:
             tier = TIER_YELLOW
             categories -= _DOWNGRADE_REPO_CATEGORIES
-            categories.add("docs_only_downgrade")
-            reasons.append("docs-only change; RED downgraded to YELLOW")
-        elif tests_only_downgrade_ok(repo, pol, pr_files):
-            tier = TIER_YELLOW
-            categories -= _DOWNGRADE_REPO_CATEGORIES
-            categories.add("tests_only_downgrade")
-            reasons.append("tests-only change; RED downgraded to YELLOW")
+            categories.add(f"{kind}_only_downgrade")
+            reasons.append(f"{kind}-only change; RED downgraded to YELLOW")
 
     if not reasons:
         if "dependabot_patch_minor" in categories:

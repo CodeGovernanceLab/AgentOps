@@ -144,6 +144,14 @@ in Telegram without opening GitHub:
      through the same helper as the single card. Items that fail any check are skipped and listed
      in the result message with the reason; there is no pre-validated bulk write.
    - `Skip` removes an item from this batch; the same head is not batched again.
+   - Deploy-marked PRs never batch: a deploy label, or a deploy-flagged decision comment for the
+     current head, is re-checked at confirm (the item is skipped), and a deploy-flagged card for
+     an item already pooled or batched removes it from both and bumps the batch version.
+   - Design notes (review ruling, deliberately not done): the router does not resolve the full
+     required-check list. The label only records the Owner's approval; Autoland independently
+     requires every required check before any merge, so a missing or failed check still blocks the
+     merge. The read-to-write race is covered by head binding: the clearing-label/risk-gate counts
+     `owner-approved` only on the head it was applied to, so a head change after the write voids it.
 6. **Register the Telegram webhook** (once, pointing to `/telegram` on the router URL):
    ```sh
    curl -sS "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \

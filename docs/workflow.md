@@ -83,14 +83,17 @@ GitHub: CI checks + advisory AI review (e.g. Codex App)
 - Docs-only and tests-only PRs drop from RED to YELLOW when they are RED only because of
   repo-level reasons (the coordinator repository itself, or `merge_deploys`); this never raises a
   tier and never applies to uncertain classifications:
-  - Documentation means every changed path (including a rename's old path) is `*.md` or `docs/**`.
-    Agent and governance instruction files stay RED: `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`,
-    `.github/**`, `governance/**`, `policy*.json`, `CODEOWNERS`, other governance docs and any
-    path on a red/owner/approval list.
-  - Tests-only means every changed path is a test file, the repository is not funds-path
-    (`funds_path_repo`, declared `funds_paths`, or a funds-like repository name), no test file is
-    deleted or renamed, and no assertion or test-definition line is removed. Tests in funds-path
-    repositories stay RED so money safety is never weakened.
+  - Protected paths disqualify the whole PR before either branch is considered (old and new
+    path of a rename): `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/**`, `governance/**`,
+    `policy*.json`, `CODEOWNERS`, other governance docs, owner-approval paths and any
+    red/owner path list. So `tests/AGENTS.md` stays RED.
+  - Documentation means every changed path is `*.md` or `docs/**`.
+  - Tests-only means every changed path is a test file (no docs mixed in), the diff is
+    additions-only (no deleted line, no deleted or renamed file) and the repository is not
+    funds-path (`funds_path_repo`, declared `funds_paths`, or a funds-like repository name). In a
+    funds-path repository a test-related file is never downgraded, wherever it lives (`docs/**`
+    included). Any deletion keeps the tier.
+  - A PR mixing docs and tests keeps its tier.
   - Any other mix of files keeps today's tier.
 
 Infrastructure flakes are rerun and branches behind the base are updated
