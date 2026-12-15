@@ -91,11 +91,14 @@ in Telegram without opening GitHub:
    - `TELEGRAM_WEBHOOK_SECRET`: random secret token sent by Telegram in
      `X-Telegram-Bot-Api-Secret-Token` and used to HMAC-sign inline button payloads
    - `OWNER_APPROVAL_PAT_<ORG>` (or `OWNER_APPROVAL_PATS` JSON map): each governed GitHub org uses
-     its own org-isolated fine-grained personal access token scoped **only** to
-     `Pull requests: Read and write`, `Issues: Read and write`, `Metadata: Read-only`, and — for
-     Telegram GitHub Environment deployment approvals (`POST /actions/runs/{run_id}/pending_deployments`) —
-     `Deployments: Read and write` + `Actions: Read-only` (no `Contents: write`, no `Workflows`,
-     no `Administration`; singular `OWNER_APPROVAL_PAT` is legacy fallback only)
+     its own org-isolated fine-grained personal access token (selected repositories only; no
+     `Contents: write`, no `Workflows`, no `Administration`; singular `OWNER_APPROVAL_PAT` is legacy
+     fallback only):
+     - Minimum permissions for **PR approvals** (`Approve & Merge`, `Hold`, `Close PR`):
+       `Pull requests: Read and write`, `Issues: Read and write`, `Metadata: Read-only`.
+     - Additional minimum permissions for **GitHub Environment deploy approvals**
+       (`POST /repos/{owner}/{repo}/actions/runs/{run_id}/pending_deployments`):
+       `Actions: Read-only`, `Deployments: Read and write`.
 3. **`coordinator` environment secrets**:
    - `AGENTOPS_BRIEF_API_KEY`: existing API key for the read-only brief/fallback model
    - Cross-environment secrets (`OPENCODE_API_KEY` from `builder`; `OPENAI_API_KEY`,
