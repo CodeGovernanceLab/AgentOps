@@ -936,6 +936,7 @@ _STRICTER_WHEN_TRUE_DEFAULTS = {
     "require_clearing_label_on_r2": True,
     "block_unresolved_threads": True,
     "merge_deploys": False,
+    "funds_path_repo": False,
     "require_review": True,
     "enabled": True,
     "oscillation": True,
@@ -1300,6 +1301,70 @@ def _is_governance_path(path: str) -> bool:
     )
 
 
+# ---- Docs-only / tests-only tier downgrade ---------------------------------
+# Only ever lowers a RED that came purely from repo-level reasons (coordinator
+# repo, merge_deploys) to YELLOW. Never raises a tier, never touches a PR that
+# any file-level rule already marked RED, and never applies to uncertain results.
+DOC_ONLY_EXCLUDED_RE = re.compile(
+    r"(?:^|/)(?:AGENTS|CLAUDE|GEMINI)\.md$|^\.github/|^governance/|^pr-governance/|"
+    r"(?:^|/)policy[^/]*\.json$|(?:^|/)CODEOWNERS$",
+    re.I,
+)
+ASSERTION_LINE_RE = re.compile(
+    r"\bassert\w*\b|\bexpect\s*\(|\.should\b|\bverify\s*\(|\bt\.(?:Error|Errorf|Fatal|Fatalf|Fail)\b|"
+    r"\b(?:def\s+test_\w*|(?:it|test|describe)\s*\()",
+    re.I,
+)
+_DOWNGRADE_REPO_CATEGORIES = frozenset({"coordinator_self", "production_deploy"})
+
+
+def is_docs_only_path(path: str) -> bool:
+    """True for documentation (`*.md`, `docs/**`) that is not an agent/governance instruction file."""
+    clean = str(path or "").strip()
+    if not clean or ".." in clean.split("/"):
+        return False
+    low = clean.lower()
+    if not (low.endswith(".md") or low.startswith("docs/")):
+        return False
+    if DOC_ONLY_EXCLUDED_RE.search(clean):
+        return False
+    return not (_is_governance_path(clean) or APPROVAL_PATH_RE.search(_norm_path(clean)) or APPROVAL_PATH_RE.search(clean))
+
+
+def is_funds_path_repo(repo: str, pol: dict | None) -> bool:
+    """Fail-closed: a repo is funds-path when its policy says so, declares funds paths, or its name looks like one."""
+    pol = pol or {}
+    if pol.get("funds_path_repo"):
+        return True
+    if any(str(x).strip() for x in (list(pol.get("funds_paths") or []) + list(pol.get("unattended_funds_deny_paths") or []))):
+        return True
+    name = str(repo or "").split("/")[-1]
+    norm = _norm_path(name)
+    return bool(
+        FUNDS_PATH_RE.search(norm)
+        or any(rx.search(name) or rx.search(norm) for rx in UNATTENDED_FUNDS_DENY_RES)
+    )
+
+
+def tests_only_downgrade_ok(repo: str, pol: dict | None, pr_files: list[dict]) -> bool:
+    """True when every file is a test file, nothing is deleted/renamed, no assertion line is removed, repo is not funds-path."""
+    if is_funds_path_repo(repo, pol):
+        return False
+    for f in pr_files:
+        fname = str(f.get("filename") or "")
+        if not fname or f.get("previous_filename") or str(f.get("status") or "") not in ("added", "modified"):
+            return False
+        if not TEST_PATH_RE.search(fname) or matches_unattended_funds_deny_list(fname):
+            return False
+        patch = f.get("patch")
+        if not isinstance(patch, str):
+            return False
+        _, removed = _split_patch_lines(patch)
+        if any(ASSERTION_LINE_RE.search(ln) for ln in removed):
+            return False
+    return True
+
+
 def classify_pr_tier(
     *,
     repo: str,
@@ -1337,9 +1402,13 @@ def classify_pr_tier(
     reasons: list[str] = []
     categories: set[str] = set()
     uncertain = False
+    repo_level_done = False
+    red_beyond_repo = False  # a RED mark raised after the repo-level checks (file or post-loop rule)
 
     def mark(level: str, reason: str, category: str, is_uncertain: bool = False) -> None:
-        nonlocal tier, uncertain
+        nonlocal tier, uncertain, red_beyond_repo
+        if repo_level_done and level == TIER_RED:
+            red_beyond_repo = True
         tier = _bump_tier(tier, level)
         if reason and reason not in reasons:
             reasons.append(reason)
@@ -1352,6 +1421,7 @@ def classify_pr_tier(
         mark(TIER_RED, "changes the coordinator itself; owner approval needed", "coordinator_self")
     if pol.get("merge_deploys"):
         mark(TIER_RED, "merging this repository deploys; owner approval needed", "production_deploy")
+    repo_level_done = True
 
     if not isinstance(pr_files, list) or not pr_files:
         mark(TIER_RED, "uncertain classification: missing PR file list", "uncertain", is_uncertain=True)
@@ -1601,6 +1671,25 @@ def classify_pr_tier(
         desc = str(risk.get("description") or "")
         if "needs owner-approved" in desc and "or agent-approved" not in desc and tier == TIER_GREEN:
             mark(TIER_RED, f"risk-gate: {desc}", "risk_gate_owner")
+
+    # Docs-only / tests-only downgrade: RED caused solely by repo-level reasons becomes YELLOW.
+    if (
+        tier == TIER_RED
+        and not uncertain
+        and not red_beyond_repo
+        and categories <= (_DOWNGRADE_REPO_CATEGORIES | {"ordinary_docs", "ordinary_code"})
+    ):
+        paths_all = [p for f in pr_files for p in (str(f.get("filename") or ""), str(f.get("previous_filename") or "")) if p]
+        if paths_all and all(is_docs_only_path(p) for p in paths_all):
+            tier = TIER_YELLOW
+            categories -= _DOWNGRADE_REPO_CATEGORIES
+            categories.add("docs_only_downgrade")
+            reasons.append("docs-only change; RED downgraded to YELLOW")
+        elif tests_only_downgrade_ok(repo, pol, pr_files):
+            tier = TIER_YELLOW
+            categories -= _DOWNGRADE_REPO_CATEGORIES
+            categories.add("tests_only_downgrade")
+            reasons.append("tests-only change; RED downgraded to YELLOW")
 
     if not reasons:
         if "dependabot_patch_minor" in categories:

@@ -481,6 +481,114 @@ class NotificationTierClassifierTests(unittest.TestCase):
         self.assertEqual(classify_pr_tier(repo=REPO, pr=pr_claim, pr_files=[live_switch], pol={})["tier"], TIER_RED)
 
 
+class DocsAndTestsDowngradeTests(unittest.TestCase):
+    """Docs-only / tests-only PRs in repos that are RED for repo-level reasons drop to YELLOW, never wider."""
+
+    DEPLOY_POL = {"merge_deploys": True}
+
+    def classify(self, files, pol=None, repo=REPO, **kw):
+        return classify_pr_tier(
+            repo=repo, pr={"changed_files": len(files)}, pr_files=files,
+            pol=pol if pol is not None else dict(self.DEPLOY_POL), **kw,
+        )
+
+    def test_docs_only_downgrades_red_to_yellow(self):
+        files = [
+            make_file("README.md", "@@ -1,0 +1,1 @@\n+hello\n"),
+            make_file("docs/guide/setup.md", "@@ -1,1 +1,1 @@\n-a\n+b\n"),
+        ]
+        res = self.classify(files)
+        self.assertEqual(res["tier"], TIER_YELLOW, res)
+        self.assertIn("docs_only_downgrade", res["categories"])
+        self.assertNotIn("production_deploy", res["categories"])
+        # Coordinator repo too.
+        res = self.classify(files, pol={}, is_coordinator_repo=True)
+        self.assertEqual(res["tier"], TIER_YELLOW, res)
+
+    def test_docs_instruction_and_governance_files_stay_red(self):
+        for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "sub/AGENTS.md", ".github/pull_request_template.md",
+                     "governance/README.md", "policy.json", "policy-extra.json", "CODEOWNERS", ".github/CODEOWNERS"):
+            with self.subTest(name=name):
+                res = self.classify([make_file(name, "@@ -1,0 +1,1 @@\n+x\n")])
+                self.assertEqual(res["tier"], TIER_RED, res)
+        mixed = self.classify([
+            make_file("docs/a.md", "@@ -1,0 +1,1 @@\n+x\n"),
+            make_file("AGENTS.md", "@@ -1,0 +1,1 @@\n+x\n"),
+        ])
+        self.assertEqual(mixed["tier"], TIER_RED, mixed)
+
+    def test_docs_on_configured_red_or_owner_paths_stay_red(self):
+        f = [make_file("docs/runbook.md", "@@ -1,0 +1,1 @@\n+x\n")]
+        for key in ("red_paths", "owner_paths"):
+            with self.subTest(key=key):
+                res = self.classify(f, pol={"merge_deploys": True, key: ["docs/runbook.md"]})
+                self.assertEqual(res["tier"], TIER_RED, res)
+
+    def test_docs_mixed_with_code_or_uncertain_keeps_red(self):
+        res = self.classify([
+            make_file("docs/a.md", "@@ -1,0 +1,1 @@\n+x\n"),
+            make_file("src/app.py", "@@ -1,0 +1,1 @@\n+x = 1\n"),
+        ])
+        self.assertEqual(res["tier"], TIER_RED, res)
+        truncated = classify_pr_tier(
+            repo=REPO, pr={"changed_files": 3}, pol=dict(self.DEPLOY_POL),
+            pr_files=[make_file("docs/a.md", "@@ -1,0 +1,1 @@\n+x\n")],
+        )
+        self.assertEqual(truncated["tier"], TIER_RED, truncated)
+        no_patch = {"filename": "docs/a.md", "status": "modified", "additions": 3, "deletions": 0}
+        self.assertEqual(self.classify([no_patch])["tier"], TIER_RED)
+
+    def test_docs_downgrade_never_raises_a_non_red_tier(self):
+        res = self.classify([make_file("docs/a.md", "@@ -1,0 +1,1 @@\n+x\n")], pol={})
+        self.assertEqual(res["tier"], TIER_GREEN, res)
+
+    def test_tests_only_downgrade_in_non_funds_repo(self):
+        files = [
+            make_file("tests/test_widget.py", "@@ -1,0 +1,2 @@\n+def test_new():\n+    assert 1 == 1\n", status="added"),
+            make_file("src/widget.test.js", "@@ -1,1 +1,2 @@\n x\n+expect(1).toBe(1)\n"),
+        ]
+        res = self.classify(files)
+        self.assertEqual(res["tier"], TIER_YELLOW, res)
+        self.assertIn("tests_only_downgrade", res["categories"])
+
+    def test_tests_only_in_funds_path_repo_stays_red(self):
+        files = [make_file("tests/test_widget.py", "@@ -1,0 +1,1 @@\n+assert True\n")]
+        for label, repo, pol in (
+            ("policy flag", REPO, {"merge_deploys": True, "funds_path_repo": True}),
+            ("declared funds paths", REPO, {"merge_deploys": True, "funds_paths": ["src/engine/"]}),
+            ("funds-like repo name", "acme/trading-engine", {"merge_deploys": True}),
+            ("deny-listed repo name", "acme/QuantRuntimeSettings", {"merge_deploys": True}),
+        ):
+            with self.subTest(case=label):
+                res = self.classify(files, pol=pol, repo=repo)
+                self.assertEqual(res["tier"], TIER_RED, res)
+        funds_test_path = self.classify([make_file("tests/trading/test_orders.py", "@@ -1,0 +1,1 @@\n+assert True\n")])
+        self.assertEqual(funds_test_path["tier"], TIER_RED, funds_test_path)
+
+    def test_tests_only_with_deletion_rename_or_assertion_removal_stays_red(self):
+        cases = {
+            "deleted file": make_file("tests/test_old.py", "@@ -1,1 +0,0 @@\n-assert 1\n", status="removed"),
+            "renamed file": make_file("tests/test_new.py", "", status="renamed", previous_filename="tests/test_old.py"),
+            "python assert removed": make_file("tests/test_a.py", "@@ -1,2 +1,1 @@\n x = 1\n-assert x == 1\n"),
+            "assertEqual removed": make_file("tests/test_a.py", "@@ -1,1 +1,1 @@\n-self.assertEqual(a, b)\n+pass\n"),
+            "expect removed": make_file("src/a.test.ts", "@@ -1,1 +1,1 @@\n-  expect(a).toBe(b);\n+  noop();\n"),
+            "test function removed": make_file("tests/test_a.py", "@@ -1,2 +1,0 @@\n-def test_it():\n-    pass\n"),
+        }
+        for label, fobj in cases.items():
+            with self.subTest(case=label):
+                res = self.classify([fobj])
+                self.assertEqual(res["tier"], TIER_RED, res)
+
+    def test_tests_mixed_with_code_or_skip_added_stays_red(self):
+        res = self.classify([
+            make_file("tests/test_a.py", "@@ -1,0 +1,1 @@\n+assert 1\n"),
+            make_file("src/app.py", "@@ -1,0 +1,1 @@\n+x = 1\n"),
+        ])
+        self.assertEqual(res["tier"], TIER_RED, res)
+        skip = self.classify([make_file("tests/test_a.py", "@@ -1,0 +1,2 @@\n+@unittest.skip('x')\n+def test_a(): pass\n")])
+        self.assertEqual(skip["tier"], TIER_RED, skip)
+
+
 class CrossVendorReviewTests(unittest.TestCase):
     def test_vendor_resolution_and_parsing(self):
         vmap = parse_vendor_map("bot-a[bot]=openai,bot-b[bot]=google")
