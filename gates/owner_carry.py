@@ -100,3 +100,13 @@ def carried_note(record, head_sha: str) -> str:
         f"; owner-approved carried {str(record.get('old_head'))[:7]}->{head_sha[:7]},"
         f" patch-id {str(record.get('patch_id'))[:12]}"
     )
+
+
+def on_base(gh, repo, ancestor, base):
+    """Check ancestry against a pinned base SHA, including commits on the second parent."""
+    if not all(re.fullmatch(r"[0-9a-f]{40}", x or "") for x in (ancestor, base)):
+        return False
+    if ancestor == base:
+        return True
+    comparison = gh.get(f"/repos/{repo}/compare/{ancestor}...{base}")
+    return isinstance(comparison, dict) and comparison.get("status") in ("ahead", "identical")

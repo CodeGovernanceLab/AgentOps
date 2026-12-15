@@ -13,6 +13,9 @@ import urllib.request
 from pathlib import Path
 
 BIN_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN_DIR.parent))
+from gates.daily import deliver_cards, digest_item_tag, live_checks
+
 API = "https://api.github.com"
 TELEGRAM_API = "https://api.telegram.org"
 STATE_MARK = "<!-- agentops-state "
@@ -51,86 +54,62 @@ def parse_coordinator_state(comments: list[dict], coordinator_login: str) -> dic
     return obj
 
 
+def waiting_timed_out(st, head, now, hours):
+    if st.get("ci_waiting_head") != head:
+        return False
+    since = parse_iso(st.get("ci_waiting_since"))
+    return st.get("ci_waiting_timed_out") or (
+        hours > 0 and since and now - since >= dt.timedelta(hours=hours)
+    )
+
+
 def select_daily_red_digest_items(
-    prs: list[dict],
-    *,
-    comments_fn,
-    coordinator_login: str = "cgl-agent-coordinator",
-    now: dt.datetime | None = None,
-    ci_wait_timeout_hours: float = 2.0,
-) -> list[dict]:
-    """Select daily digest items whose live head SHA still matches recorded state.
-
-    Includes:
-    - open non-urgent RED and escalated YELLOW PRs (`needs-human`, `escalated_head == head_sha`);
-    - open PRs waiting on pending CI past `ci_wait_timeout_hours` (`ci_waiting_head == head_sha`,
-      included at most once per head SHA via `ci_waiting_digest_head`).
-    A changed head SHA drops the item from the batch so stale entries cannot be queued.
-    """
-    now_dt = now or dt.datetime.now(dt.timezone.utc)
-    items: list[dict] = []
-    for pr in prs or []:
-        if pr.get("state", "open").lower() != "open" or pr.get("draft"):
+    prs, *, comments_fn, inspect_fn, coordinator_items=None,
+    coordinator_login="cgl-agent-coordinator", now=None, ci_wait_timeout_hours=2.0,
+):
+    """Return only live approvals. Send CI timeouts and stalled work to a separate queue."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    items = []
+    for pr in prs:
+        if pr.get("state") != "open" or pr.get("draft") or pr.get("merged_at") or pr.get("merged"):
             continue
-        labels = {
-            (lbl.get("name") if isinstance(lbl, dict) else str(lbl))
-            for lbl in (pr.get("labels") or [])
-        }
-        if "do-not-merge/hold" in labels or "owner-approved" in labels:
+        labels = {x["name"] if isinstance(x, dict) else x for x in pr.get("labels", [])}
+        repo, num = pr.get("repo"), pr.get("number")
+        head = (pr.get("head") or {}).get("sha") or ""
+        if "do-not-merge/hold" in labels or not repo or not num or not re.fullmatch(r"[0-9a-f]{40}", head):
             continue
-        repo = str(pr.get("repo") or "")
-        num = pr.get("number")
-        head_sha = str(((pr.get("head") or {}).get("sha")) or "").strip().lower()
-        if not repo or not isinstance(num, int) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+        cid, st, raw = parse_coordinator_state_comment(comments_fn(repo, num), coordinator_login)
+        current = "needs-human" in labels and st.get("escalated_head") == head
+        reason = str(st.get("escalated") or "") if current else ""
+        tier = st.get("tier") or ("YELLOW" if st.get("yellow_escalated") else "RED")
+        daily = current and (st.get("card_urgency") == "daily_digest" or
+                             (tier == "YELLOW" and st.get("card_urgency") != "immediate"))
+        stalled = reason.lower().startswith(("no progress", "waiting on ci"))
+        timeout = waiting_timed_out(st, head, now, ci_wait_timeout_hours)
+        if not (daily or stalled or timeout):
             continue
-        comments = comments_fn(repo, num) or []
-        cid, st, raw_body = parse_coordinator_state_comment(comments, coordinator_login)
-        if not st:
+        item = dict(repo=repo, number=num, head_sha=head, title=pr.get("title", "")[:180],
+                    url=f"https://github.com/{repo}/pull/{num}", reason=reason or "Owner review", tier=tier)
+        status, required = inspect_fn(pr, st, labels) if not stalled else ("stalled", [])
+        if status == "approved":
             continue
-
-        if "needs-human" in labels:
-            urgency = str(st.get("card_urgency") or "").strip().lower()
-            tier = str(st.get("tier") or ("YELLOW" if st.get("yellow_escalated") else "RED")).strip().upper()
-            is_digest_red = urgency == "daily_digest"
-            is_escalated_yellow = tier == "YELLOW" and urgency != "immediate"
-            esc_head = str(st.get("escalated_head") or "").strip().lower()
-            if (is_digest_red or is_escalated_yellow) and esc_head and esc_head == head_sha:
-                items.append({
-                    "repo": repo,
-                    "number": num,
-                    "tier": tier if tier in ("RED", "YELLOW") else "RED",
-                    "kind": "approval",
-                    "title": str(pr.get("title") or "").strip(),
-                    "url": str(pr.get("html_url") or f"https://github.com/{repo}/pull/{num}"),
-                    "head_sha": head_sha,
-                    "reason": str(st.get("escalated") or ("YELLOW escalated review" if is_escalated_yellow else "non-urgent RED owner decision")),
-                })
+        if stalled or status != "ready":
+            kind = "no_progress" if reason.lower().startswith("no progress") else "waiting_on_ci"
+            if kind == "waiting_on_ci" and st.get("ci_waiting_digest_head") == head:
                 continue
-
-        ci_head = str(st.get("ci_waiting_head") or "").strip().lower()
-        ci_digested = str(st.get("ci_waiting_digest_head") or "").strip().lower()
-        if ci_head == head_sha and ci_digested != head_sha:
-            timed_out = bool(st.get("ci_waiting_timed_out"))
-            if not timed_out and ci_wait_timeout_hours > 0:
-                since = parse_iso(str(st.get("ci_waiting_since") or ""))
-                if since is not None and (now_dt - since) >= dt.timedelta(hours=ci_wait_timeout_hours):
-                    timed_out = True
-            if timed_out:
-                items.append({
-                    "repo": repo,
-                    "number": num,
-                    "tier": "CI",
-                    "kind": "waiting_on_ci",
-                    "title": str(pr.get("title") or "").strip(),
-                    "url": str(pr.get("html_url") or f"https://github.com/{repo}/pull/{num}"),
-                    "head_sha": head_sha,
-                    "reason": "waiting on CI",
-                    "comment_id": cid,
-                    "state": st,
-                    "comment_body": raw_body,
-                })
-    items.sort(key=lambda it: (it["repo"], it["number"]))
-    return items
+            if kind == "waiting_on_ci":
+                item["reason"] = "CI or approval evidence unavailable" if status == "unknown" else "waiting on CI"
+            if coordinator_items is not None:
+                coordinator_items.append(dict(item, kind=kind, comment_id=cid, state=st, comment_body=raw))
+            continue
+        if not daily or tier not in ("RED", "YELLOW") or st.get("escalated_can_approve") is False:
+            continue
+        # A stale label needs a fresh Owner event. Posting the same label again is a no-op.
+        stale = "owner-approved" in labels
+        deploy = ("deploy" in reason.lower() or "production_deploy" in (st.get("card_categories") or [])
+                  or any("deploy" in label.lower() for label in labels))
+        items.append(dict(item, kind="approval", stale=stale, deploy=deploy, required=required))
+    return sorted(items, key=lambda it: (it["repo"], it["number"]))
 
 
 def mark_ci_waiting_digested(items: list[dict], *, patch_comment_fn) -> int:
@@ -159,19 +138,21 @@ def build_daily_red_digest_messages(
     *,
     locale: str = "en",
     max_chars: int = 3800,
+    coordinator: bool = False,
 ) -> list[str]:
     """Format daily RED digest items into bounded plain-text Telegram messages with links only."""
+    items = [i for i in items if (i.get("kind", "approval") != "approval") == coordinator]
     if not items:
         return []
     zh = str(locale or "en").lower().startswith("zh")
-    header_budget = 96
+    header_budget = 120
     chunks: list[list[dict]] = []
     cur: list[dict] = []
     cur_len = header_budget
     for item in items:
         head12 = item["head_sha"][:12]
         reason = item["reason"][:100] + ("..." if len(item["reason"]) > 100 else "")
-        block_len = len(f"[999] {item['repo']}#{item['number']} [head:{head12}] — {reason}\n{item['url']}\n")
+        block_len = 32 + len(f"[999] {item['repo']}#{item['number']} [head:{head12}] — {reason}\n{item['url']}\n")
         if cur and (cur_len + block_len > max_chars):
             chunks.append(cur)
             cur = [item]
@@ -191,15 +172,12 @@ def build_daily_red_digest_messages(
             if zh else
             f"🗓️ [RED Daily Digest{part_suffix}] Non-urgent approvals ({len(chunk)}/{len(items)} item(s); open links to review)"
         )
+        if coordinator:
+            header = ("协调员日报，Owner 无需操作" if zh else "Daily digest for the coordinator, no action needed") + part_suffix
         lines = [header, ""]
         for idx, item in enumerate(chunk, 1):
             head12 = item["head_sha"][:12]
-            if item.get("kind") == "waiting_on_ci":
-                tier_tag = "[等待 CI] " if zh else "[waiting on CI] "
-            elif item.get("tier") == "YELLOW":
-                tier_tag = "[YELLOW] "
-            else:
-                tier_tag = ""
+            tier_tag = digest_item_tag(item, zh)
             reason = item["reason"][:100] + ("..." if len(item["reason"]) > 100 else "")
             lines.append(f"[{idx}] {tier_tag}{item['repo']}#{item['number']} [head:{head12}] — {reason}")
             lines.append(item["url"])
@@ -317,8 +295,7 @@ def gh_get_pages(token: str, path: str, key: str | None = None):
     return items
 
 
-def list_owner_open_prs(owner: str):
-    token = token_for(owner)
+def list_owner_open_prs(owner, token, repositories):
     repos = []
     try:
         inst_repos = gh_get_pages(token, "/installation/repositories?per_page=100", key="repositories")
@@ -351,10 +328,57 @@ def list_owner_open_prs(owner: str):
                 print(f"warning: skipping {full} ({exc.code})", file=sys.stderr)
                 continue
             raise
+        repositories.append(full)
         for pr in open_prs:
             pr["repo"] = full
             prs.append(pr)
     return prs
+
+
+def recent_disables(repo, token, coordinator, end):
+    """Catch out-of-band disables. The ops path already reported its own successful requests."""
+    start = end - dt.timedelta(days=1)
+    workflows = gh_get_pages(token, f"/repos/{repo}/actions/workflows?per_page=100", "workflows")
+    comments = None
+    for workflow in workflows:
+        state = workflow.get("state")
+        changed = parse_iso(workflow.get("updated_at"))
+        if state not in ("disabled_inactivity", "disabled_manually") or not changed or not start <= changed < end:
+            continue
+        name = workflow["path"].split("/")[-1]
+        if state == "disabled_manually":
+            if comments is None:
+                since = start.strftime("%Y-%m-%dT%H:%M:%SZ")
+                comments = gh_get_pages(token, f"/repos/{repo}/issues/comments?since={since}&per_page=100")
+            if any(ops_confirmed(c, coordinator, name, changed) for c in comments):
+                continue
+        yield f"⚠️ [AgentOps] Workflow disabled ({state})\n{repo} · {name}\nhttps://github.com/{repo}/actions/workflows/{name}"
+
+
+def ops_confirmed(comment, coordinator, name, changed):
+    user = comment.get("user") or {}
+    if user.get("type") != "Bot" or norm_login(user.get("login")) != norm_login(coordinator):
+        return False
+    posted = parse_iso(comment.get("created_at"))
+    body = comment.get("body") or ""
+    return (posted and dt.timedelta(0) <= posted - changed <= dt.timedelta(minutes=10)
+            and body.startswith("Autoland:\n")
+            and re.search(rf"^- `disable {re.escape(name)}` on `[^\n]+`: done$", body, re.M))
+
+
+def alert_disables(repositories, tokens, coordinator, tg_token, tg_chat):
+    # Use the scheduled UTC boundary so small variations in job start time do not leave gaps.
+    now = dt.datetime.now(dt.timezone.utc)
+    end = now.replace(hour=1, minute=0, second=0, microsecond=0)
+    if end > now:
+        end -= dt.timedelta(days=1)
+    for repo in repositories:
+        try:
+            for text in recent_disables(repo, tokens[repo.split("/")[0].lower()], coordinator, end):
+                if not send_telegram_digest(tg_token, tg_chat, text):
+                    print("warning: workflow disable alert failed", file=sys.stderr)
+        except (OSError, ValueError, KeyError):
+            print(f"warning: cannot check disabled workflows in {repo}", file=sys.stderr)
 
 
 def main() -> int:
@@ -366,11 +390,11 @@ def main() -> int:
     coordinator_login = os.environ.get("AGENTOPS_COORDINATOR_LOGIN", "cgl-agent-coordinator").strip()
     locale = os.environ.get("AGENTOPS_TELEGRAM_LOCALE", "en").strip().lower()
     dry_run = os.environ.get("AGENTOPS_DRY_RUN", "").lower() in ("1", "true", "yes")
-    all_prs = []
+    all_prs, repositories = [], []
     owner_tokens: dict[str, str] = {}
     for owner in owners:
         owner_tokens[owner.lower()] = token_for(owner)
-        all_prs.extend(list_owner_open_prs(owner))
+        all_prs.extend(list_owner_open_prs(owner, owner_tokens[owner.lower()], repositories))
     needs_human, stalled = classify_prs(all_prs, stalled_hours=stalled_hours)
     body = format_digest(needs_human, stalled, stalled_hours=stalled_hours)
 
@@ -384,9 +408,11 @@ def main() -> int:
             return []
 
     ci_wait_timeout_hours = float(os.environ.get("AGENTOPS_CI_WAIT_TIMEOUT_HOURS", "2"))
+    coordinator_items = []
     daily_red_items = select_daily_red_digest_items(
         all_prs,
-        comments_fn=fetch_comments,
+        comments_fn=fetch_comments, inspect_fn=live_checks(owner_tokens, os.environ),
+        coordinator_items=coordinator_items,
         coordinator_login=coordinator_login,
         ci_wait_timeout_hours=ci_wait_timeout_hours,
     )
@@ -414,14 +440,19 @@ def main() -> int:
         except (urllib.error.URLError, TimeoutError, OSError):
             return False
 
-    if daily_red_items and tg_token and tg_chat and not dry_run:
-        all_sent = True
-        for tg_text in build_daily_red_digest_messages(daily_red_items, locale=locale):
-            if not send_telegram_digest(tg_token, tg_chat, tg_text):
-                all_sent = False
+    if tg_token and tg_chat and not dry_run:
+        fallback = deliver_cards(tg_token, tg_chat, daily_red_items)
+        for message in build_daily_red_digest_messages(fallback, locale=locale):
+            if not send_telegram_digest(tg_token, tg_chat, message):
                 print("warning: daily RED digest Telegram delivery failed", file=sys.stderr)
-        if all_sent:
-            mark_ci_waiting_digested(daily_red_items, patch_comment_fn=patch_comment)
+        messages = build_daily_red_digest_messages(coordinator_items, locale=locale, coordinator=True)
+        sent = [send_telegram_digest(tg_token, tg_chat, msg) for msg in messages]
+        if all(sent):
+            mark_ci_waiting_digested(coordinator_items, patch_comment_fn=patch_comment)
+        else:
+            print("warning: coordinator digest Telegram delivery failed", file=sys.stderr)
+
+        alert_disables(repositories, owner_tokens, coordinator_login, tg_token, tg_chat)
 
     if not body:
         print("No actionable exceptions.")

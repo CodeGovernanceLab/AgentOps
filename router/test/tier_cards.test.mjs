@@ -46,17 +46,16 @@ test("RED card displays [RED] tier badge and plain-language money/trading/loosen
   assert.equal(zh.tier, "RED");
   assert.equal(zh.canApprove, true);
   const zhLines = zh.text.split("\n");
-  assert.equal(zhLines.length, 5);
-  assert.equal(zhLines[0], "🔴 [RED] 需要你批 · acme/app#55");
-  assert.equal(zhLines[1], "改了什么：放开了实盘开关");
-  assert.equal(zhLines[2], "风险：可能导致真实下单（可一键回滚）");
-  assert.equal(zhLines[3], "CI 4过 · 改 1 个文件 (+1/-1)");
-  assert.equal(zhLines[4], "🔗 https://github.com/acme/app/pull/55");
+  assert.deepEqual(zhLines, [
+    "🔴 [RED] · acme/app#55 · 改了什么：放开了实盘开关。",
+    "最坏情况：可能导致真实下单。",
+    "请你决定：请核对差异后选择批准、暂缓或关闭。",
+  ]);
   assert.doesNotMatch(zh.text, /📌 干了什么|⚠️ 最大风险|💡 建议|📎 体检|AI提醒/);
 
   const en = buildDecisionCardPayload(makeCommentPayload(body), "cgl-agent-coordinator", "en", true);
-  assert.match(en.text, /^🔴 \[RED\] Action needed · app #55/);
-  assert.match(en.text, /Touches money, trading, live switches/);
+  assert.match(en.text, /^🔴 \[RED\] · acme\/app#55/);
+  assert.match(en.text, /Worst case: 可能导致真实下单/);
 });
 
 test("Escalated YELLOW cards are suppressed from immediate Telegram push (batched into daily digest)", () => {
@@ -99,7 +98,7 @@ test("GREEN card is suppressed and missing/uncertain tier defaults to RED", () =
   ].join("\n");
   const fallback = buildDecisionCardPayload(makeCommentPayload(unknownBody, 58), "cgl-agent-coordinator", "en", false);
   assert.equal(fallback.tier, "RED");
-  assert.match(fallback.text, /^🔴 \[RED\] Action needed · app #58/);
+  assert.match(fallback.text, /^🔴 \[RED\] · acme\/app#58/);
   assert.match(fallback.text, /Classification uncertain \(defaulted to RED\)/);
 });
 
@@ -128,6 +127,7 @@ test("Two-step confirmation Cancel strips confirmation banner cleanly in both lo
   const kb = await buildInitialKeyboard(card, secret, nowSec);
   const tgCalls = [];
   const fakeFetch = async (url, init) => {
+    if (url.startsWith("https://api.github.com/")) return Response.json({ state: "open", head: { sha: HEAD_SHA } });
     tgCalls.push([url.split("/").pop(), JSON.parse(init.body)]);
     return new Response(JSON.stringify({ ok: true }), { status: 200 });
   };
@@ -142,6 +142,7 @@ test("Two-step confirmation Cancel strips confirmation banner cleanly in both lo
 
   await handleTelegramWebhook(cbReq(kb.inline_keyboard[0][0].callback_data, card.text), env, fakeFetch, nowSec);
   const step1 = tgCalls.find(([m]) => m === "editMessageText")[1];
+  assert.equal(step1.text.split("\n").length, 3);
   assert.match(step1.text, /⚠️ 二步确认/);
   const cancelData = step1.reply_markup.inline_keyboard[0][1].callback_data;
 
@@ -208,7 +209,7 @@ test("RED PR card with failing/pending CI or ci_passed=false is suppressed, whil
   assert.match(incident, /生产运行告警/);
 });
 
-test("Chinese RED card shows AI caution line ONLY for concrete diff problems, never for pending/approval-gate checks", () => {
+test("Chinese RED card shows AI caution in the risk line ONLY for concrete diff problems, never for pending/approval-gate checks", () => {
   const makeZhCard = (brief, aiReview = "0 条意见（建议性）") => buildDecisionCardPayload(makeCommentPayload([
     "@boss needs a human: touches production deploy workflow.",
     "",
@@ -223,17 +224,17 @@ test("Chinese RED card shows AI caution line ONLY for concrete diff problems, ne
     `<!-- agentops-decision {"ci_passed":true,"deploy":true,"head_sha":"${HEAD_SHA}","pr":64,"repo":"acme/app","tier":"RED","urgency":"immediate"} -->`,
   ].join("\n"), 64), "cgl-agent-coordinator", "zh", true);
 
-  // 1) Generic hold/CI/risk-gate comment in part 3 -> suppressed; stays strictly 5 lines.
+  // 1) Generic hold/CI/risk-gate comment in part 3 -> suppressed; stays strictly 3 lines.
   const ciNoise = makeZhCard("新增部署审批环境；仅影响发布流程，可一键回滚；建议先暂缓，等 risk-gate 和 CI 全绿");
-  assert.equal(ciNoise.text.split("\n").length, 5);
+  assert.equal(ciNoise.text.split("\n").length, 3);
   assert.doesNotMatch(ciNoise.text, /AI提醒/);
 
   // 2) Pending / approval-gate mention even with explicit prefix -> suppressed.
   const gateNoise = makeZhCard("新增部署审批环境；影响发布流程，可一键回滚；问题：仍在等待 owner-approved 审批门禁");
-  assert.equal(gateNoise.text.split("\n").length, 5);
+  assert.equal(gateNoise.text.split("\n").length, 3);
   assert.doesNotMatch(gateNoise.text, /AI提醒/);
 
-  // 3) Concrete diff defect -> shown as AI提醒 line.
+  // 3) Concrete diff defect -> shown in the risk line.
   const realBug = makeZhCard("修改部署环境权限校验；若误判可能放行非主干部署，可回滚；问题：权限判断漏掉空值校验，可能导致越权");
-  assert.match(realBug.text, /^⚠️ AI提醒：权限判断漏掉空值校验，可能导致越权$/m);
+  assert.match(realBug.text, /^最坏情况：权限判断漏掉空值校验，可能导致越权/m);
 });

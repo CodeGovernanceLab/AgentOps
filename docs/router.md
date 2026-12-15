@@ -118,11 +118,15 @@ in Telegram without opening GitHub:
 4. **Telegram card tiers**:
    - Every Owner Decision Card carries its tier (`🔴 [RED]` or `🟡 [YELLOW]`); missing or
      unrecognized tiers default to `RED`. `GREEN` cards are never sent (weekly report only).
+   - PR cards use three lines for the change, the worst case and the requested action.
+     The store tracks Telegram message IDs. PR webhooks update single cards and batch
+     entries when the head changes or a PR is held, marked approved, merged, closed,
+     reopened or converted to draft. The first tap and confirmation both check live state.
 5. **Batch approval card** (automatic once the Durable Object binding exists):
    - `wrangler.toml` binds the `ApprovalBatchStore` Durable Object as `APPROVAL_BATCH_STORE`
      (SQLite-backed, migration `v1`; created by the next deploy, no secret needed). Without the
      binding the router keeps sending one single card per RED PR.
-   - A PR is READY when its RED card was sent (green CI, #118), the live PR is open at the card's
+   - A PR is READY when it has a RED or daily escalated YELLOW decision, it is open at the card's
      head, every non-gate check is green, it has no `do-not-merge/hold`, and `owner-approved` is
      not yet on it. Deploy-flagged PRs are never batched (they keep the single card and its
      deploy warning).
@@ -147,11 +151,10 @@ in Telegram without opening GitHub:
    - Deploy-marked PRs never batch: a deploy label, or a deploy-flagged decision comment for the
      current head, is re-checked at confirm (the item is skipped), and a deploy-flagged card for
      an item already pooled or batched removes it from both and bumps the batch version.
-   - Design notes (review ruling, deliberately not done): the router does not resolve the full
-     required-check list. The label only records the Owner's approval; Autoland independently
-     requires every required check before any merge, so a missing or failed check still blocks the
-     merge. The read-to-write race is covered by head binding: the clearing-label/risk-gate counts
-     `owner-approved` only on the head it was applied to, so a head change after the write voids it.
+   - Autoland resolves required checks independently before merging. Daily batches also
+     retain the required contexts supplied by the digest and recheck them at confirmation.
+     A new head requires fresh approval unless it passes the verified same-diff base
+     update checks in [workflow.md](workflow.md).
 6. **Register the Telegram webhook** (once, pointing to `/telegram` on the router URL):
    ```sh
    curl -sS "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
@@ -166,3 +169,23 @@ Security guarantees:
   the PR is no longer open or `head_sha` changed.
 - Batch approvals re-read and validate every PR immediately before its own write; a batch can be
   used once and expires after 72 hours.
+
+## Daily delivery
+
+The scheduled digest verifies non-urgent RED and escalated YELLOW decisions against
+the live head, CI, policy, branch checks and Owner evidence. Pending CI timeouts and
+stalled fixes go in a separate Coordinator message. A stale label requires the Owner
+to renew approval on GitHub because adding an existing label creates no new event.
+
+Both environments must use the same Telegram bot and chat. The digest discovers the
+registered HTTPS `/telegram` webhook through `getWebhookInfo` and sends groups of up to
+eight items to `/daily` on that origin. The router checks a purpose-specific HMAC
+using the shared bot token, a five-minute timestamp, the chat and allowed owners.
+The endpoint can only send cards. Two or more eligible items share the existing
+batch approval flow. A single eligible item gets its own card. If interactive delivery
+is unavailable, the digest sends review links directly to the configured chat.
+
+Successful Builder ops requests with a note are grouped by the same Durable Object
+in fixed ten-minute UTC windows. The router reads the signed Coordinator result
+comment and sends one informational message when the window closes. See
+[design.md](design.md#ops-workflows-agents-can-request) for unexpected disables.

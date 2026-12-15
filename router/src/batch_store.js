@@ -6,6 +6,9 @@
 // All operations run through one promise chain, so `claim` is atomic even without input gates:
 // a batch can be claimed exactly once and a concurrent double confirm cannot approve twice.
 
+import { flushToggles, queueToggle, toggleSummary } from "./toggles.js";
+import { tgApi } from "./telegram.js";
+
 export const MAX_BATCH_ITEMS = 8;
 const POOL_PREFIX = "pool:";
 const BATCH_PREFIX = "batch:";
@@ -27,6 +30,17 @@ export class BatchStoreCore {
   async call(op, args = {}) {
     const a = args || {};
     switch (op) {
+      case "ops": return this.run(() => queueToggle(this.storage, a.receipt, Date.now()));
+      case "daily_skips": return this.run(async () => {
+        const skipped = [];
+        for (const [i, it] of a.items.entries()) {
+          const pool = await this.storage.get(POOL_PREFIX + it.repo + "#" + it.number);
+          if (pool?.skip && pool.head === it.head_sha) skipped.push(i);
+        }
+        return { skipped };
+      });
+      case "remember": return this.run(() => this.remember(a));
+      case "pr_change": return this.run(() => this.prChange(a));
       case "pool_add": return this.run(() => this.poolAdd(a.item, a.nowSec));
       case "pool_set_msg": return this.run(() => this.poolSetMsg(a.key, a.head, a.messageId, a.chatId));
       case "pool_remove": return this.run(() => this.poolRemove(a.keys));
@@ -41,6 +55,32 @@ export class BatchStoreCore {
       case "batch_claim": return this.run(() => this.batchClaim(a.id, a.ver, a.nowSec));
       default: return { ok: false, error: "bad_op" };
     }
+  }
+
+  async remember({ key, card }) {
+    const cards = await this.storage.get("card:" + key) || [];
+    await this.storage.put("card:" + key, [...cards.slice(-7), card]);
+    return { ok: true };
+  }
+
+  async prChange({ key, head, status, action, nowSec }) {
+    const affected = it => it.key === key && (action === "synchronize" ? it.head !== head :
+      !head || !it.head || it.head === head || ["closed", "reopened"].includes(action));
+    const pool = await this.storage.get(POOL_PREFIX + key);
+    if (pool && affected(pool) && !pool.skip) await this.storage.delete(POOL_PREFIX + key);
+    const cards = (await this.storage.get("card:" + key) || []).filter(affected);
+    if (pool?.single_msg && affected(pool) && !cards.some(c => c.message_id === pool.single_msg)) {
+      cards.push({ chat_id: pool.single_chat, message_id: pool.single_msg, text: key + "\n" + pool.summary });
+    }
+    const batches = [];
+    for (const [k, b] of await this.storage.list({ prefix: BATCH_PREFIX })) {
+      if (!b.message_id || !b.items.some(affected)) continue;
+      const items = b.items.map(i => affected(i) ? { ...i, skipped: true, status } : i);
+      const next = { ...b, items, ver: b.ver + 1 };
+      await this.storage.put(k, next);
+      batches.push({ ...next, expired: nowSec > next.exp });
+    }
+    return { ok: true, cards, batches };
   }
 
   // ---- pool of READY items waiting for a second one ----
@@ -121,7 +161,7 @@ export class BatchStoreCore {
     const items = (batch.items || []).slice(0, MAX_BATCH_ITEMS).map((i) => ({ ...i, skipped: false }));
     const rec = { id: batch.id, ver: 1, items, exp: batch.exp, used: false, created: nowSec };
     await this.storage.put(BATCH_PREFIX + rec.id, rec);
-    await this.storage.put(ACTIVE_KEY, rec.id);
+    if (!batch.daily) await this.storage.put(ACTIVE_KEY, rec.id);
     const all = await this.storage.list({ prefix: BATCH_PREFIX });
     for (const [k, v] of all) {
       if (v && v.id !== rec.id && nowSec > (v.exp || 0) + USED_RETENTION_SEC) await this.storage.delete(k);
@@ -197,8 +237,19 @@ export class BatchStoreCore {
 
 // Durable Object wrapper: one global instance, JSON RPC over fetch.
 export class ApprovalBatchStore {
-  constructor(state) {
+  constructor(state, env) {
+    this.env = env;
     this.core = new BatchStoreCore(state.storage);
+  }
+
+  async alarm() {
+    const env = this.env;
+    return this.core.run(() => flushToggles(this.core.storage, Date.now(), receipts =>
+      tgApi(fetch, env.TELEGRAM_BOT_TOKEN, "sendMessage", {
+        chat_id: env.TELEGRAM_CHAT_ID,
+        text: toggleSummary(receipts, env.TELEGRAM_LOCALE?.startsWith("zh")),
+        disable_web_page_preview: true,
+      })));
   }
 
   async fetch(request) {

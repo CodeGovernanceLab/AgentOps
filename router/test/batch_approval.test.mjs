@@ -222,7 +222,7 @@ test("stale head, hold, closed and non-green items are skipped and reported; the
   const text = lastEdit(done.calls).text;
   assert.match(text, /acme\/app#1 \(aaaaaaa\) skipped: head changed/);
   assert.match(text, /acme\/app#2 \(bbbbbbb\) skipped: on hold/);
-  assert.match(text, /acme\/app#3 \(ccccccc\) skipped: PR is no longer open/);
+  assert.match(text, /acme\/app#3 \(ccccccc\) skipped: Closed: without merging/);
   assert.match(text, /acme\/app#4 \(ddddddd\) skipped: CI is not green/);
 
   // Mixed outcome in a fresh batch: only the valid one is written.
@@ -340,7 +340,7 @@ test("a single READY PR keeps today's single card and no batch is created", asyn
     await post(1, sha("a"));
     const sends1 = tgBodies.filter(([m]) => m === "sendMessage");
     assert.equal(sends1.length, 1);
-    assert.match(sends1[0][1].text, /Action needed · app #1/);
+    assert.match(sends1[0][1].text, /· acme\/app#1/);
     assert.ok(findBtn(sends1[0][1].reply_markup, /Approve & Merge/));
     // The second READY card turns into the batch card instead of another single card.
     world.addPr("acme/app", 2, { head: sha("b") });
@@ -497,4 +497,64 @@ test("B6: a deploy marker or label that appears after the item entered a batch r
   c.world.prs.get("acme/app#2").comments = [marker(2, sha("b"))];
   await tap(c.env, c.world, findBtn(lastEdit(s2.calls).reply_markup, /Confirm/).callback_data);
   assert.deepEqual(c.world.writes.map((w) => w.pr), [1]);
+});
+
+test("signed daily digest batches current RED and escalated YELLOW only, with mandatory checks", async () => {
+  const world = makeWorld();
+  const env = baseEnv({ APPROVAL_BATCH_STORE: makeStoreNs() });
+  const items = [1, 2, 3, 4].map(n => {
+    const head_sha = sha(String(n));
+    world.addPr("acme/app", n, { head: head_sha, labels: ["needs-human"], state: n === 3 ? "closed" : "open" });
+    return { repo: "acme/app", number: n, head_sha, title: "Change " + n, reason: "changes governance code",
+      tier: n === 2 ? "YELLOW" : "RED", required: n === 4 ? ["missing"] : ["tests"] };
+  });
+  const ts = Math.floor(Date.now() / 1000);
+  const body = JSON.stringify({ items, ts, chat: env.TELEGRAM_CHAT_ID });
+  const request = key => new Request("https://router.example/daily", {
+    method: "POST", body, headers: { "x-agentops-digest": "sha256=" +
+      createHmac("sha256", key).update("agentops-daily\n" + body).digest("hex") },
+  });
+  const orig = globalThis.fetch;
+  globalThis.fetch = world.fetchImpl;
+  try {
+    assert.equal((await worker.fetch(request("wrong"), env)).status, 401);
+    assert.equal(world.tg.length, 0);
+    const res = await worker.fetch(request(env.TELEGRAM_BOT_TOKEN), env);
+    assert.deepEqual((await res.json()).handled.sort(), [0, 1, 2, 3]);
+    assert.equal(world.tg.length, 1);
+    const msg = batchMessage(world);
+    assert.equal(msg.text.split("\n").length, 3);
+    assert.match(msg.text, /Batch approval · 2 PRs ready/);
+    assert.match(msg.text, /\[YELLOW\] acme\/app#2/);
+    assert.doesNotMatch(msg.text, /app#[34]/);
+    const first = await tap(env, world, findBtn(msg.reply_markup, /Approve all 2/).callback_data, { nowSec: ts + 1 });
+    const confirm = findBtn(lastEdit(first.calls).reply_markup, /Confirm approve/).callback_data;
+    world.prs.get("acme/app#2").ci = "red";
+    await tap(env, world, confirm, { nowSec: ts + 2 });
+    assert.deepEqual(world.writes.map(w => w.pr), [1]);
+  } finally { globalThis.fetch = orig; }
+});
+
+test("a signed close updates both the original single card and the batch, invalidating the old version", async () => {
+  const { world, env } = await setupTwo();
+  const { remember } = await import("../src/notifications.js");
+  await remember(env, cardFor("acme/app", 1, sha("a")), 55);
+  const btn = findBtn(batchMessage(world).reply_markup, /Approve all 2/);
+  const body = JSON.stringify({ action: "closed", repository: { full_name: "acme/app" },
+    pull_request: { number: 1, state: "closed", merged: true, head: { sha: sha("a") } } });
+  const req = new Request("https://router.example/", { method: "POST", body, headers: {
+    "x-github-event": "pull_request", "x-hub-signature-256": "sha256=" + createHmac("sha256", "hook").update(body).digest("hex"),
+  } });
+  const orig = globalThis.fetch;
+  globalThis.fetch = world.fetchImpl;
+  try { await worker.fetch(req, { ...env, WEBHOOK_SECRET: "hook" }); }
+  finally { globalThis.fetch = orig; }
+  const edits = world.tg.filter(([m]) => m === "editMessageText").map(([, data]) => data);
+  assert.deepEqual(edits.map(e => e.message_id), [55, 101]);
+  for (const e of edits) assert.match(e.text, /✅ Merged, nothing to do/);
+  assert.deepEqual(edits[0].reply_markup.inline_keyboard, []);
+  assert.ok(findBtn(edits[1].reply_markup, /Approve all 1/));
+  const stale = await tap(env, world, btn.callback_data);
+  assert.match(lastAnswer(stale.calls).text, /batch changed/);
+  assert.deepEqual(world.writes, []);
 });

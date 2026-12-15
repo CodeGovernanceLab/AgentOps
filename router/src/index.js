@@ -3,6 +3,9 @@
 // It holds no merge logic. It verifies the webhook signature, maps the event to (repo, PR number
 // or head sha), and sends repository_dispatch events to the AgentOps repository.
 
+import { daily, remember, updateNotifications } from "./notifications.js";
+import { verifySignature } from "./signature.js";
+export { hex, verifySignature } from "./signature.js";
 import {
   PRODUCTION_NON_SCHEDULE_WORKFLOW_FILES,
   lookupIgnoredWorkflow,
@@ -109,20 +112,6 @@ export function evaluateCronSignal(signalKey, failed, nowMs = Date.now(), thresh
     return { action: "recover", priorFailures: prior, threshold };
   }
   return { action: "suppress", priorFailures: 0, threshold };
-}
-
-export function hex(buf) {
-  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-export async function verifySignature(secret, body, header) {
-  if (!secret || !header || !header.startsWith("sha256=")) return false;
-  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const expected = "sha256=" + hex(await crypto.subtle.sign("HMAC", key, enc.encode(body)));
-  if (expected.length !== header.length) return false;
-  let diff = 0;
-  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ header.charCodeAt(i);
-  return diff === 0;
 }
 
 // Map a webhook to the pull requests Autoland should evaluate.
@@ -822,6 +811,7 @@ export default {
   async fetch(request, env) {
     if (request.method !== "POST") return new Response("agentops-router\n", { status: 200 });
     const url = new URL(request.url);
+    if (url.pathname === "/daily") return daily(request, env);
     if (url.pathname === "/telegram") {
       return handleTelegramWebhook(request, env);
     }
@@ -838,6 +828,8 @@ export default {
     let replyMarkup;
     let batchHandled = false;
     let afterSend;
+    let card;
+    await updateNotifications(event, payload, env).catch(() => console.error("notification update failed"));
     if (event === "workflow_run") {
       alertText = await resolveWorkflowRunAlert(env, payload, fetch, locale);
     } else if (event === "workflow_job") {
@@ -858,9 +850,9 @@ export default {
         locale,
         interactive,
       );
-      if (alertText && event === "issue_comment" && interactive) {
-        const card = buildDecisionCardPayload(payload, env.COORDINATOR_LOGIN || undefined, locale, true);
-        if (card) {
+      if (alertText && event === "issue_comment") {
+        card = buildDecisionCardPayload(payload, env.COORDINATOR_LOGIN || undefined, locale, interactive);
+        if (card && interactive) {
           replyMarkup = await buildInitialKeyboard(card, env.TELEGRAM_WEBHOOK_SECRET);
           // Two or more READY RED PRs share ONE batch card; any failure falls back to the single card.
           try {
@@ -878,6 +870,7 @@ export default {
       try {
         const sent = await sendTelegramMessage(env, alertText, fetch, replyMarkup);
         alerted = sent.sent;
+        if (sent.sent && card) await remember(env, card, sent.messageId).catch(() => console.warn("card tracking failed"));
         if (sent.sent && afterSend) await afterSend(sent.messageId).catch(() => undefined);
       } catch (err) {
         console.error("telegram alert failed:", String(err));

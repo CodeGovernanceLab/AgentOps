@@ -48,9 +48,9 @@ test("buildDecisionCardPayload keeps next-step guidance when interactive buttons
   };
   const nonInteractiveEn = buildDecisionCardPayload(payload, "cgl-agent-coordinator", "en", false);
   const interactiveEn = buildDecisionCardPayload(payload, "cgl-agent-coordinator", "en", true);
-  assert.match(nonInteractiveEn.text, /👉 Next:/);
-  assert.doesNotMatch(interactiveEn.text, /👉 Next:/);
+  assert.match(nonInteractiveEn.text, /Your action: Review and add owner-approved on GitHub/);
+  assert.match(interactiveEn.text, /Your action: Review the diff and approve, hold or close/);
   const compactZh = buildDecisionCardPayload(payload, "cgl-agent-coordinator", "zh", true);
-  assert.equal(compactZh.text.split("\n").length, 5);
+  assert.equal(compactZh.text.split("\n").length, 3);
   assert.doesNotMatch(compactZh.text, /👉 操作：|^Head:/m);
 });
