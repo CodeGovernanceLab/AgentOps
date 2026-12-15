@@ -11,3 +11,13 @@ crons = ["7,37 * * * *"]
 # Secrets: WEBHOOK_SECRET, COORDINATOR_PRIVATE_KEY
 # Optional alert secrets: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 # Optional var: COORDINATOR_LOGIN (default agentops-coordinator[bot]), whose decision cards are alerted
+
+# Server-side state for the Telegram batch approval card (batch id -> repo/pr/head/org items,
+# used flag). Without this binding the router falls back to one single card per RED PR.
+[[durable_objects.bindings]]
+name = "APPROVAL_BATCH_STORE"
+class_name = "ApprovalBatchStore"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ApprovalBatchStore"]

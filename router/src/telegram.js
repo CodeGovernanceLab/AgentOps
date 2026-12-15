@@ -1,6 +1,8 @@
 // Telegram i18n formatting, signed callback tokens, and two-step owner approval handler.
 // Pure WebCrypto + fetch; zero external dependencies and no KV storage required.
 
+import { handleBatchCallback } from "./batch.js";
+
 const API = "https://api.github.com";
 const TELEGRAM_API = "https://api.telegram.org";
 const UA = "agentops-router";
@@ -203,7 +205,7 @@ export function constantTimeEqual(a, b) {
   return diff === 0;
 }
 
-function clip(text, max = FIELD_MAX) {
+export function clip(text, max = FIELD_MAX) {
   return text.length > max ? text.slice(0, max - 3) + "..." : text;
 }
 
@@ -634,7 +636,7 @@ function stripConfirmBanner(text) {
   return m ? raw.slice(0, m.index) : raw;
 }
 
-async function tgApi(fetchImpl, token, method, body) {
+export async function tgApi(fetchImpl, token, method, body) {
   const res = await fetchImpl(`${TELEGRAM_API}/bot${token}/${method}`, {
     method: "POST",
     headers: { "content-type": "application/json", "user-agent": UA },
@@ -726,7 +728,7 @@ export function formatPatExpiryReminder(alerts, localeRaw = "en") {
   return lines.join("\n");
 }
 
-async function ghPat(fetchImpl, method, path, pat, body, op = "") {
+export async function ghPat(fetchImpl, method, path, pat, body, op = "") {
   const opName = String(op || `${method}_github`).trim();
   let res;
   try {
@@ -758,6 +760,12 @@ async function ghPat(fetchImpl, method, path, pat, body, op = "") {
     console.error(`ghPat op=${opName} status=${res.status} msg=github api error`);
   }
   return { status: res.status, ok: res.ok, data: json };
+}
+
+// The single code path that records an Owner approval: ONLY adds `owner-approved`, never merges or removes labels.
+// Used by the single-PR card and by every item of a batch approval.
+export function addOwnerApprovedLabel(fetchImpl, pat, repo, pr) {
+  return ghPat(fetchImpl, "POST", `/repos/${repo}/issues/${pr}/labels`, pat, { labels: ["owner-approved"] }, "pr_add_owner_approved_label");
 }
 
 export async function handleTelegramWebhook(request, env, fetchImpl = fetch, nowSec = Math.floor(Date.now() / 1000)) {
@@ -800,6 +808,11 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
 
   const baseText = stripConfirmBanner(cb.message.text || "");
   const owners = String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((o) => o.toLowerCase());
+
+  // Branch 0: batch approval card callback (`b1:...`); state lives server-side, see batch.js.
+  if (String(cb.data || "").startsWith("b1:")) {
+    return handleBatchCallback({ cb, env, fetchImpl, nowSec, secret, locale, owners, answer, edit });
+  }
 
   // Branch 1: GitHub Environment deployment approval callback (`d1:...`).
   if (String(cb.data || "").startsWith("d1:")) {
@@ -1039,7 +1052,7 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
 
   // Approve ONLY adds `owner-approved` and NEVER merges or removes labels.
   if (verified.op === "A") {
-    const addRes = await ghPat(fetchImpl, "POST", `/repos/${repo}/issues/${pr}/labels`, pat, { labels: ["owner-approved"] }, "pr_add_owner_approved_label");
+    const addRes = await addOwnerApprovedLabel(fetchImpl, pat, repo, pr);
     if (!addRes.ok) {
       await answer(`GitHub API error (${addRes.status})`, true);
       return new Response("ok\n", { status: 200 });

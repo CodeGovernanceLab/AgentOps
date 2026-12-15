@@ -9,6 +9,8 @@ import {
   lookupTradingPathWorkflow,
   normalizeWorkflowFile,
 } from "./alert_registries.js";
+import { maybeBatchCard } from "./batch.js";
+import { ApprovalBatchStore } from "./batch_store.js";
 import {
   buildDecisionCardPayload,
   buildDeployApprovalCardPayload,
@@ -400,6 +402,7 @@ export async function checkAutolandWatchdog(env, fetchImpl = fetch, nowMs = Date
 const DEFAULT_COORDINATOR_LOGIN = "cgl-agent-coordinator[bot]";
 
 export {
+  ApprovalBatchStore,
   buildDecisionCardPayload,
   buildDeployApprovalCardPayload,
   buildDeployInitialKeyboard,
@@ -791,9 +794,14 @@ export function telegramAlert(
 }
 
 export async function sendTelegramAlert(env, text, fetchImpl = fetch, replyMarkup = undefined) {
+  return (await sendTelegramMessage(env, text, fetchImpl, replyMarkup)).sent;
+}
+
+// Like sendTelegramAlert but also returns the Telegram message id (when the API reports one).
+export async function sendTelegramMessage(env, text, fetchImpl = fetch, replyMarkup = undefined) {
   const token = String(env.TELEGRAM_BOT_TOKEN || "").trim();
   const chatId = String(env.TELEGRAM_CHAT_ID || "").trim();
-  if (!token || !chatId || !text) return false;
+  if (!token || !chatId || !text) return { sent: false, messageId: undefined };
   const res = await fetchImpl(`${TELEGRAM_API}/bot${token}/sendMessage`, {
     method: "POST",
     headers: { "content-type": "application/json", "user-agent": UA },
@@ -805,7 +813,9 @@ export async function sendTelegramAlert(env, text, fetchImpl = fetch, replyMarku
     }),
   });
   if (!res.ok) throw new Error(`Telegram sendMessage: ${res.status}`);
-  return true;
+  let messageId;
+  try { messageId = (await res.json())?.result?.message_id; } catch { messageId = undefined; }
+  return { sent: true, messageId };
 }
 
 export default {
@@ -826,6 +836,8 @@ export default {
     const interactive = Boolean(env.TELEGRAM_WEBHOOK_SECRET && env.TELEGRAM_OWNER_USER_ID);
     let alertText = null;
     let replyMarkup;
+    let batchHandled = false;
+    let afterSend;
     if (event === "workflow_run") {
       alertText = await resolveWorkflowRunAlert(env, payload, fetch, locale);
     } else if (event === "workflow_job") {
@@ -848,13 +860,25 @@ export default {
       );
       if (alertText && event === "issue_comment" && interactive) {
         const card = buildDecisionCardPayload(payload, env.COORDINATOR_LOGIN || undefined, locale, true);
-        if (card) replyMarkup = await buildInitialKeyboard(card, env.TELEGRAM_WEBHOOK_SECRET);
+        if (card) {
+          replyMarkup = await buildInitialKeyboard(card, env.TELEGRAM_WEBHOOK_SECRET);
+          // Two or more READY RED PRs share ONE batch card; any failure falls back to the single card.
+          try {
+            const batch = await maybeBatchCard(env, card, { locale });
+            if (batch?.handled) batchHandled = true;
+            else afterSend = batch?.afterSend;
+          } catch (err) {
+            console.error("batch card failed:", String(err));
+          }
+        }
       }
     }
-    let alerted = false;
-    if (alertText) {
+    let alerted = batchHandled;
+    if (alertText && !batchHandled) {
       try {
-        alerted = await sendTelegramAlert(env, alertText, fetch, replyMarkup);
+        const sent = await sendTelegramMessage(env, alertText, fetch, replyMarkup);
+        alerted = sent.sent;
+        if (sent.sent && afterSend) await afterSend(sent.messageId).catch(() => undefined);
       } catch (err) {
         console.error("telegram alert failed:", String(err));
       }

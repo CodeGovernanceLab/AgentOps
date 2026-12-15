@@ -82,6 +82,27 @@ GitHub: CI checks + advisory AI review (e.g. Codex App)
 | `needs-human` | no progress, RED-tier change (money/trading controls, funds-path deny-list without supervised push proof, deploys, secrets/IAM, rule loosening, uncertain), or escalated YELLOW change | the owner, notified via Telegram decision card + GitHub `needs-human` |
 | `do-not-merge/hold` | a person paused it | the person who set it |
 
+### Fewer Owner taps
+
+- Two or more READY RED PRs share one Telegram batch card with a two-step `Approve all N`; each PR
+  is re-validated right before its own approval (see [router.md](router.md)). One RED PR keeps the
+  single card.
+- Docs-only and tests-only PRs drop from RED to YELLOW when they are RED only because of
+  repo-level reasons (the coordinator repository itself, or `merge_deploys`); this never raises a
+  tier and never applies to uncertain classifications:
+  - Protected paths disqualify the whole PR before either branch is considered (old and new
+    path of a rename): `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/**`, `governance/**`,
+    `policy*.json`, `CODEOWNERS`, other governance docs, owner-approval paths and any
+    red/owner path list. So `tests/AGENTS.md` stays RED.
+  - Documentation means every changed path is `*.md` or `docs/**`.
+  - Tests-only means every changed path is a test file (no docs mixed in), the diff is
+    additions-only (no deleted line, no deleted or renamed file) and the repository is not
+    funds-path (`funds_path_repo`, declared `funds_paths`, or a funds-like repository name). In a
+    funds-path repository a test-related file is never downgraded, wherever it lives (`docs/**`
+    included). Any deletion keeps the tier.
+  - A PR mixing docs and tests keeps its tier.
+  - Any other mix of files keeps today's tier.
+
 Infrastructure flakes are rerun and branches behind the base are updated
 automatically. A PR still blocked after `stuck.max_fix_rounds` (default 5) fix
 rounds goes to the owner; see [design.md](design.md#progress-and-round-limits).
