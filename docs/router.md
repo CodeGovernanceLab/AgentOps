@@ -118,7 +118,33 @@ in Telegram without opening GitHub:
 4. **Telegram card tiers**:
    - Every Owner Decision Card carries its tier (`🔴 [RED]` or `🟡 [YELLOW]`); missing or
      unrecognized tiers default to `RED`. `GREEN` cards are never sent (weekly report only).
-5. **Register the Telegram webhook** (once, pointing to `/telegram` on the router URL):
+5. **Batch approval card** (automatic once the Durable Object binding exists):
+   - `wrangler.toml` binds the `ApprovalBatchStore` Durable Object as `APPROVAL_BATCH_STORE`
+     (SQLite-backed, migration `v1`; created by the next deploy, no secret needed). Without the
+     binding the router keeps sending one single card per RED PR.
+   - A PR is READY when its RED card was sent (green CI, #118), the live PR is open at the card's
+     head, every non-gate check is green, it has no `do-not-merge/hold`, and `owner-approved` is
+     not yet on it. Deploy-flagged PRs are never batched (they keep the single card and its
+     deploy warning).
+   - When two or more READY PRs exist the router sends or updates ONE batch card instead of
+     separate cards: per PR `repo#num`, a one-line summary and the short head sha, a per-item
+     `Skip` button and `Approve all N`. The first READY PR still gets its normal card (nothing
+     else is known yet); once a batch forms, that earlier card loses its buttons. A single READY
+     PR never gets a batch card.
+   - Telegram `callback_data` is limited to 64 bytes, so the batch (repo, PR, full 40-char head
+     sha, org) is kept in the store and a button carries only `b1:<op>:<batch id>:<version>:<expiry>:<mac>`
+     (about 45 bytes, HMAC-signed with `TELEGRAM_WEBHOOK_SECRET`). Adding or skipping an item bumps
+     the version, so a confirm from an older view of the batch is rejected and the card refreshed.
+   - `Approve all N` is two-step like single approvals (confirm valid 5 minutes, batch valid 72
+     hours, same Owner user and chat checks). Confirming claims the batch atomically (`used`
+     flag): a replay or a concurrent double confirm gets "already used" and writes nothing.
+   - On confirm, for EACH item in order: re-read the PR, require it open, head sha unchanged, no
+     hold, not already approved and CI still green (non-gate checks and statuses only; truncated
+     or empty check data fails closed), then add `owner-approved` with the per-org Owner PAT
+     through the same helper as the single card. Items that fail any check are skipped and listed
+     in the result message with the reason; there is no pre-validated bulk write.
+   - `Skip` removes an item from this batch; the same head is not batched again.
+6. **Register the Telegram webhook** (once, pointing to `/telegram` on the router URL):
    ```sh
    curl -sS "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
      -H "Content-Type: application/json" \
@@ -130,3 +156,5 @@ Security guarantees:
   two-step confirmation bound to the exact 40-char `head_sha` and expire after 5 minutes.
 - Before acting, the router re-reads the live pull request from GitHub and refuses if
   the PR is no longer open or `head_sha` changed.
+- Batch approvals re-read and validate every PR immediately before its own write; a batch can be
+  used once and expires after 72 hours.

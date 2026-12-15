@@ -1,0 +1,212 @@
+// Server-side storage for Telegram batch-approval cards.
+//
+// Telegram callback_data is limited to 64 bytes, so the batch (repo, pr, full head sha, org) is kept
+// here and the button only carries a signed batch id. `BatchStoreCore` is the whole logic; it works
+// on any storage with get/put/delete/list (Durable Object storage in production, a Map in tests).
+// All operations run through one promise chain, so `claim` is atomic even without input gates:
+// a batch can be claimed exactly once and a concurrent double confirm cannot approve twice.
+
+export const MAX_BATCH_ITEMS = 8;
+const POOL_PREFIX = "pool:";
+const BATCH_PREFIX = "batch:";
+const ACTIVE_KEY = "active_batch";
+const USED_RETENTION_SEC = 24 * 3600;
+
+export class BatchStoreCore {
+  constructor(storage) {
+    this.storage = storage;
+    this.chain = Promise.resolve();
+  }
+
+  run(fn) {
+    const next = this.chain.then(fn, fn);
+    this.chain = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  async call(op, args = {}) {
+    const a = args || {};
+    switch (op) {
+      case "pool_add": return this.run(() => this.poolAdd(a.item, a.nowSec));
+      case "pool_set_msg": return this.run(() => this.poolSetMsg(a.key, a.head, a.messageId, a.chatId));
+      case "pool_remove": return this.run(() => this.poolRemove(a.keys));
+      case "pool_mark_skipped": return this.run(() => this.poolMarkSkipped(a.key, a.head, a.item));
+      case "batch_active": return this.run(() => this.batchActive(a.nowSec));
+      case "batch_create": return this.run(() => this.batchCreate(a.batch, a.nowSec));
+      case "batch_upsert": return this.run(() => this.batchUpsert(a.id, a.items, a.nowSec));
+      case "batch_get": return this.run(() => this.batchGet(a.id, a.nowSec));
+      case "batch_set_msg": return this.run(() => this.batchSetMsg(a.id, a.chatId, a.messageId));
+      case "batch_skip": return this.run(() => this.batchSkip(a.id, a.index, a.ver, a.nowSec));
+      case "batch_claim": return this.run(() => this.batchClaim(a.id, a.ver, a.nowSec));
+      default: return { ok: false, error: "bad_op" };
+    }
+  }
+
+  // ---- pool of READY items waiting for a second one ----
+  async poolAdd(item, nowSec) {
+    if (!item || !item.key) return { ok: false, error: "bad_item" };
+    const prev = await this.storage.get(POOL_PREFIX + item.key);
+    if (prev && prev.skip && prev.head === item.head) return { ok: true, skipped: true, items: [] };
+    const sameHead = prev && prev.head === item.head;
+    await this.storage.put(POOL_PREFIX + item.key, {
+      ...item,
+      skip: false,
+      single_msg: sameHead ? prev.single_msg : undefined,
+      single_chat: sameHead ? prev.single_chat : undefined,
+    });
+    return { ok: true, skipped: false, items: await this.poolList(nowSec) };
+  }
+
+  async poolList(nowSec) {
+    const out = [];
+    const map = await this.storage.list({ prefix: POOL_PREFIX });
+    for (const [k, v] of map) {
+      if (!v || (Number.isFinite(v.exp) && nowSec > v.exp)) {
+        await this.storage.delete(k);
+        continue;
+      }
+      if (!v.skip) out.push(v);
+    }
+    out.sort((a, b) => (a.ts || 0) - (b.ts || 0) || String(a.key).localeCompare(String(b.key)));
+    return out;
+  }
+
+  async poolSetMsg(key, head, messageId, chatId) {
+    const cur = await this.storage.get(POOL_PREFIX + key);
+    if (!cur || cur.head !== head) return { ok: false };
+    await this.storage.put(POOL_PREFIX + key, { ...cur, single_msg: messageId, single_chat: chatId });
+    return { ok: true };
+  }
+
+  async poolRemove(keys) {
+    for (const k of Array.isArray(keys) ? keys : []) await this.storage.delete(POOL_PREFIX + k);
+    return { ok: true };
+  }
+
+  async poolMarkSkipped(key, head, item) {
+    const cur = await this.storage.get(POOL_PREFIX + key);
+    const base = cur && cur.head === head ? cur : { ...(item || {}), key, head };
+    await this.storage.put(POOL_PREFIX + key, { ...base, skip: true });
+    return { ok: true };
+  }
+
+  // ---- batches ----
+  async batchActive(nowSec) {
+    const id = await this.storage.get(ACTIVE_KEY);
+    if (!id) return { ok: true, batch: null };
+    const b = await this.storage.get(BATCH_PREFIX + id);
+    if (!b || b.used || nowSec > b.exp) {
+      await this.storage.delete(ACTIVE_KEY);
+      return { ok: true, batch: null };
+    }
+    return { ok: true, batch: b };
+  }
+
+  async batchCreate(batch, nowSec) {
+    if (!batch || !/^[0-9a-f]{12}$/.test(String(batch.id || ""))) return { ok: false, error: "bad_batch" };
+    const items = (batch.items || []).slice(0, MAX_BATCH_ITEMS).map((i) => ({ ...i, skipped: false }));
+    const rec = { id: batch.id, ver: 1, items, exp: batch.exp, used: false, created: nowSec };
+    await this.storage.put(BATCH_PREFIX + rec.id, rec);
+    await this.storage.put(ACTIVE_KEY, rec.id);
+    const all = await this.storage.list({ prefix: BATCH_PREFIX });
+    for (const [k, v] of all) {
+      if (v && v.id !== rec.id && nowSec > (v.exp || 0) + USED_RETENTION_SEC) await this.storage.delete(k);
+    }
+    return { ok: true, batch: rec };
+  }
+
+  async batchGet(id, nowSec) {
+    const b = await this.storage.get(BATCH_PREFIX + id);
+    if (!b) return { ok: false, error: "not_found" };
+    if (b.used) return { ok: false, error: "used", batch: b };
+    if (nowSec > b.exp) return { ok: false, error: "expired", batch: b };
+    return { ok: true, batch: b };
+  }
+
+  async batchUpsert(id, items, nowSec) {
+    const got = await this.batchGet(id, nowSec);
+    if (!got.ok) return got;
+    const b = { ...got.batch, items: got.batch.items.map((i) => ({ ...i })) };
+    let changed = false;
+    for (const it of items || []) {
+      const idx = b.items.findIndex((x) => x.key === it.key);
+      if (idx >= 0) {
+        const cur = b.items[idx];
+        if (cur.head === it.head) continue; // unchanged, and a skipped item stays skipped for that head
+        b.items[idx] = { ...it, skipped: false };
+        changed = true;
+      } else if (b.items.length < MAX_BATCH_ITEMS) {
+        b.items.push({ ...it, skipped: false });
+        changed = true;
+      }
+    }
+    if (changed) {
+      b.ver += 1;
+      await this.storage.put(BATCH_PREFIX + id, b);
+    }
+    return { ok: true, batch: b, changed };
+  }
+
+  async batchSetMsg(id, chatId, messageId) {
+    const b = await this.storage.get(BATCH_PREFIX + id);
+    if (!b) return { ok: false, error: "not_found" };
+    await this.storage.put(BATCH_PREFIX + id, { ...b, chat_id: chatId, message_id: messageId });
+    return { ok: true };
+  }
+
+  async batchSkip(id, index, ver, nowSec) {
+    const got = await this.batchGet(id, nowSec);
+    if (!got.ok) return got;
+    const b = got.batch;
+    if (b.ver !== ver) return { ok: false, error: "stale_ver", batch: b };
+    const it = b.items[index];
+    if (!it) return { ok: false, error: "bad_index", batch: b };
+    const next = { ...b, ver: b.ver + 1, items: b.items.map((x, i) => (i === index ? { ...x, skipped: true } : x)) };
+    await this.storage.put(BATCH_PREFIX + id, next);
+    await this.poolMarkSkipped(it.key, it.head, it);
+    return { ok: true, batch: next, item: it };
+  }
+
+  // Atomically marks the batch used. Only the first caller with the current version gets the items.
+  async batchClaim(id, ver, nowSec) {
+    const got = await this.batchGet(id, nowSec);
+    if (!got.ok) return got;
+    const b = got.batch;
+    if (b.ver !== ver) return { ok: false, error: "stale_ver", batch: b };
+    const used = { ...b, used: true, used_at: nowSec };
+    await this.storage.put(BATCH_PREFIX + id, used);
+    const active = await this.storage.get(ACTIVE_KEY);
+    if (active === id) await this.storage.delete(ACTIVE_KEY);
+    return { ok: true, batch: used, items: b.items.filter((i) => !i.skipped) };
+  }
+}
+
+// Durable Object wrapper: one global instance, JSON RPC over fetch.
+export class ApprovalBatchStore {
+  constructor(state) {
+    this.core = new BatchStoreCore(state.storage);
+  }
+
+  async fetch(request) {
+    let body;
+    try { body = await request.json(); } catch { return Response.json({ ok: false, error: "bad_json" }, { status: 400 }); }
+    return Response.json(await this.core.call(body.op, body.args));
+  }
+}
+
+// Client used by the router. Returns null when no store is bound (batching disabled, single cards only).
+export function batchStoreClient(env) {
+  const ns = env?.APPROVAL_BATCH_STORE;
+  if (!ns || typeof ns.idFromName !== "function") return null;
+  const stub = ns.get(ns.idFromName("approval-batches"));
+  return {
+    async call(op, args) {
+      const res = await stub.fetch("https://approval-batch-store/rpc", {
+        method: "POST",
+        body: JSON.stringify({ op, args }),
+      });
+      if (!res.ok) throw new Error(`batch store ${op}: ${res.status}`);
+      return res.json();
+    },
+  };
+}

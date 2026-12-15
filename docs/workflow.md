@@ -75,6 +75,24 @@ GitHub: CI checks + advisory AI review (e.g. Codex App)
 | `needs-human` | no progress, RED-tier change (money/trading controls, funds-path deny-list without supervised push proof, deploys, secrets/IAM, rule loosening, uncertain), or escalated YELLOW change | the owner, notified via Telegram decision card + GitHub `needs-human` |
 | `do-not-merge/hold` | a person paused it | the person who set it |
 
+### Fewer Owner taps
+
+- Two or more READY RED PRs share one Telegram batch card with a two-step `Approve all N`; each PR
+  is re-validated right before its own approval (see [router.md](router.md)). One RED PR keeps the
+  single card.
+- Docs-only and tests-only PRs drop from RED to YELLOW when they are RED only because of
+  repo-level reasons (the coordinator repository itself, or `merge_deploys`); this never raises a
+  tier and never applies to uncertain classifications:
+  - Documentation means every changed path (including a rename's old path) is `*.md` or `docs/**`.
+    Agent and governance instruction files stay RED: `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`,
+    `.github/**`, `governance/**`, `policy*.json`, `CODEOWNERS`, other governance docs and any
+    path on a red/owner/approval list.
+  - Tests-only means every changed path is a test file, the repository is not funds-path
+    (`funds_path_repo`, declared `funds_paths`, or a funds-like repository name), no test file is
+    deleted or renamed, and no assertion or test-definition line is removed. Tests in funds-path
+    repositories stay RED so money safety is never weakened.
+  - Any other mix of files keeps today's tier.
+
 Infrastructure flakes are rerun and branches behind the base are updated
 automatically. A PR still blocked after `stuck.max_fix_rounds` (default 5) fix
 rounds goes to the owner; see [design.md](design.md#progress-and-round-limits).
