@@ -160,6 +160,29 @@ class MonthlyAuditTests(unittest.TestCase):
         self.assertTrue(res["flagged_should_be_red"])
         self.assertTrue(any("rule-classifier" in f for f in res["flags"]))
 
+    def test_monthly_audit_activity_pagination_follows_cursor_and_fails_closed(self):
+        from unittest import mock
+
+        item = {"repo": "acme/app", "_pr": {"head": {"ref": "feat/funds-test"}}}
+        calls = []
+
+        def fake_gh(token, method, url, body=None):
+            calls.append(url)
+            if "after=p2" in url:
+                return 200, [{"id": 2}], ""
+            return 200, [{"id": 1}], '<https://api.github.com/repos/acme/app/activity?ref=feat/funds-test&after=p2>; rel="next"'
+
+        with mock.patch.object(monthly, "gh_call_with_link", side_effect=fake_gh):
+            got = monthly._fetch_pr_push_activity("tok", item, max_pages=5)
+        self.assertEqual(got, [{"id": 1}, {"id": 2}])
+        self.assertEqual(len(calls), 2)
+
+        def fake_cap(token, method, url, body=None):
+            return 200, [{"id": 1}], '<https://api.github.com/repos/acme/app/activity?ref=feat/funds-test&after=more>; rel="next"'
+
+        with mock.patch.object(monthly, "gh_call_with_link", side_effect=fake_cap):
+            self.assertIsNone(monthly._fetch_pr_push_activity("tok", item, max_pages=1))
+
 
 if __name__ == "__main__":
     unittest.main()

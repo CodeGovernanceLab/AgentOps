@@ -15,8 +15,10 @@ as signals.
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
+import urllib.parse
 from typing import Any
 
 TIER_GREEN = "GREEN"
@@ -167,7 +169,7 @@ MONEY_TRADING_DIFF_RE = re.compile(
 )
 
 # Governance-native signals identifying unattended agents (builder-autofix, QuantAIService ai-fix).
-DEFAULT_UNATTENDED_AUTHORS = ("qsl-ai-fixer",)
+DEFAULT_UNATTENDED_AUTHORS = ("qsl-ai-fixer", "agentops-autofix")
 DEFAULT_UNATTENDED_BRANCH_PREFIXES = (
     "ai-fix/",
     "autofix/",
@@ -186,6 +188,50 @@ DEFAULT_UNATTENDED_CLAIM_PREFIXES = (
     "ai-fix@",
 )
 _CLAIM_MARK = "<!-- agentops-claim "
+_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+_PUSH_ACTIVITY_TYPES = frozenset({"push", "branch_creation", "force_push"})
+_NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
+
+
+def _extract_after_cursor(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    vals = urllib.parse.parse_qs(parsed.query).get("after") or []
+    return str(vals[0]).strip() if vals else ""
+
+
+def collect_cursor_pages(fetch_page_fn, first_url: str, *, max_pages: int = 10) -> list | None:
+    """Follow Link rel="next" cursor pagination and fail closed (None) unless completeness is confirmed.
+
+    Returns None on HTTP errors, non-list responses, repeated URLs/cursors, or
+    when a rel="next" link still remains after reaching ``max_pages``.
+    """
+    out: list = []
+    seen_urls: set[str] = set()
+    seen_cursors: set[str] = set()
+    next_url: str | None = first_url
+    pages = 0
+    while next_url:
+        if pages >= max_pages:
+            return None
+        if next_url in seen_urls:
+            return None
+        cursor = _extract_after_cursor(next_url)
+        if cursor and cursor in seen_cursors:
+            return None
+        seen_urls.add(next_url)
+        if cursor:
+            seen_cursors.add(cursor)
+        try:
+            status, data, link_header = fetch_page_fn(next_url)
+        except Exception:
+            return None
+        if status != 200 or not isinstance(data, list):
+            return None
+        out.extend(data)
+        pages += 1
+        m = _NEXT_LINK_RE.search(link_header or "")
+        next_url = m.group(1).strip() if m else None
+    return out
 
 DEPLOY_WORKFLOW_PATH_RE = re.compile(
     r"^\.github/workflows/[^/]*(?:deploy|release|publish|rollback|prod(?:uction)?)[^/]*\.ya?ml$",
@@ -283,32 +329,246 @@ def _norm_login_key(login: str) -> str:
     return s[:-5] if s.endswith("[bot]") else s
 
 
+def _unattended_author_keys(pol: dict | None = None, autofix_login: str = "agentops-autofix") -> set[str]:
+    pol = pol if isinstance(pol, dict) else {}
+    keys = {
+        _norm_login_key(a)
+        for a in (pol.get("unattended_authors") or DEFAULT_UNATTENDED_AUTHORS)
+        if str(a).strip()
+    }
+    for extra in (autofix_login, "qsl-ai-fixer"):
+        k = _norm_login_key(extra)
+        if k:
+            keys.add(k)
+    return keys
+
+
+def _parse_activity_ts(raw: Any) -> dt.datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            return None
+        return parsed.astimezone(dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def _is_supervised_push_actor(
+    actor_login: str,
+    actor_type: str,
+    *,
+    builder_key: str,
+    owner_key: str,
+    unattended_keys: set[str],
+) -> bool:
+    key = _norm_login_key(actor_login)
+    if not key or key in unattended_keys:
+        return False
+    if actor_type == "Bot":
+        return bool(builder_key) and key == builder_key
+    if actor_type == "User" and owner_key:
+        return actor_login.strip().lower() == owner_key
+    return False
+
+
+def _strict_int_id(raw: Any) -> int | None:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    return None
+
+
+def _valid_push_actor(entry: dict) -> tuple[str | None, str]:
+    actor = entry.get("actor")
+    if not isinstance(actor, dict):
+        return None, ""
+    login = str(actor.get("login") or "").strip()
+    atype = str(actor.get("type") or "").strip()
+    if not login or atype not in ("Bot", "User"):
+        return None, ""
+    return login, atype
+
+
+def _collect_head_push_entries(
+    push_activity: list[dict], expected_ref: str, head_sha: str
+) -> tuple[list[dict] | None, str]:
+    matches: list[dict] = []
+    for item in push_activity:
+        if not isinstance(item, dict):
+            return None, "ambiguous GitHub push activity entry"
+        if str(item.get("activity_type") or "").strip().lower() not in _PUSH_ACTIVITY_TYPES:
+            continue
+        ref = str(item.get("ref") or "").strip()
+        after = str(item.get("after") or "").strip().lower()
+        if ref == expected_ref and after == head_sha:
+            matches.append(item)
+        elif not ref and after == head_sha:
+            return None, f"ambiguous push activity ref for head {head_sha[:7]}"
+    if not matches:
+        return None, f"no GitHub push activity found for head {head_sha[:7]} on {expected_ref}"
+    return matches, ""
+
+
+def _select_latest_head_push(
+    head_matches: list[dict], head_sha: str
+) -> tuple[dict | None, dt.datetime | None, int | None, str, str, str]:
+    """Select the latest confirmable push record for ``head_sha`` or fail closed."""
+    parsed_rows: list[tuple[dict, dt.datetime, int | None, str, str]] = []
+    for item in head_matches:
+        ts = _parse_activity_ts(item.get("timestamp"))
+        if ts is None:
+            return None, None, None, "", "", f"ambiguous push timestamp for head {head_sha[:7]}"
+        login, atype = _valid_push_actor(item)
+        if login is None:
+            return None, None, None, "", "", f"ambiguous push actor identity for head {head_sha[:7]}"
+        parsed_rows.append((item, ts, _strict_int_id(item.get("id")), login, atype))
+
+    max_ts = max(row[1] for row in parsed_rows)
+    top = [row for row in parsed_rows if row[1] == max_ts]
+    if len(top) == 1:
+        item, ts, eid, login, atype = top[0]
+        return item, ts, eid, login, atype, ""
+
+    # Same-second repeated pushes of the same SHA require distinct integer IDs to confirm latest order.
+    ids = [row[2] for row in top]
+    if any(eid is None for eid in ids) or len(set(ids)) != len(ids):
+        return None, None, None, "", "", f"ambiguous same-second push ordering for head {head_sha[:7]}"
+    item, ts, eid, login, atype = max(top, key=lambda row: row[2])
+    return item, ts, eid, login, atype, ""
+
+
+def _classify_later_push_risk(
+    push_activity: list[dict],
+    latest_head: dict,
+    head_ts: dt.datetime,
+    head_id: int | None,
+    *,
+    expected_ref: str,
+    commit_set: set[str],
+    unattended_keys: set[str],
+) -> tuple[str | None, str | None]:
+    """Return (failure_reason, actor_login) if any later or unorderable push threatens supervision."""
+    for item in push_activity:
+        if item is latest_head:
+            continue
+        if not isinstance(item, dict):
+            return "ambiguous GitHub push activity entry", None
+        if str(item.get("activity_type") or "").strip().lower() not in _PUSH_ACTIVITY_TYPES:
+            continue
+        ref = str(item.get("ref") or "").strip()
+        after = str(item.get("after") or "").strip().lower()
+        if not ref and commit_set and after in commit_set:
+            return f"ambiguous push activity ref for commit {after[:7]}", None
+        if ref != expected_ref and not (commit_set and after in commit_set):
+            continue
+        item_ts = _parse_activity_ts(item.get("timestamp"))
+        if item_ts is None:
+            return "ambiguous push timestamp; cannot confirm push ordering", None
+        if item_ts < head_ts:
+            continue
+        if item_ts == head_ts:
+            item_id = _strict_int_id(item.get("id"))
+            if item_id is None or head_id is None or item_id == head_id:
+                return "ambiguous same-second push ordering on PR branch", None
+            if item_id < head_id:
+                continue
+        # Strictly later push (item_ts > head_ts, or same-second with item_id > head_id).
+        alogin, _ = _valid_push_actor(item)
+        if alogin is None:
+            return "ambiguous actor on later push to PR branch", None
+        if _norm_login_key(alogin) in unattended_keys:
+            return f"unattended push by `{alogin}` occurred after supervised push", alogin
+    return None, None
+
+
+def verify_supervised_push_proof(
+    pr: dict | None,
+    push_activity: list[dict] | None,
+    *,
+    builder_login: str = "cgl-agent-builder",
+    owner_login: str = "",
+    autofix_login: str = "agentops-autofix",
+    pol: dict | None = None,
+    pr_commit_shas: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> tuple[bool, str, str | None]:
+    """Verify positive GitHub-native push-activity proof that head_sha came from a supervised session."""
+    head = (pr if isinstance(pr, dict) else {}).get("head") or {}
+    head_sha = str(head.get("sha") or "").strip().lower()
+    head_ref = str(head.get("ref") or "").strip()
+    if not _SHA40_RE.fullmatch(head_sha) or not head_ref:
+        return False, "missing PR head_sha or head_ref for supervision proof", None
+    if not isinstance(push_activity, list) or not push_activity:
+        return False, "missing or unreadable GitHub push activity for head_sha", None
+
+    expected_ref = f"refs/heads/{head_ref}"
+    head_matches, err = _collect_head_push_entries(push_activity, expected_ref, head_sha)
+    if head_matches is None:
+        return False, err, None
+    latest_head, head_ts, head_id, actor_login, actor_type, err = _select_latest_head_push(head_matches, head_sha)
+    if latest_head is None or head_ts is None:
+        return False, err, None
+
+    unattended_keys = _unattended_author_keys(pol, autofix_login)
+    if _norm_login_key(actor_login) in unattended_keys:
+        return False, f"head {head_sha[:7]} was pushed by unattended agent `{actor_login}`", actor_login
+    if not _is_supervised_push_actor(
+        actor_login, actor_type,
+        builder_key=_norm_login_key(builder_login),
+        owner_key=str(owner_login or "").strip().lower(),
+        unattended_keys=unattended_keys,
+    ):
+        return False, f"head {head_sha[:7]} push actor `{actor_login}` is not Builder App or Owner", actor_login
+
+    commit_set = {s for raw in (pr_commit_shas or ()) if _SHA40_RE.fullmatch(s := str(raw).strip().lower())}
+    later_err, later_actor = _classify_later_push_risk(
+        push_activity, latest_head, head_ts, head_id,
+        expected_ref=expected_ref, commit_set=commit_set, unattended_keys=unattended_keys,
+    )
+    if later_err:
+        return False, later_err, later_actor
+    return True, f"verified supervised push by `{actor_login}` for `{head_sha[:7]}`", actor_login
+
+
+def _evaluate_funds_path_guard(
+    fname: str,
+    *,
+    is_unattended: bool,
+    unattended_signals: list[str],
+    supervision_proof: dict,
+) -> tuple[str | None, bool]:
+    if is_unattended:
+        return f"unattended AI ({', '.join(unattended_signals[:3])}) touches funds-path deny-list `{fname}`", False
+    if not supervision_proof["verified"]:
+        why = supervision_proof["reason"]
+        ambig = any(tok in why for tok in ("missing", "ambiguous", "conflicting", "no GitHub push"))
+        return f"funds-path deny-list `{fname}` lacks supervision proof ({why})", ambig
+    return None, False
+
+
 def detect_unattended_agent(
     pr: dict | None,
     comments: list[dict] | None = None,
     *,
     builder_login: str = "cgl-agent-builder",
+    autofix_login: str = "agentops-autofix",
     pol: dict | None = None,
 ) -> tuple[bool, list[str]]:
     """Detect unattended AI PRs/edits using governance-native GitHub signals only.
 
     Separates unattended agents (`builder-autofix`, QuantAIService `ai-fix`) from
     Coordinator-supervised business PRs using:
-      1. Author identity: GitHub App bot login (e.g. `qsl-ai-fixer[bot]`).
+      1. Author identity: GitHub App bot login (e.g. `agentops-autofix[bot]`, `qsl-ai-fixer[bot]`).
       2. Head branch prefix: `ai-fix/`, `autofix/`, `builder-autofix/`, `chore/weekly-cleanup-`.
       3. PR labels: `ai-fix`, `builder-autofix`, `unattended-ai`, `batch-hygiene`.
-      4. Builder-bot-authored `<!-- agentops-claim {"agent": "actions-autofix@github", ...} -->`
+      4. Builder/Autofix-bot-authored `<!-- agentops-claim {"agent": "actions-autofix@github", ...} -->`
          comment showing `builder-autofix` claimed and edited the PR unattended.
     """
     pr = pr if isinstance(pr, dict) else {}
     pol = pol if isinstance(pol, dict) else {}
     signals: list[str] = []
 
-    authors = {
-        _norm_login_key(a)
-        for a in (pol.get("unattended_authors") or DEFAULT_UNATTENDED_AUTHORS)
-        if str(a).strip()
-    }
+    authors = _unattended_author_keys(pol, autofix_login)
     branch_prefixes = tuple(
         str(p).strip().lower()
         for p in (pol.get("unattended_branch_prefixes") or DEFAULT_UNATTENDED_BRANCH_PREFIXES)
@@ -344,12 +604,12 @@ def detect_unattended_agent(
             if sig not in signals:
                 signals.append(sig)
 
-    builder_key = _norm_login_key(builder_login)
+    claim_bot_keys = {k for k in (_norm_login_key(builder_login), _norm_login_key(autofix_login)) if k}
     for c in comments or []:
         if not isinstance(c, dict):
             continue
         cuser = c.get("user") or {}
-        if cuser.get("type") != "Bot" or _norm_login_key(cuser.get("login") or "") != builder_key:
+        if cuser.get("type") != "Bot" or _norm_login_key(cuser.get("login") or "") not in claim_bot_keys:
             continue
         body = str(c.get("body") or "")
         if not body.startswith(_CLAIM_MARK) or " -->" not in body:
@@ -1049,6 +1309,10 @@ def classify_pr_tier(
     statuses: dict | None = None,
     comments: list[dict] | None = None,
     builder_login: str = "cgl-agent-builder",
+    owner_login: str = "",
+    autofix_login: str = "agentops-autofix",
+    push_activity: list[dict] | None = None,
+    pr_commit_shas: set[str] | list[str] | tuple[str, ...] | None = None,
     is_coordinator_repo: bool = False,
     dependabot_kind: str | None = None,
     base_contents: dict[str, str | None] | None = None,
@@ -1065,8 +1329,9 @@ def classify_pr_tier(
     statuses = statuses or {}
     trusted_actions = tuple(pol.get("trusted_actions") or DEFAULT_TRUSTED_ACTIONS)
     is_unattended, unattended_signals = detect_unattended_agent(
-        pr, comments=comments, builder_login=builder_login, pol=pol
+        pr, comments=comments, builder_login=builder_login, autofix_login=autofix_login, pol=pol
     )
+    supervision_proof: dict | None = None
 
     tier = TIER_GREEN
     reasons: list[str] = []
@@ -1162,19 +1427,21 @@ def classify_pr_tier(
             continue
 
         # 2b. Funds-path deny-list (AgentOps docs/ai-maintenance.md, PR #101):
-        # RED only for unattended agents (builder-autofix, QuantAIService ai-fix).
-        # Coordinator-supervised business PRs touching IB/QPK funds-path code stay GREEN
-        # and merge through existing agent-approved + CI + AI review receipt.
-        if is_unattended and not is_doc and any(
-            matches_unattended_funds_deny_list(p, unattended_funds_paths) for p in paths
-        ):
-            sig_str = ", ".join(unattended_signals[:3])
-            mark(
-                TIER_RED,
-                f"unattended AI ({sig_str}) touches funds-path deny-list `{fname}`",
-                "money_trading",
+        # GREEN requires positive GitHub-native push-activity proof + no unattended signal.
+        if not is_doc and any(matches_unattended_funds_deny_list(p, unattended_funds_paths) for p in paths):
+            if supervision_proof is None:
+                sup_ok, sup_why, sup_actor = verify_supervised_push_proof(
+                    pr, push_activity, builder_login=builder_login, owner_login=owner_login,
+                    autofix_login=autofix_login, pol=pol, pr_commit_shas=pr_commit_shas,
+                )
+                supervision_proof = {"verified": sup_ok, "reason": sup_why, "actor": sup_actor}
+            red_reason, red_ambig = _evaluate_funds_path_guard(
+                fname, is_unattended=is_unattended, unattended_signals=unattended_signals,
+                supervision_proof=supervision_proof,
             )
-            continue
+            if red_reason:
+                mark(TIER_RED, red_reason, "money_trading", is_uncertain=red_ambig)
+                continue
 
         # 3. Production deploy files and workflows.
         if any(DEPLOY_WORKFLOW_PATH_RE.match(p) or DEPLOY_PATH_RE.search(_norm_path(p)) for p in paths):
@@ -1358,4 +1625,5 @@ def classify_pr_tier(
         "uncertain": uncertain,
         "unattended": is_unattended,
         "unattended_signals": unattended_signals,
+        "supervision_proof": supervision_proof,
     }

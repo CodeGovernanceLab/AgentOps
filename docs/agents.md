@@ -10,14 +10,15 @@ the standard type prefixes (`feat/`, `fix/`, `docs/`, `chore/`, `refactor/`,
 | Claude Code | workstation | `claude-agent` | `CLAUDE.md` (imports `AGENTS.md`) |
 | dsh | executor | `dsh-agent` | `AGENTS.md` (to be verified per release) |
 | Codex | executor | `codex-agent` | `AGENTS.md` |
-| Cursor | workstation | `cursor-agent` | `AGENTS.md` |
-| Antigravity | workstation | `antigravity-agent` | `GEMINI.md` (imports `AGENTS.md`; to be verified) |
+| Antigravity | workstation | `antigravity-agent` | `GEMINI.md` (imports `AGENTS.md`) |
+
+(Cursor is retired and no longer part of the workstation agent roster.)
 
 Agent products' own GitHub integrations (for example a tool's cloud agent App)
 are not part of this model: they cannot merge to protected default branches,
 so use them only through the Builder identity.
 
-## Workstation agents (Cursor, Antigravity, Claude on a workstation)
+## Workstation agents (Antigravity, Claude Code on a workstation)
 
 1. `bootstrap.sh workstation` sets git to use Builder tokens only under
    `AGENTOPS_AGENT_DIR` (an `includeIf` block), so the owner's own clones keep
@@ -26,7 +27,7 @@ so use them only through the Builder identity.
 3. Set the commit author for the agent, for example inside the clone:
 
    ```sh
-   git config user.name "cursor-agent"
+   git config user.name "antigravity-agent"
    git config user.email "<builder-bot-id>+<builder-app>[bot]@users.noreply.github.com"
    ```
 

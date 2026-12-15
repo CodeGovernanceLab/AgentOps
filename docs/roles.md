@@ -7,7 +7,8 @@ several roles; its local config lists them.
 
 | Identity | Kind | Who uses it | Can | Cannot |
 | --- | --- | --- | --- | --- |
-| Builder App | GitHub App, 1-hour tokens | every coding agent (Claude, dsh, Codex, Cursor, Antigravity, ...) | push branches, open and update pull requests, comment | merge to the default branch, dispatch workflows, change settings or secrets |
+| Builder App | GitHub App, 1-hour tokens | supervised workstation coding agents via `AgentOpsBroker` (Claude, dsh, Codex, Antigravity, ...) | push branches, open and update pull requests, comment | merge to the default branch, dispatch workflows, change settings or secrets |
+| Autofix App (`agentops-autofix`) | GitHub App, 1-hour tokens | hosted `Builder autofix` workflow (`builder` environment) only | push fix commits to existing PR branches, read PRs, post/delete claim comments (`Contents: write`, `Issues: write`, `Pull requests: write`) | modify `.github/workflows/`, merge to default branch, dispatch workflows, change settings or secrets; never treated as supervised push proof on funds-path code |
 | Coordinator App | GitHub App, 1-hour tokens | the coordinator only | everything Builder can, plus add `agent-approved` and merge when checks are green | dispatch workflows, change settings, secrets, environments, or branch rules |
 | Owner | personal account | the owner | `owner-approved`, settings, secrets, IAM, deploys, money and trading switches | — |
 
@@ -30,19 +31,30 @@ Merge gates verify who added `agent-approved` (Coordinator) and
 The Coordinator role does not run on any development host. The `Autoland`
 workflow in this repository holds the Coordinator and CI App keys in the
 `coordinator` environment (main branch only) and runs `bin/agentops-autoland`
-per pull request when the webhook router dispatches an event, and as an hourly
-reconcile pass. Each run evaluates once and exits: it merges green Builder pull
-requests, labels `agent:needs-fix` for the author agent, reruns infrastructure
+immediately per pull request when the webhook router dispatches PR, review
+receipt, CI, or ops-issue events, plus a router Cron Trigger fallback
+(`7,37 * * * *`: `autoland-health` every 30 minutes and `autoland-reconcile` +
+watchdog every 2 hours at `:07` UTC on even hours). Each run evaluates once and
+exits: it merges green Builder pull requests, labels `agent:needs-fix` for CI or
+merge blockers (never for advisory AI review findings), reruns infrastructure
 flakes, updates branches behind the base, or escalates with `needs-human`.
 Rules come from each repository's policy; see [design.md](design.md) and
 [router.md](router.md).
 
 ## What stays with the owner
 
-- Deploys and anything where a merge triggers a deploy (check the repository's
-  docs and the default branch's non-Actions checks before merging).
-- Secrets, IAM, environments, organization settings, branch rules.
-- Live or paper trading, position sizing, stop-loss switches, any money movement.
+- Deploys and anything where a merge triggers a deploy (`merge_deploys`; check
+  the repository's docs and the default branch's non-Actions checks before
+  merging).
+- Secrets, IAM, environments, organization settings, branch rules, and trust-root
+  `owner_approval_paths`.
+- Money and trading controls: live switches, limits, approval/frozen files
+  (`v2_policy_v1.json`, `FuseControl/goldens/`), risk tier, and any funds-path
+  deny-list change that lacks positive GitHub push-activity proof from the
+  Builder App or Owner (ordinary supervised business/funds-path PRs outside
+  trust-root `owner_approval_paths` merge via `agent-approved` after CI passes).
+- Any change that loosens a safety or governance rule, changes to `AgentOps`
+  itself, or uncertain classifications.
 - The `owner-approved` label; protected-branch bypass; `--admin` merges.
 
 When one of these is needed, stop that action, say exactly what is needed and

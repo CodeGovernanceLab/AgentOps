@@ -19,7 +19,7 @@ const REASON_MAP = [
   [/YELLOW daily review cap reached/i, { en: "YELLOW daily AI review cap reached; escalated without retry", zh: "YELLOW 每日 AI 复核上限已达，已直接升级由你决定" }],
   [/YELLOW monthly review budget ceiling reached/i, { en: "YELLOW monthly AI review budget ceiling reached; escalated without retry", zh: "YELLOW 月度 AI 复核预算上限已达，已直接升级由你决定" }],
   [/YELLOW change needs 2 independent|YELLOW AI reviewer timed out/i, { en: "YELLOW change lacks 2 independent cross-vendor AI approvals", zh: "YELLOW 变更未凑齐两家独立 AI 通过回执" }],
-  [/unattended AI .*funds-path deny-list|funds\/trading|live switch|trading limit|risk tier|approval\/(?:frozen|policy-override)/i, { en: "Touches money, trading, live switches, limits, approval files, or unattended funds-path deny-list", zh: "涉及资金/交易（实盘开关、限额、审批文件、风险档或无人值守资金路径禁区）" }],
+  [/funds-path deny-list|funds\/trading|live switch|trading limit|risk tier|approval\/(?:frozen|policy-override)/i, { en: "Touches money, trading, live switches, limits, approval files, or funds-path deny-list without supervision proof", zh: "涉及资金/交易（实盘开关、限额、审批文件、风险档或缺少受控证明的资金路径改动）" }],
   [/merging this repository deploys|production deploy/i, { en: "Touches production deployment or triggers deploy on merge", zh: "涉及生产部署或合并后直接触发部署" }],
   [/secrets\/IAM|OIDC/i, { en: "Touches secrets, IAM, auth, or permissions", zh: "涉及密钥、IAM 或权限认证边界" }],
   [/loosens (?:governance|CODEOWNERS|security|test|safety)|deletes or renames (?:workflow|governance)/i, { en: "Loosens or removes a safety or governance rule", zh: "放宽或移除了安全/治理规则" }],

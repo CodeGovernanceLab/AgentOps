@@ -124,6 +124,7 @@ from gates.dependabot_guard import find_dependabot_rebase_rejection
 from gates.notification_tier import (
     CODEOWNERS_PATH_RE,
     DEFAULT_TRUSTED_ACTIONS,
+    DOC_EXT_RE,
     GATE_SYNC_TEST_PATH_RE,
     GOVERNANCE_PATHS as _GOVERNANCE_PATHS_TUPLE,
     GOVERNANCE_POLICY_JSON_RE,
@@ -137,8 +138,10 @@ from gates.notification_tier import (
     WORKFLOW_PATH_RE,
     classify_pr_tier,
     classify_red_urgency,
+    collect_cursor_pages,
     is_real_workflow_uses_line,
     is_trusted_action,
+    matches_unattended_funds_deny_list,
     parse_pure_workflow_sha_patch,
     privileged_workflow_reason,
 )
@@ -327,6 +330,7 @@ class GitHub:
     def __init__(self, token: str):
         self.token = token
         self.last_error = ""
+        self.last_link = ""
 
     def call(self, method: str, path: str, body=None, accept="application/vnd.github+json"):
         url = path if path.startswith("http") else API + path
@@ -337,8 +341,10 @@ class GitHub:
         if not accept.endswith("+json"):
             return self._text(req)
         self.last_error = ""
+        self.last_link = ""
         try:
             with urllib.request.urlopen(req, timeout=60) as res:
+                self.last_link = res.headers.get("Link") or "" if res.headers else ""
                 raw = res.read()
                 if accept.endswith("+json"):
                     return res.status, (json.loads(raw) if raw else None)
@@ -395,6 +401,14 @@ class GitHub:
                 break
             page += 1
         return out
+
+    def cursor_pages(self, path, *, max_pages: int = 10):
+        """Follow Link rel="next" cursor pagination; fail closed (None) if incomplete."""
+        def _fetch(url: str):
+            status, data = self.call("GET", url)
+            return status, data, self.last_link
+
+        return collect_cursor_pages(_fetch, path, max_pages=max_pages)
 
 
 def mint(role: str, owner: str) -> str | None:
@@ -480,6 +494,7 @@ class Coordinator:
             self.fix_callback_timeout = 5.0
         self.owners = cfg.get("AGENTOPS_OWNERS", "").split()
         self.builder = norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN") or "cgl-agent-builder")
+        self.autofix = norm_login(cfg.get("AGENTOPS_AUTOFIX_LOGIN") or "agentops-autofix")
         self.coordinator = norm_login(cfg.get("AGENTOPS_COORDINATOR_LOGIN") or "cgl-agent-coordinator")
         self.owner_login = (cfg.get("AGENTOPS_OWNER_LOGIN") or "").strip()
         # PR authors Autoland acts for: "<app>[bot]" entries must be App bots, others user accounts.
@@ -1458,6 +1473,8 @@ class Coordinator:
                             and self.can_carry_owner_approval(repo, pol, statuses)
                             and self.is_owner_approved(gh, repo, n, sha, labels, statuses)
                         ):
+                            if self._pr_touches_funds_path(gh, repo, n, pol, expected_count=pr.get("changed_files")):
+                                return self._skip_funds_update_branch(gh, repo, n, pr, cid, st, sha)
                             fp = self.pr_files_fingerprint(gh, repo, n, expected_count=pr.get("changed_files"))
                             if fp:
                                 status_code, _ = self.act(
@@ -1488,6 +1505,8 @@ class Coordinator:
                     ai_st = statuses.get("ai-review") or {}
                     base_outdated = ai_st.get("state") == "failure" and "base-outdated" in (ai_st.get("description") or "")
                     if advisory or found == [] or (found is None and (base_outdated or not pol.get("require_review", True))):
+                        if self._pr_touches_funds_path(gh, repo, n, pol, expected_count=pr.get("changed_files")):
+                            return self._skip_funds_update_branch(gh, repo, n, pr, cid, st, sha)
                         self.act(gh, "PUT", f"/repos/{repo}/pulls/{n}/update-branch", {"expected_head_sha": sha})
                         return self.say(repo, n, "updated branch with base")
                     if found is None:
@@ -2354,6 +2373,90 @@ class Coordinator:
             return False, f"merge_gate.py sha256 {digest[:12]} is not on allowlist"
         return True, f"allowlisted merge_gate.py ({digest[:12]})"
 
+    def fetch_push_activity(self, gh, repo: str, head_ref: str) -> list[dict] | None:
+        """Fetch GitHub-native push activity for a PR branch; returns None on error/missing."""
+        if not head_ref:
+            return None
+        path = f"/repos/{repo}/activity?ref={urllib.parse.quote(head_ref, safe='')}&per_page=100"
+        try:
+            data = gh.cursor_pages(path) if hasattr(gh, "cursor_pages") else gh.get(path)
+        except Exception:
+            return None
+        return data if isinstance(data, list) else None
+
+    @staticmethod
+    def _files_touch_funds_path(files: list[dict], pol: dict) -> bool:
+        extra_funds = [
+            p for p in (list(pol.get("funds_paths") or []) + list(pol.get("unattended_funds_deny_paths") or []))
+            if str(p).strip()
+        ]
+        for f in files or ():
+            if not isinstance(f, dict):
+                return True
+            f_paths = [
+                p.strip()
+                for p in (f.get("filename"), f.get("previous_filename"))
+                if isinstance(p, str) and p.strip()
+            ]
+            if f_paths and not all(DOC_EXT_RE.search(p) for p in f_paths) and any(
+                matches_unattended_funds_deny_list(p, extra_funds) for p in f_paths
+            ):
+                return True
+        return False
+
+    def _skip_funds_update_branch(self, gh, repo: str, n: int, pr: dict, cid, st: dict, sha: str) -> str:
+        if st.get("funds_behind_noted") != sha:
+            st["funds_behind_noted"] = sha
+            self.save_state(
+                gh, repo, n, cid, st,
+                f"branch is behind `{pr['base']['ref']}` and touches funds-path files (or file list could not be fully verified); "
+                "skipped automatic update-branch so Builder (workstation via Broker) or Owner "
+                "can update the branch while preserving supervised push proof",
+            )
+        return self.say(repo, n, "skipped automatic branch update (funds-path; Builder or Owner must update)")
+
+    def _pr_touches_funds_path(self, gh, repo: str, n: int, pol: dict, *, expected_count: int | None = None) -> bool:
+        # Require an explicit positive integer total from PR metadata; missing/invalid totals fail closed.
+        if type(expected_count) is not int or expected_count <= 0:
+            return True
+        if expected_count > 1000:
+            return True  # fail closed: gh.pages() caps at 10 pages (1000 files)
+        try:
+            files = gh.pages(f"/repos/{repo}/pulls/{n}/files")
+        except Exception:
+            return True  # fail closed: never auto-update if PR files cannot be inspected
+        if not isinstance(files, list) or not files:
+            return True  # fail closed: empty/unreadable file list cannot prove non-funds-path
+        if len(files) != expected_count:
+            return True  # fail closed: incomplete/truncated PR file list
+        for f in files:
+            if not isinstance(f, dict):
+                return True
+            fname = f.get("filename")
+            if not isinstance(fname, str) or not fname.strip():
+                return True
+            status = str(f.get("status") or "").strip().lower()
+            prev = f.get("previous_filename")
+            if status == "renamed":
+                if not isinstance(prev, str) or not prev.strip():
+                    return True
+            elif prev is not None and (not isinstance(prev, str) or not prev.strip()):
+                return True
+        return self._files_touch_funds_path(files, pol)
+
+    def _collect_funds_supervision_evidence(
+        self, gh, repo: str, n: int, files: list[dict], pol: dict, head_ref: str
+    ) -> tuple[list[dict] | None, set[str] | None]:
+        if not self._files_touch_funds_path(files, pol):
+            return None, None
+        activity = self.fetch_push_activity(gh, repo, head_ref)
+        try:
+            commits = gh.pages(f"/repos/{repo}/pulls/{n}/commits") or []
+            shas = {str(c.get("sha") or "").strip().lower() for c in commits if isinstance(c, dict) and c.get("sha")} or None
+        except Exception:
+            shas = None
+        return activity, shas
+
     def classify_pr(
         self,
         gh,
@@ -2370,7 +2473,8 @@ class Coordinator:
         """Classify PR into RED / YELLOW / GREEN using governance-native signals only."""
         files = pr_files if pr_files is not None else (gh.pages(f"/repos/{repo}/pulls/{n}/files") or [])
         all_comments = comments if comments is not None else (gh.pages(f"/repos/{repo}/issues/{n}/comments") or [])
-        head_sha = (pr.get("head") or {}).get("sha") or ""
+        head_info = pr.get("head") or {}
+        head_sha, head_ref = head_info.get("sha") or "", head_info.get("ref") or ""
         base_info = pr.get("base") or {}
         base_ref = base_info.get("sha") or base_info.get("ref") or ""
 
@@ -2378,19 +2482,17 @@ class Coordinator:
         head_contents: dict[str, str | None] = {}
         touched_paths: list[str] = []
         for f in files:
-            fname = str(f.get("filename") or "")
-            prev = str(f.get("previous_filename") or "")
+            fname, prev = str(f.get("filename") or ""), str(f.get("previous_filename") or "")
             for p in (fname, prev):
                 if p and p not in touched_paths:
                     touched_paths.append(p)
-            if not fname:
-                continue
-            if WORKFLOW_PATH_RE.match(fname) or GOVERNANCE_POLICY_JSON_RE.match(fname) or CODEOWNERS_PATH_RE.match(fname):
+            if fname and (WORKFLOW_PATH_RE.match(fname) or GOVERNANCE_POLICY_JSON_RE.match(fname) or CODEOWNERS_PATH_RE.match(fname)):
                 if head_sha:
                     head_contents[fname] = self.file_text(gh, repo, fname, head_sha)
                 if f.get("status") == "modified" and base_ref:
                     base_contents[fname] = self.file_text(gh, repo, fname, base_ref)
 
+        push_activity, pr_commit_shas = self._collect_funds_supervision_evidence(gh, repo, n, files, pol, head_ref)
         allowlisted_gate_sync_ok = False
         gov_hits = [p for p in touched_paths if any(p == g or p.startswith(g.rstrip("/") + "/") for g in GOVERNANCE_PATHS)]
         if gov_hits == ["governance/merge_gate.py"] and head_sha:
@@ -2402,17 +2504,10 @@ class Coordinator:
             repo.lower() == os.environ.get("GITHUB_REPOSITORY", "").lower()
         )
         tier_info = classify_pr_tier(
-            repo=repo,
-            pr=pr,
-            pr_files=files,
-            pol=pol,
-            statuses=statuses,
-            comments=all_comments,
-            builder_login=self.builder,
-            is_coordinator_repo=is_coord_repo,
-            dependabot_kind=dependabot_kind,
-            base_contents=base_contents,
-            head_contents=head_contents,
+            repo=repo, pr=pr, pr_files=files, pol=pol, statuses=statuses, comments=all_comments,
+            builder_login=self.builder, owner_login=self.owner_login, autofix_login=self.autofix,
+            push_activity=push_activity, pr_commit_shas=pr_commit_shas, is_coordinator_repo=is_coord_repo,
+            dependabot_kind=dependabot_kind, base_contents=base_contents, head_contents=head_contents,
             verify_sha_targets_fn=lambda pairs: self.verify_sha_targets(gh, pairs),
             allowlisted_gate_sync_ok=allowlisted_gate_sync_ok,
         )
