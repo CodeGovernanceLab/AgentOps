@@ -115,6 +115,20 @@ risk_ok = {"context": "risk-gate", "state": "success", "description": "R1: revie
 REVIEWER = {"login": "acme-opencode-reviewer[bot]", "type": "Bot"}
 
 
+def carry_diff(index="1111111..2222222", start=10, context="def run():", body=("-old", "+new")):
+    return "\n".join([
+        "diff --git a/infra/prod.tf b/infra/prod.tf",
+        f"index {index} 100644",
+        "--- a/infra/prod.tf",
+        "+++ b/infra/prod.tf",
+        f"@@ -{start},3 +{start},3 @@ {context}",
+        " keep",
+        *body,
+        " keep",
+        "",
+    ])
+
+
 class AutolandTests(unittest.TestCase):
     def test_merges_green_public_pr_pinned_to_head(self):
         _, fake, res = run(routes(pr(), [ok_run], [ai_ok, risk_ok]))
@@ -1490,6 +1504,10 @@ class AutolandTests(unittest.TestCase):
     def test_owner_approved_behind_branch_carries_forward_across_clean_merge(self):
         base_sha = "d" * 40
         merge_sha = "e" * 40
+        approved_diff = carry_diff()
+        # The base merge moves blob ids, hunk starts and the hunk function context only.
+        merged_diff = carry_diff(index="3333333..4444444", start=42, context="def other():")
+        compare = lambda sha: f"/repos/{REPO}/compare/{base_sha}...{sha}"
         pr_files = [
             {"filename": "infra/prod.tf", "status": "modified", "sha": "9" * 40, "additions": 3, "deletions": 1},
         ]
@@ -1513,6 +1531,7 @@ class AutolandTests(unittest.TestCase):
             extra={
                 f"/repos/{REPO}/issues/1/timeline": owner_timeline_before,
                 f"/repos/{REPO}/pulls/1/files": pr_files,
+                compare(SHA): approved_diff,
             },
         )
         _, fake1, res1 = run(r1)
@@ -1521,8 +1540,9 @@ class AutolandTests(unittest.TestCase):
         state_comments = [b["body"] for m, p, b in fake1.writes if m == "POST" and p.endswith("/comments")]
         self.assertEqual(len(state_comments), 1)
         self.assertIn("owner_approved_carry", state_comments[0])
+        self.assertIn(al.normalized_patch_id(approved_diff), state_comments[0])
 
-        # Step 2: After clean merge commit from web-flow with identical PR files fingerprint, merge proceeds without re-approval.
+        # Step 2: After a clean merge commit from web-flow with an identical PR diff, merge proceeds without re-approval.
         merged_pr = pr(
             mergeable_state="blocked",
             changed_files=1,
@@ -1551,14 +1571,47 @@ class AutolandTests(unittest.TestCase):
             f"/repos/{REPO}/issues/1/timeline": owner_timeline_after,
             f"/repos/{REPO}/pulls/1/files": pr_files,
             f"/repos/{REPO}/commits/{merge_sha}": clean_merge_commit,
+            compare(SHA): approved_diff,
+            compare(merge_sha): merged_diff,
         }
         _, fake2, res2 = run(r2)
         self.assertTrue(res2.startswith("merged"), res2)
+        self.assertIn(("PUT", f"/repos/{REPO}/pulls/1/merge", {"merge_method": "squash", "sha": merge_sha}), fake2.writes)
+        saved = [b["body"] for m, p, b in fake2.writes if p.endswith("/issues/comments/500")]
+        self.assertEqual(len(saved), 1)
+        patch_id = al.normalized_patch_id(approved_diff)
+        self.assertIn(f"patch-id {patch_id[:12]}", saved[0])
+        self.assertIn(f"carried {SHA[:7]}->{merge_sha[:7]}", saved[0])
+        record = json.loads(saved[0][len(al.STATE_MARK):saved[0].index(" -->")])["owner_approval_carried"]
+        self.assertEqual(record, {"old_head": SHA, "new_head": merge_sha, "patch_id": patch_id, "result": "carried"})
+        self.assertEqual([w for w in fake2.writes if "labels" in w[1]], [])  # never adds or removes a label
 
-        # Negative 1: If PR file blob SHA changed during merge, carry-forward must fail closed and escalate.
-        drifted_files = [{"filename": "infra/prod.tf", "status": "modified", "sha": "8" * 40, "additions": 3, "deletions": 1}]
-        r_drift = dict(r2, **{f"/repos/{REPO}/pulls/1/files": drifted_files})
-        self.assertIn("needs human", run(r_drift)[2])
+        # Negative 1: a conflict-resolution edit inside the merge changes the PR's own diff and voids the approval.
+        edited = carry_diff(index="3333333..4444444", start=42, context="def other():", body=("-old", "+new", "+extra"))
+        self.assertIn("needs human", run(dict(r2, **{compare(merge_sha): edited}))[2])
+        spaced = carry_diff(index="3333333..4444444", start=42, context="def other():", body=("-old", "+new "))
+        self.assertIn("needs human", run(dict(r2, **{compare(merge_sha): spaced}))[2])
+
+        # Negative 1b: the approved head is no longer fetchable, or its diff is unusable.
+        r_gone = {k: v for k, v in r2.items() if k != compare(SHA)}
+        self.assertIn("needs human", run(r_gone)[2])
+        self.assertIn("needs human", run(dict(r2, **{compare(SHA): "not a diff"}))[2])
+
+        # Negative 1c: a state comment whose recorded patch id differs from the diff never carries.
+        forged = dict(carry_comment, body=state_comments[0].replace(patch_id, "0" * 64))
+        self.assertIn("needs human", run(dict(r2, **{f"/repos/{REPO}/issues/1/comments": [forged, merge_receipt]}))[2])
+
+        # Negative 1d: the hold label still blocks, and a non-owner label actor never carries.
+        r_hold = dict(r2, **{f"/repos/{REPO}/pulls/1": dict(merged_pr, labels=[{"name": "owner-approved"}, {"name": "do-not-merge/hold"}])})
+        _, fake_hold, res_hold = run(r_hold)
+        self.assertEqual(res_hold, "hold")
+        self.assertEqual(fake_hold.writes, [])
+        intruder = [dict(e, actor={"login": "intruder", "type": "User"}) if e.get("id") == 99 else e for e in owner_timeline_after]
+        self.assertIn("needs human", run(dict(r2, **{f"/repos/{REPO}/issues/1/timeline": intruder}))[2])
+
+        # Negative 1e: a new commit on the PR next to the base merge is not a clean update.
+        new_commit = owner_timeline_before + [{"event": "committed", "sha": "7" * 40}, {"event": "committed", "sha": merge_sha}]
+        self.assertIn("needs human", run(dict(r2, **{f"/repos/{REPO}/issues/1/timeline": new_commit}))[2])
 
         # Negative 2: If an unverified/non-web-flow commit or extra commit was pushed, fail closed.
         bad_commit = dict(clean_merge_commit, committer={"login": "cgl-agent-builder[bot]"})
@@ -1583,6 +1636,7 @@ class AutolandTests(unittest.TestCase):
             extra={
                 f"/repos/{REPO}/issues/1/timeline": owner_timeline_before,
                 f"/repos/{REPO}/pulls/1/files": pr_files,
+                compare(SHA): approved_diff,
             },
         )
         _, fake_strict, res_strict = run(r_strict)
@@ -1598,11 +1652,45 @@ class AutolandTests(unittest.TestCase):
             extra={
                 f"/repos/{REPO}/issues/1/timeline": owner_timeline_before,
                 f"/repos/{REPO}/pulls/1/files": pr_files,
+                compare(SHA): approved_diff,
             },
         )
         _, fake_unapproved, res_unapproved = run(r_unapproved)
         self.assertIn("needs human", res_unapproved)
         self.assertFalse(any(m == "PUT" and p.endswith("/update-branch") for m, p, _ in fake_unapproved.writes))
+
+    def test_owner_approved_behind_branch_is_not_updated_without_a_usable_diff(self):
+        base_sha = "d" * 40
+        behind_pr = pr(
+            mergeable_state="behind",
+            changed_files=1,
+            base={"ref": "main", "sha": base_sha, "repo": {"default_branch": "main"}},
+            labels=[{"name": "owner-approved"}],
+        )
+        timeline = [
+            {"event": "committed", "sha": SHA},
+            {"id": 99, "event": "labeled", "label": {"name": "owner-approved"}, "actor": {"login": "boss", "type": "User"}},
+        ]
+        r = routes(behind_pr, [ok_run], [ai_ok, risk_ok],
+                   policy={"autoland": {"merge_deploys": True}, "require_owner_approval_on_r2": False},
+                   extra={f"/repos/{REPO}/issues/1/timeline": timeline})
+        _, fake, res = run(r)
+        self.assertIn("needs human", res)
+        self.assertFalse(any(m == "PUT" and p.endswith("/update-branch") for m, p, _ in fake.writes))
+
+    def test_owner_carry_patch_id_moves_only_with_the_base(self):
+        ref = al.normalized_patch_id(carry_diff())
+        self.assertEqual(al.normalized_patch_id(carry_diff(index="9999999..8888888", start=77, context="x")), ref)
+        for changed in (carry_diff(body=("-old", "+new", "+more")), carry_diff(body=("-old ", "+new")),
+                        carry_diff(body=("-other", "+new"))):
+            self.assertNotEqual(al.normalized_patch_id(changed), ref)
+        for bad in ("", None, "not a diff"):
+            self.assertIsNone(al.normalized_patch_id(bad))
+
+        def binary(index):
+            return f"diff --git a/x.png b/x.png\nindex {index} 100644\nBinary files a/x.png and b/x.png differ\n"
+
+        self.assertNotEqual(al.normalized_patch_id(binary("1111111..2222222")), al.normalized_patch_id(binary("1111111..3333333")))
 
     def test_stale_needs_fix_label_removed_when_new_head_pushed_while_waiting(self):
         old_sha = "1" * 40
