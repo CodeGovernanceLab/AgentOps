@@ -39,6 +39,13 @@ GitHub: CI checks + advisory AI review (e.g. Codex App)
   template.
 - Never push to the default branch, force-push a reviewed branch, add
   `owner-approved`, or merge. Fix review findings with new commits.
+- An `owner-approved` label is bound to the head it was added on. When the base
+  branch moves, Autoland updates the branch and the approval carries to the new
+  head only if the PR's own diff (`merge-base(base, head)..head`) is
+  byte-identical to the approved head's (`gates/owner_carry.py`). A
+  conflict-resolution edit, a new commit, an unfetchable approved head or a
+  label from anyone but the Owner voids it; the hold label still blocks. The
+  state comment records old head, new head, patch-id and `carried`.
 - To run a verification workflow that needs a manual start, add the label
   `agentops:run/<file>.yml` to your PR; it runs only if the repository lists it
   in `autoland.agent_dispatch`. Use synthetic data, never real accounts.

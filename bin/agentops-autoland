@@ -145,6 +145,7 @@ from gates.notification_tier import (
     parse_pure_workflow_sha_patch,
     privileged_workflow_reason,
 )
+from gates.owner_carry import carried_note, carried_record, normalized_patch_id
 from gates.private_gate import load_private_gate
 from gates.review_receipt import parse_review_receipt
 # Issue labels asking Autoland to start, disable or enable an allowlisted default-branch workflow.
@@ -1019,25 +1020,12 @@ class Coordinator:
             all_items.extend(items)
         return all_items
 
-    def pr_files_fingerprint(self, gh, repo, n, expected_count: int | None = None) -> str | None:
-        """Hash the PR's changed file paths, statuses, blob SHAs, and line counts; None on incomplete data."""
-        files = gh.pages(f"/repos/{repo}/pulls/{n}/files")
-        if not files:
+    def pr_patch_id(self, gh, repo: str, base_sha: str, sha: str) -> str | None:
+        """Id of the PR's own diff at `sha` (`merge-base(base, sha)..sha`); None if unavailable."""
+        if not re.fullmatch(r"[0-9a-f]{40}", base_sha or "") or not re.fullmatch(r"[0-9a-f]{40}", sha or ""):
             return None
-        if isinstance(expected_count, int) and len(files) != expected_count:
-            return None
-        rows: list[list[object]] = []
-        for f in files:
-            fname = f.get("filename")
-            status = f.get("status")
-            blob_sha = f.get("sha")
-            adds = f.get("additions")
-            dels = f.get("deletions")
-            if not fname or not status or not blob_sha or not isinstance(adds, int) or not isinstance(dels, int):
-                return None
-            rows.append([fname, f.get("previous_filename") or "", status, blob_sha, adds, dels])
-        rows.sort()
-        return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()
+        status, text = gh.call("GET", f"/repos/{repo}/compare/{base_sha}...{sha}", accept="application/vnd.github.diff")
+        return normalized_patch_id(text) if status == 200 else None
 
     def can_carry_owner_approval(self, repo: str, pol: dict, statuses: dict) -> bool:
         """True when updating a behind branch can safely carry forward an already-valid owner approval."""
@@ -1063,13 +1051,13 @@ class Coordinator:
         commits_after: list[str],
         force_pushed_after: bool,
     ) -> bool:
-        """Carry forward owner-approved across a single verified clean merge from base with zero PR diff change."""
+        """Carry owner-approved across a single verified merge from base when the PR's own diff is byte-identical."""
         carry = st.get("owner_approved_carry")
         if not isinstance(carry, dict):
             return False
         approved_sha = carry.get("approved_sha") or ""
-        files_fp = carry.get("files_fp") or ""
-        if not approved_sha or not files_fp or approved_sha == sha:
+        recorded_id = carry.get("patch_id") or ""
+        if not approved_sha or not recorded_id or approved_sha == sha:
             return False
         if force_pushed_after or not last_label_ok:
             return False
@@ -1103,9 +1091,13 @@ class Coordinator:
             )
             if not isinstance(cmp_data, dict) or cmp_data.get("status") not in ("ahead", "identical"):
                 return False
-        current_fp = self.pr_files_fingerprint(gh, repo, n, expected_count=pr.get("changed_files"))
-        if not current_fp or current_fp != files_fp:
+        # Both ids are read against the current base: an approved head that can no
+        # longer be fetched, or any difference in the PR's own diff, never carries.
+        approved_id = self.pr_patch_id(gh, repo, base_sha, approved_sha)
+        head_id = self.pr_patch_id(gh, repo, base_sha, sha)
+        if not approved_id or not (approved_id == head_id == recorded_id):
             return False
+        st["owner_approval_carried"] = carried_record(approved_sha, sha, head_id)
         return True
 
     def is_owner_approved(self, gh, repo, n, sha, labels, statuses, st=None, pr=None) -> bool:
@@ -1475,8 +1467,8 @@ class Coordinator:
                         ):
                             if self._pr_touches_funds_path(gh, repo, n, pol, expected_count=pr.get("changed_files")):
                                 return self._skip_funds_update_branch(gh, repo, n, pr, cid, st, sha)
-                            fp = self.pr_files_fingerprint(gh, repo, n, expected_count=pr.get("changed_files"))
-                            if fp:
+                            patch_id = self.pr_patch_id(gh, repo, (pr.get("base") or {}).get("sha") or "", sha)
+                            if patch_id:
                                 status_code, _ = self.act(
                                     gh, "PUT", f"/repos/{repo}/pulls/{n}/update-branch", {"expected_head_sha": sha}
                                 )
@@ -1485,7 +1477,7 @@ class Coordinator:
                                         "approved_sha": sha,
                                         "base_ref": pr["base"]["ref"],
                                         "base_sha": (pr.get("base") or {}).get("sha") or "",
-                                        "files_fp": fp,
+                                        "patch_id": patch_id,
                                     }
                                     self.save_state(
                                         gh, repo, n, cid, st,
@@ -2826,7 +2818,7 @@ class Coordinator:
                 self.act(gh, "DELETE", f"/repos/{repo}/git/refs/heads/{urllib.parse.quote(pr['head']['ref'], safe='/')}")
             st["merged"] = sha
             st["merged_at"] = iso(now())
-            self.save_state(gh, repo, n, cid, st, f"merged `{sha[:7]}` (tier: {tier})")
+            self.save_state(gh, repo, n, cid, st, f"merged `{sha[:7]}` (tier: {tier}){carried_note(st.get('owner_approval_carried'), sha)}")
             return self.say(repo, n, f"merged {((data or {}).get('sha') or sha)[:8]} ({tier})")
         if status == 405:  # requirements not met yet (checks, labels, rules, or merge queue):
             err_msg = str((data or {}).get("message") or "") if isinstance(data, dict) else ""
@@ -2976,7 +2968,7 @@ class Coordinator:
                     st["merged"] = pr["head"]["sha"]
                     st["merged_at"] = iso(now())
                     tier = st.get("tier") or TIER_GREEN
-                    self.save_state(gh, repo, n, cid, st, f"merged by gate `{pr['head']['sha'][:7]}` (tier: {tier})")
+                    self.save_state(gh, repo, n, cid, st, f"merged by gate `{pr['head']['sha'][:7]}` (tier: {tier}){carried_note(st.get('owner_approval_carried'), pr['head']['sha'])}")
                     return self.say(repo, n, f"merged by gate ({tier})")
                 return self.waiting(gh, repo, n, labels, cid, st, pol, "merge gate refused the merge")
         if any("requires owner-approved" in r for r in reasons):
