@@ -86,6 +86,32 @@ const COPY = {
     toastStep2: "Please review the summary and click Confirm within 5 minutes.",
     toastCancelled: "Cancelled.",
     toastDone: "Done.",
+    depTitle: "Deploy approval needed",
+    depRepo: "Repo",
+    depWorkflow: "Workflow",
+    depEnv: "Environment",
+    depCommit: "Commit",
+    depPrs: "Merged PRs",
+    depNoPrs: "none linked",
+    depActor: "Triggered by",
+    depNext: "Next step: Approve or Reject below (2-step) or open the workflow run on GitHub",
+    btnApproveDeploy: "✅ Approve deploy",
+    btnRejectDeploy: "❌ Reject",
+    btnOpenRun: "🔗 View Run",
+    btnConfirmApproveDeploy: (shortSha) => `✅ Confirm Approve Deploy (${shortSha})`,
+    btnConfirmRejectDeploy: (shortSha) => `❌ Confirm Reject Deploy (${shortSha})`,
+    confirmDeployApproveHeader: "⚠️ TWO-STEP CONFIRMATION · APPROVE DEPLOY",
+    confirmDeployRejectHeader: "⚠️ TWO-STEP CONFIRMATION · REJECT DEPLOY",
+    confirmDeployApproveEffect: (repo, envName, runId, shortSha) =>
+      `Confirming will APPROVE environment \`${envName}\` on ${repo} (run #${runId}, commit ${shortSha}). Valid for 5 minutes.`,
+    confirmDeployRejectEffect: (repo, envName, runId, shortSha) =>
+      `Confirming will REJECT environment \`${envName}\` on ${repo} (run #${runId}, commit ${shortSha}). Valid for 5 minutes.`,
+    doneDeployApproved: (repo, envName, runId, shortSha) =>
+      `✅ Approved deploy for \`${envName}\` on ${repo} (run #${runId}, ${shortSha}).`,
+    doneDeployRejected: (repo, envName, runId, shortSha) =>
+      `❌ Rejected deploy for \`${envName}\` on ${repo} (run #${runId}, ${shortSha}).`,
+    errDeployNotWaiting: (status) => `No action taken: deployment is no longer waiting (${status}).`,
+    errDeployPerm: (status) => `GitHub API error (${status}). Ensure the org PAT has Deployments: Read and write + Actions: Read-only.`,
   },
   zh: {
     needOwner: "需要你拍板",
@@ -133,6 +159,32 @@ const COPY = {
     toastStep2: "请核对影响范围，5 分钟内点击确认生效。",
     toastCancelled: "已取消。",
     toastDone: "已完成。",
+    depTitle: "部署环境待你批准",
+    depRepo: "仓库",
+    depWorkflow: "Workflow",
+    depEnv: "目标环境",
+    depCommit: "提交",
+    depPrs: "包含已合入 PR",
+    depNoPrs: "无关联 PR",
+    depActor: "触发人",
+    depNext: "操作：点下方按钮（二步确认）或在 GitHub 打开本次运行审批",
+    btnApproveDeploy: "✅ 批准部署",
+    btnRejectDeploy: "❌ 拒绝部署",
+    btnOpenRun: "🔗 看运行",
+    btnConfirmApproveDeploy: (shortSha) => `✅ 确认批准部署 (${shortSha})`,
+    btnConfirmRejectDeploy: (shortSha) => `❌ 确认拒绝部署 (${shortSha})`,
+    confirmDeployApproveHeader: "⚠️ 二步确认 · 批准生产环境部署",
+    confirmDeployRejectHeader: "⚠️ 二步确认 · 拒绝本次部署",
+    confirmDeployApproveEffect: (repo, envName, runId, shortSha) =>
+      `确认后将批准 ${repo} 的环境 \`${envName}\`（运行 #${runId}，提交 ${shortSha}）。5 分钟内有效。`,
+    confirmDeployRejectEffect: (repo, envName, runId, shortSha) =>
+      `确认后将拒绝 ${repo} 的环境 \`${envName}\`（运行 #${runId}，提交 ${shortSha}）。5 分钟内有效。`,
+    doneDeployApproved: (repo, envName, runId, shortSha) =>
+      `✅ 已批准部署：${repo} 环境 \`${envName}\`（运行 #${runId}，${shortSha}）。`,
+    doneDeployRejected: (repo, envName, runId, shortSha) =>
+      `❌ 已拒绝部署：${repo} 环境 \`${envName}\`（运行 #${runId}，${shortSha}）。`,
+    errDeployNotWaiting: (status) => `未执行：该部署已不再等待审批（当前状态：${status}）。`,
+    errDeployPerm: (status) => `GitHub API 返回 ${status}，请确认该组织 PAT 已开启 Deployments: Read and write 与 Actions: Read-only 权限。`,
   },
 };
 
@@ -230,6 +282,122 @@ export async function verifyCallback(secret, token, repo, pr, headSha, nowSec = 
     return { ok: true, op, expSec, headRef: headSha };
   }
   return { ok: false, error: "bad_token" };
+}
+
+export async function signDeployCallback(secret, op, repo, runId, envId, headSha, expSec) {
+  const head12 = String(headSha || "").slice(0, 12).toLowerCase();
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const msg = `d1|${op}|${repo}|${Number(runId)}|${Number(envId)}|${head12}|${Number(expSec)}`;
+  const mac = hex(await crypto.subtle.sign("HMAC", key, enc.encode(msg))).slice(0, 16);
+  return `d1:${op}:${Number(expSec).toString(36)}:${Number(envId).toString(36)}:${head12}:${mac}`;
+}
+
+export async function verifyDeployCallback(secret, token, repo, runId, nowSec = Math.floor(Date.now() / 1000)) {
+  const parts = String(token || "").split(":");
+  if (parts[0] !== "d1" || parts.length !== 6) return { ok: false, error: "bad_token" };
+  const [, op, exp36, env36, head12, mac] = parts;
+  if (
+    !/^[arARx]$/.test(op)
+    || !/^[0-9a-z]+$/.test(exp36)
+    || !/^[0-9a-z]+$/.test(env36)
+    || !/^[0-9a-f]{12}$/.test(head12)
+    || !/^[0-9a-f]{16}$/.test(mac)
+  ) {
+    return { ok: false, error: "bad_token" };
+  }
+  const expSec = parseInt(exp36, 36);
+  const envId = parseInt(env36, 36);
+  if (!Number.isSafeInteger(expSec) || !Number.isSafeInteger(envId) || envId < 1) {
+    return { ok: false, error: "bad_token" };
+  }
+  const expected = await signDeployCallback(secret, op, repo, runId, envId, head12, expSec);
+  if (!constantTimeEqual(token, expected)) return { ok: false, error: "bad_token" };
+  if (nowSec > expSec) return { ok: false, error: "expired", op };
+  return { ok: true, op, expSec, envId, headRef: head12 };
+}
+
+export function buildDeployApprovalCardPayload(info, localeRaw = "en", interactive = false) {
+  if (!info || !info.repo || !Number.isSafeInteger(Number(info.runId)) || !Number.isSafeInteger(Number(info.envId))) {
+    return null;
+  }
+  const headSha = String(info.headSha || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(headSha)) return null;
+  const locale = resolveLocale(localeRaw);
+  const t = COPY[locale];
+  const repo = String(info.repo);
+  const shortRepo = repo.split("/").pop() || repo;
+  const runId = Number(info.runId);
+  const envId = Number(info.envId);
+  const envName = String(info.envName || "protected");
+  const workflowName = String(info.workflowName || "Workflow");
+  const triggeredBy = String(info.triggeredBy || "unknown");
+  const shortSha = headSha.slice(0, 7);
+  const commitSubject = clip(String(info.commitSubject || "").split(/\r?\n/)[0].trim(), 90);
+  const commitLine = commitSubject ? `${shortSha} (${commitSubject})` : shortSha;
+  const prs = Array.isArray(info.mergedPrs) ? info.mergedPrs : [];
+  const prSummary = prs.length
+    ? prs.slice(0, 5).map((p) => (p.title ? `#${p.number} ${clip(String(p.title).trim(), 55)}` : `#${p.number}`)).join("; ")
+      + (prs.length > 5 ? ` (+${prs.length - 5})` : "")
+    : t.depNoPrs;
+  const runUrl = String(info.runUrl || `https://github.com/${repo}/actions/runs/${runId}`);
+  const lines = [
+    `🚀 [DEPLOY] ${t.depTitle} · ${shortRepo} #${runId}`,
+    `${t.depRepo}: ${repo}`,
+    `${t.depWorkflow}: ${clip(workflowName, 100)}`,
+    `${t.depEnv}: ${clip(envName, 80)}`,
+    `${t.depCommit}: ${commitLine}`,
+    `${t.depPrs}: ${clip(prSummary, 220)}`,
+    `${t.depActor}: ${clip(triggeredBy, 60)}`,
+  ];
+  if (!interactive) lines.push(`👉 ${t.depNext}`);
+  lines.push(`🔗 ${runUrl}`);
+  return {
+    text: lines.join("\n"),
+    kind: "deploy",
+    repo,
+    runId,
+    envId,
+    envName,
+    headSha,
+    url: runUrl,
+    locale,
+  };
+}
+
+export async function buildDeployInitialKeyboard(payload, secret, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!payload || payload.kind !== "deploy" || !secret) return undefined;
+  const t = COPY[payload.locale || "en"];
+  const exp = nowSec + INITIAL_TTL_SEC;
+  const row1 = [
+    {
+      text: t.btnApproveDeploy,
+      callback_data: await signDeployCallback(secret, "a", payload.repo, payload.runId, payload.envId, payload.headSha, exp),
+    },
+    {
+      text: t.btnRejectDeploy,
+      callback_data: await signDeployCallback(secret, "r", payload.repo, payload.runId, payload.envId, payload.headSha, exp),
+    },
+  ];
+  const rows = [row1];
+  if (payload.url) rows.push([{ text: t.btnOpenRun, url: payload.url }]);
+  return { inline_keyboard: rows };
+}
+
+function parseDeployMessageTarget(text) {
+  const raw = String(text || "");
+  const m = raw.match(/https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/actions\/runs\/(\d+)/);
+  if (!m) return null;
+  const repo = m[1];
+  const runId = Number(m[2]);
+  if (!repo || !Number.isSafeInteger(runId) || runId < 1) return null;
+  const envMatch = raw.match(/^(?:Environment|目标环境):\s*(.+)$/m);
+  return {
+    kind: "deploy",
+    repo,
+    runId,
+    envName: envMatch ? envMatch[1].trim() : "environment",
+    url: `https://github.com/${repo}/actions/runs/${runId}`,
+  };
 }
 
 function cleanBriefPart(text) {
@@ -546,12 +714,146 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
   }
 
   const baseText = stripConfirmBanner(cb.message.text || "");
+  const owners = String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((o) => o.toLowerCase());
+
+  // Branch 1: GitHub Environment deployment approval callback (`d1:...`).
+  if (String(cb.data || "").startsWith("d1:")) {
+    const depTarget = parseDeployMessageTarget(baseText);
+    if (!depTarget) {
+      await answer(t.errBadToken, true);
+      return new Response("ok\n", { status: 200 });
+    }
+    if (!owners.includes(depTarget.repo.split("/")[0].toLowerCase())) {
+      await answer(t.errUnauthorized, true);
+      return new Response("forbidden\n", { status: 403 });
+    }
+    const verified = await verifyDeployCallback(secret, cb.data, depTarget.repo, depTarget.runId, nowSec);
+    if (!verified.ok) {
+      await answer(verified.error === "expired" ? t.errExpired : t.errBadToken, true);
+      return new Response("ok\n", { status: 200 });
+    }
+    const { repo, runId, envName, url } = depTarget;
+    const { envId, headRef } = verified;
+    const shortSha = headRef.slice(0, 7);
+
+    // Step 1 -> Step 2 confirmation (5-minute expiry, bound to repo + runId + envId + head12).
+    if (verified.op === "a" || verified.op === "r") {
+      const isApprove = verified.op === "a";
+      const confirmExp = nowSec + CONFIRM_TTL_SEC;
+      const confirmOp = isApprove ? "A" : "R";
+      const confirmLines = [
+        baseText,
+        "",
+        isApprove ? t.confirmDeployApproveHeader : t.confirmDeployRejectHeader,
+        isApprove
+          ? t.confirmDeployApproveEffect(repo, envName, runId, shortSha)
+          : t.confirmDeployRejectEffect(repo, envName, runId, shortSha),
+      ];
+      const kb = {
+        inline_keyboard: [
+          [
+            {
+              text: isApprove ? t.btnConfirmApproveDeploy(shortSha) : t.btnConfirmRejectDeploy(shortSha),
+              callback_data: await signDeployCallback(secret, confirmOp, repo, runId, envId, headRef, confirmExp),
+            },
+            {
+              text: t.btnCancel,
+              callback_data: await signDeployCallback(secret, "x", repo, runId, envId, headRef, confirmExp),
+            },
+          ],
+          ...(url ? [[{ text: t.btnOpenRun, url }]] : []),
+        ],
+      };
+      await edit(confirmLines.join("\n"), kb);
+      await answer(t.toastStep2);
+      return new Response("ok\n", { status: 200 });
+    }
+
+    // Cancel confirmation -> restore initial card and buttons.
+    if (verified.op === "x") {
+      const kb = await buildDeployInitialKeyboard(
+        { kind: "deploy", repo, runId, envId, envName, headSha: headRef, url, locale },
+        secret,
+        nowSec,
+      );
+      await edit(baseText, kb);
+      await answer(t.toastCancelled);
+      return new Response("ok\n", { status: 200 });
+    }
+
+    // Step 2 confirmed Approve (`A`) or Reject (`R`).
+    const pat = resolveOwnerPat(env, repo);
+    if (!pat) {
+      const ownerKey = String(repo || "").split("/")[0].replace(/[^A-Za-z0-9]/g, "_").toUpperCase();
+      console.error(`telegram deploy approve missing PAT for org=${ownerKey || "UNKNOWN"}`);
+      await answer(`${t.errNoPat} (OWNER_APPROVAL_PAT_${ownerKey || "ORG"})`, true);
+      return new Response("ok\n", { status: 200 });
+    }
+
+    const liveRun = await ghPat(fetchImpl, "GET", `/repos/${repo}/actions/runs/${runId}`, pat);
+    if (!liveRun.ok || !liveRun.data) {
+      console.error(`telegram deploy GET run failed repo=${repo} run=${runId} status=${liveRun.status}`);
+      await answer(liveRun.status === 403 || liveRun.status === 404 ? t.errDeployPerm(liveRun.status) : `GitHub API error (${liveRun.status})`, true);
+      return new Response("ok\n", { status: 200 });
+    }
+    const runStatus = String(liveRun.data.status || "").toLowerCase();
+    const runConclusion = String(liveRun.data.conclusion || "").toLowerCase();
+    if (runStatus === "completed" || runStatus === "cancelled" || runConclusion === "cancelled") {
+      const stateLabel = runConclusion || runStatus || "completed";
+      await edit(`${baseText}\n\n${t.errDeployNotWaiting(stateLabel)}`, { inline_keyboard: [] });
+      await answer(t.errDeployNotWaiting(stateLabel), true);
+      return new Response("ok\n", { status: 200 });
+    }
+    const liveHead = String(liveRun.data.head_sha || "").toLowerCase();
+    if (!liveHead || !liveHead.startsWith(headRef.toLowerCase())) {
+      const errText = t.errHeadChanged(liveHead.slice(0, 7) || "unknown");
+      await edit(`${baseText}\n\n⚠️ ${errText}`, { inline_keyboard: [] });
+      await answer(errText, true);
+      return new Response("ok\n", { status: 200 });
+    }
+
+    const livePending = await ghPat(fetchImpl, "GET", `/repos/${repo}/actions/runs/${runId}/pending_deployments`, pat);
+    if (!livePending.ok || !Array.isArray(livePending.data)) {
+      console.error(`telegram deploy GET pending_deployments failed repo=${repo} run=${runId} status=${livePending.status}`);
+      await answer(livePending.status === 403 || livePending.status === 404 ? t.errDeployPerm(livePending.status) : `GitHub API error (${livePending.status})`, true);
+      return new Response("ok\n", { status: 200 });
+    }
+    const stillPending = livePending.data.some((d) => Number(d?.environment?.id) === envId);
+    if (!stillPending) {
+      await edit(`${baseText}\n\n${t.errDeployNotWaiting("already reviewed")}`, { inline_keyboard: [] });
+      await answer(t.errDeployNotWaiting("already reviewed"), true);
+      return new Response("ok\n", { status: 200 });
+    }
+
+    const state = verified.op === "A" ? "approved" : "rejected";
+    const comment = verified.op === "A"
+      ? `Approved via Telegram by Owner (head ${shortSha})`
+      : `Rejected via Telegram by Owner (head ${shortSha})`;
+    const reviewRes = await ghPat(
+      fetchImpl,
+      "POST",
+      `/repos/${repo}/actions/runs/${runId}/pending_deployments`,
+      pat,
+      { environment_ids: [envId], state, comment },
+    );
+    if (!reviewRes.ok) {
+      console.error(`telegram deploy POST pending_deployments failed repo=${repo} run=${runId} status=${reviewRes.status}`);
+      await answer(reviewRes.status === 403 || reviewRes.status === 404 ? t.errDeployPerm(reviewRes.status) : `GitHub API error (${reviewRes.status})`, true);
+      return new Response("ok\n", { status: 200 });
+    }
+    const doneText = verified.op === "A"
+      ? t.doneDeployApproved(repo, envName, runId, shortSha)
+      : t.doneDeployRejected(repo, envName, runId, shortSha);
+    await edit(`${baseText}\n\n${doneText}`, { inline_keyboard: [] });
+    await answer(t.toastDone);
+    return new Response("ok\n", { status: 200 });
+  }
+
   const target = parseMessageTarget(baseText);
   if (!target) {
     await answer(t.errBadToken, true);
     return new Response("ok\n", { status: 200 });
   }
-  const owners = String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((o) => o.toLowerCase());
   if (!owners.includes(target.repo.split("/")[0].toLowerCase())) {
     await answer(t.errUnauthorized, true);
     return new Response("forbidden\n", { status: 403 });
