@@ -196,6 +196,69 @@ class DigestTests(unittest.TestCase):
         self.assertEqual(len(msgs), 1)
         self.assertIn("[YELLOW] Org/RepoY#41", msgs[0])
 
+    def test_waiting_on_ci_timeout_appears_once_in_daily_digest(self):
+        sha_ci = "1" * 40
+        sha_fresh = "2" * 40
+        now_dt = dt.datetime(2026, 12, 15, 8, 0, tzinfo=dt.timezone.utc)
+        prs = [
+            {
+                "repo": "Org/RepoCI", "number": 70, "state": "open", "draft": False,
+                "title": "Waiting on slow CI",
+                "html_url": "https://github.com/Org/RepoCI/pull/70",
+                "labels": [],
+                "head": {"sha": sha_ci},
+            },
+            {
+                "repo": "Org/RepoCI", "number": 71, "state": "open", "draft": False,
+                "title": "Recently opened PR still under 2h",
+                "html_url": "https://github.com/Org/RepoCI/pull/71",
+                "labels": [],
+                "head": {"sha": sha_fresh},
+            },
+        ]
+        comments_by_pr = {
+            ("Org/RepoCI", 70): [{
+                "id": 701,
+                "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                "body": f'<!-- agentops-state {{"ci_waiting_head":"{sha_ci}","ci_waiting_since":"2026-12-15T05:00:00Z","ci_waiting_timed_out":true}} -->\n**Autoland:** waiting on CI',
+            }],
+            ("Org/RepoCI", 71): [{
+                "id": 702,
+                "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                "body": f'<!-- agentops-state {{"ci_waiting_head":"{sha_fresh}","ci_waiting_since":"2026-12-15T07:30:00Z"}} -->\n**Autoland:** waiting for checks',
+            }],
+        }
+        items = digest.select_daily_red_digest_items(
+            prs,
+            comments_fn=lambda r, n: comments_by_pr.get((r, n), []),
+            coordinator_login="cgl-agent-coordinator",
+            now=now_dt,
+            ci_wait_timeout_hours=2.0,
+        )
+        self.assertEqual([(i["repo"], i["number"], i["kind"], i["reason"]) for i in items], [("Org/RepoCI", 70, "waiting_on_ci", "waiting on CI")])
+        msgs = digest.build_daily_red_digest_messages(items, locale="en")
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("waiting on CI", msgs[0])
+        self.assertIn("Org/RepoCI#70", msgs[0])
+
+        # Mark digested -> subsequent daily digest run on the same head must NOT include it a second time.
+        patched = {}
+        def fake_patch(repo, cid, body):
+            patched[(repo, cid)] = body
+            comments_by_pr[(repo, 70)][0]["body"] = body
+            return True
+        self.assertEqual(digest.mark_ci_waiting_digested(items, patch_comment_fn=fake_patch), 1)
+        self.assertIn(f'"ci_waiting_digest_head":"{sha_ci}"', patched[("Org/RepoCI", 701)])
+        items_second = digest.select_daily_red_digest_items(
+            prs,
+            comments_fn=lambda r, n: comments_by_pr.get((r, n), []),
+            coordinator_login="cgl-agent-coordinator",
+            now=now_dt + dt.timedelta(days=1),
+            ci_wait_timeout_hours=2.0,
+        )
+        # PR #70 must NOT appear a second time on the same head; PR #71 appears once it crosses 2h.
+        self.assertEqual([(i["repo"], i["number"]) for i in items_second], [("Org/RepoCI", 71)])
+
 
 if __name__ == "__main__":
     unittest.main()

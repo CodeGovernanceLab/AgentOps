@@ -188,7 +188,8 @@ export function parseDecisionMeta(body) {
     if (typeof obj.head_sha !== "string" || !/^[0-9a-f]{40}$/.test(obj.head_sha)) return null;
     const tier = obj.tier !== undefined ? normalizeTier(obj.tier) : "RED";
     const urgency = obj.urgency === "daily_digest" ? "daily_digest" : "immediate";
-    return { repo: obj.repo, pr: obj.pr, head_sha: obj.head_sha, deploy: Boolean(obj.deploy), tier, urgency };
+    const ciPassed = obj.ci_passed === false ? false : true;
+    return { repo: obj.repo, pr: obj.pr, head_sha: obj.head_sha, deploy: Boolean(obj.deploy), tier, urgency, ci_passed: ciPassed };
   } catch {
     return null;
   }
@@ -286,14 +287,19 @@ export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINAT
   const meta = parseDecisionMeta(body);
   const rawTierField = cardField(body, "Notification tier");
   const tier = rawTierField ? normalizeTier(rawTierField.split(/\s+/)[0]) : (meta?.tier ? normalizeTier(meta.tier) : "RED");
-  // Strict Owner rule: immediate Telegram cards are ONLY for RED-immediate.
+  // Strict Owner rule: immediate Telegram cards are ONLY for RED-immediate with green CI.
   // GREEN goes to weekly report only; YELLOW escalations and non-urgent RED batch into the ONE daily digest.
   if (tier !== "RED") return null;
   if (meta?.urgency === "daily_digest") return null;
+  if (meta?.ci_passed === false) return null;
+  const ciChecksField = cardField(body, "CI checks");
+  if (ciChecksField && (/\b[1-9]\d*\s*failed\b/i.test(ciChecksField) || /\b(?:pending|waiting)\b/i.test(ciChecksField))) {
+    return null;
+  }
   const canApprove = /Add `owner-approved`/i.test(action);
   const indepBrief = cardField(body, "Independent diff brief");
   const authorNote = cardField(body, "Author note") || cardField(body, "Decision summary");
-  const checkup = formatCheckupLine(cardField(body, "CI checks"), cardField(body, "Diff scope"), locale);
+  const checkup = formatCheckupLine(ciChecksField, cardField(body, "Diff scope"), locale);
   const tierBadge = tier === "YELLOW" ? t.tierYellowBadge : t.tierRedBadge;
   const titleText = tier === "YELLOW" ? t.needOwnerYellow : t.needOwner;
   const blocks = [

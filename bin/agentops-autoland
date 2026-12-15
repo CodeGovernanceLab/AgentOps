@@ -38,7 +38,70 @@ HOLD, NEEDS_FIX, NEEDS_HUMAN, CLEAR, OWNER_OK = (
     "do-not-merge/hold", "agent:needs-fix", "needs-human", "agent-approved", "owner-approved")
 GOVERNANCE_CONTEXTS = {"risk-gate", "clearing-label", "ai-review", "pr-template"}
 GOVERNANCE_RUNS = {"Evaluate PR governance", "Record the head a clearing label was added to"}
+APPROVAL_GATE_CONTEXTS = {"risk-gate", "clearing-label"}
+APPROVAL_GATE_RUN_NAMES = {
+    "evaluate pr governance",
+    "record the head a clearing label was added to",
+    "risk-gate",
+    "pr risk gate",
+    "owner-approval",
+    "owner approval",
+}
+APPROVAL_WAIT_RE = re.compile(
+    r"\b(?:needs|requires|waiting for|awaiting|missing)\s+`?owner-approved`?\b"
+    r"|\bneeds\s+owner(?:\s+approval)?\b",
+    re.I,
+)
 FAILED = {"failure", "timed_out", "startup_failure", "action_required", "cancelled"}
+PASSING_CONCLUSIONS = {"success", "neutral", "skipped"}
+
+
+def is_approval_gate_context_name(name: str) -> bool:
+    low = str(name or "").strip().lower()
+    if not low:
+        return False
+    return (
+        low in APPROVAL_GATE_CONTEXTS
+        or low in APPROVAL_GATE_RUN_NAMES
+        or "risk-gate" in low
+        or "owner-approv" in low
+        or "owner_approv" in low
+    )
+
+
+def is_approval_gate_status(context: str, status: dict | None = None) -> bool:
+    if is_approval_gate_context_name(context):
+        return True
+    desc = str((status or {}).get("description") or "")
+    return bool(APPROVAL_WAIT_RE.search(desc))
+
+
+def is_approval_gate_run(run: dict) -> bool:
+    name = str((run or {}).get("name") or "")
+    if is_approval_gate_context_name(name):
+        return True
+    out = (run or {}).get("output") or {}
+    text = f"{out.get('title') or ''} {out.get('summary') or ''}"
+    return bool(APPROVAL_WAIT_RE.search(text))
+
+
+def _latest_check_runs(runs: list[dict]) -> list[dict]:
+    """Keep the newest check run per name (so passing reruns supersede earlier failures)."""
+    latest: dict[str, tuple[int, int, dict]] = {}
+    unnamed: list[dict] = []
+    for idx, r in enumerate(runs or []):
+        if not isinstance(r, dict):
+            continue
+        name = str(r.get("name") or "").strip()
+        if not name:
+            unnamed.append(r)
+            continue
+        rid = r.get("id")
+        sort_id = int(rid) if isinstance(rid, int) else -1
+        prev = latest.get(name)
+        if prev is None or (sort_id, idx) >= (prev[0], prev[1]):
+            latest[name] = (sort_id, idx, r)
+    return [item[2] for item in latest.values()] + unnamed
 COMPLETE_COVERAGE = {"complete", "completed", "full", "reported_complete", "all"}
 SEVERITY = {"P0": 0, "CRITICAL": 0, "P1": 1, "HIGH": 1, "P2": 2, "MEDIUM": 2, "P3": 3, "LOW": 3}
 FLAKE_RE = re.compile(
@@ -95,8 +158,9 @@ def is_ops_label(name: str) -> bool:
 
 # Changes to the rules themselves are evaluated for tightening vs loosening.
 GOVERNANCE_PATHS = list(_GOVERNANCE_PATHS_TUPLE)
-DEFAULTS = {"enabled": True, "ai_review_wait_minutes": 30, "merge_deploys": False, "blocking_severity": "P2",
+DEFAULTS = {"enabled": True, "ai_review_wait_minutes": 30, "ci_wait_timeout_hours": 2, "merge_deploys": False, "blocking_severity": "P2",
             "owner_paths": [], "red_paths": [], "funds_paths": [], "unattended_funds_deny_paths": [],
+            "required_checks": [],
             "trusted_actions": list(DEFAULT_TRUSTED_ACTIONS),
             "dependabot_auto": ["patch", "minor"], "dependabot_major": "review",
             "agent_dispatch": [], "ops_dispatch": [], "ops_toggle": [],
@@ -399,6 +463,11 @@ class Coordinator:
         except ValueError:
             self.yellow_monthly_budget_usd = 5.0
         self._session_yellow_reviews: list[dict] = []
+        self._required_checks_cache: dict[tuple[str, str], list[str]] = {}
+        try:
+            self.ci_wait_timeout_hours = max(0.0, float(cfg.get("AGENTOPS_CI_WAIT_TIMEOUT_HOURS") or DEFAULTS["ci_wait_timeout_hours"]))
+        except ValueError:
+            self.ci_wait_timeout_hours = float(DEFAULTS["ci_wait_timeout_hours"])
         self.telegram_locale = (cfg.get("AGENTOPS_TELEGRAM_LOCALE") or "en").strip().lower()
         self.telegram_token = (cfg.get("AGENTOPS_TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
         self.telegram_chat_id = (cfg.get("AGENTOPS_TELEGRAM_CHAT_ID") or os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
@@ -674,6 +743,131 @@ class Coordinator:
                 continue  # governance signals count only from the workflow identity
             out[s["context"]] = s
         return runs, out
+
+    def required_checks(self, gh, repo: str, branch: str, pol: dict) -> list[str]:
+        """Resolve required status check contexts from policy + branch rulesets / protection (tolerating 403/404)."""
+        out: list[str] = []
+        seen: set[str] = set()
+
+        def _add(name) -> None:
+            ctx = str(name or "").strip()
+            if ctx and ctx not in seen:
+                seen.add(ctx)
+                out.append(ctx)
+
+        for ctx in (pol.get("required_checks") or []):
+            _add(ctx)
+
+        cache_key = (repo.lower(), str(branch or ""))
+        if cache_key in self._required_checks_cache:
+            for ctx in self._required_checks_cache[cache_key]:
+                _add(ctx)
+            return out
+
+        discovered: list[str] = []
+        if branch:
+            q_branch = urllib.parse.quote(branch, safe="")
+            try:
+                status, data = gh.call("GET", f"/repos/{repo}/rules/branches/{q_branch}")
+                if status == 200 and isinstance(data, list):
+                    for rule in data:
+                        if not isinstance(rule, dict) or rule.get("type") != "required_status_checks":
+                            continue
+                        params = rule.get("parameters") or {}
+                        for entry in (params.get("required_status_checks") or []):
+                            if isinstance(entry, dict) and entry.get("context"):
+                                discovered.append(str(entry["context"]))
+            except Exception:
+                pass
+            if not discovered:
+                try:
+                    status, data = gh.call("GET", f"/repos/{repo}/branches/{q_branch}/protection/required_status_checks")
+                    if status == 200 and isinstance(data, dict):
+                        for ctx in (data.get("contexts") or []):
+                            if isinstance(ctx, str) and ctx.strip():
+                                discovered.append(ctx.strip())
+                        for entry in (data.get("checks") or []):
+                            if isinstance(entry, dict) and entry.get("context"):
+                                discovered.append(str(entry["context"]))
+                except Exception:
+                    pass
+        self._required_checks_cache[cache_key] = discovered
+        for ctx in discovered:
+            _add(ctx)
+        return out
+
+    @staticmethod
+    def evaluate_ci_state(runs: list[dict], statuses: dict, required_contexts: list[str] | None = None) -> dict:
+        """Evaluate CI completion and pass/fail state, excluding approval-gate checks."""
+        latest_runs = _latest_check_runs(runs or [])
+        runs_by_name = {str(r.get("name") or ""): r for r in latest_runs if r.get("name")}
+        pending_items: list[str] = []
+        missing_required: list[str] = []
+
+        # Active check runs not yet completed (except runs explicitly waiting only for owner-approved).
+        for r in latest_runs:
+            if r.get("status") != "completed":
+                out = r.get("output") or {}
+                text = f"{out.get('title') or ''} {out.get('summary') or ''}"
+                if APPROVAL_WAIT_RE.search(text):
+                    continue
+                pending_items.append(str(r.get("name") or "check"))
+
+        # Pending commit statuses (excluding approval-gate statuses).
+        for ctx, s in (statuses or {}).items():
+            if s.get("state") == "pending" and not is_approval_gate_status(ctx, s):
+                if ctx not in pending_items:
+                    pending_items.append(ctx)
+
+        # Required checks from branch rulesets / protection / policy, excluding approval gates.
+        req_non_gate: list[str] = []
+        for ctx in (required_contexts or []):
+            if is_approval_gate_context_name(ctx):
+                continue
+            if ctx in (statuses or {}) and is_approval_gate_status(ctx, statuses[ctx]):
+                continue
+            if ctx in runs_by_name and is_approval_gate_run(runs_by_name[ctx]):
+                continue
+            req_non_gate.append(ctx)
+
+        for ctx in req_non_gate:
+            st_obj = (statuses or {}).get(ctx)
+            run_obj = runs_by_name.get(ctx)
+            if st_obj is None and run_obj is None:
+                missing_required.append(ctx)
+            elif st_obj is not None and st_obj.get("state") == "pending":
+                if ctx not in pending_items:
+                    pending_items.append(ctx)
+            elif run_obj is not None and run_obj.get("status") != "completed":
+                if ctx not in pending_items:
+                    pending_items.append(ctx)
+
+        # Zero-check guard: when a PR just opened and no non-approval CI check has reported yet,
+        # never treat empty CI as "passed".
+        non_gate_runs = [r for r in latest_runs if not is_approval_gate_run(r)]
+        non_gate_statuses = {
+            c: s for c, s in (statuses or {}).items()
+            if c not in GOVERNANCE_CONTEXTS and not is_approval_gate_status(c, s)
+        }
+        no_checks_yet = not req_non_gate and not non_gate_runs and not non_gate_statuses
+
+        pending = bool(pending_items or missing_required or no_checks_yet)
+        parts: list[str] = []
+        if pending_items:
+            parts.append("pending: " + ", ".join(pending_items[:5]))
+        if missing_required:
+            parts.append("missing required: " + ", ".join(missing_required[:5]))
+        if no_checks_yet:
+            parts.append("no CI checks reported yet")
+        return {
+            "pending": pending,
+            "pending_items": pending_items,
+            "missing_required": missing_required,
+            "no_checks_yet": no_checks_yet,
+            "pending_summary": "; ".join(parts),
+            "latest_runs": latest_runs,
+            "required_non_gate": req_non_gate,
+        }
 
     def job_log(self, gh, repo, run):
         """(first error line, looks like an infrastructure flake) for a failed Actions job."""
@@ -1078,17 +1272,51 @@ class Coordinator:
             return "wait"
 
         runs, statuses = self.checks(gh, repo, sha)
-        if any(r.get("status") != "completed" for r in runs) or any(
-                s["state"] == "pending" for s in statuses.values()):
+        req_checks = self.required_checks(gh, repo, base_ref, pol)
+        ci_state = self.evaluate_ci_state(runs, statuses, req_checks)
+        if ci_state["pending"]:
             if NEEDS_FIX in labels and st.get("last_head") and st.get("last_head") != sha:
                 self.label(gh, repo, n, labels, remove=[NEEDS_FIX])
                 labels.discard(NEEDS_FIX)
-            if first:
-                self.save_state(gh, repo, n, cid, st, "waiting for checks")
+            first_ci_wait = st.get("ci_waiting_head") != sha
+            if first_ci_wait:
+                st["ci_waiting_head"] = sha
+                st["ci_waiting_since"] = iso(now())
+                st.pop("ci_waiting_timed_out", None)
+                st.pop("ci_waiting_reason", None)
+            timeout_hours = float(pol.get("ci_wait_timeout_hours", self.ci_wait_timeout_hours))
+            wait_elapsed = now() - parse_iso(st["ci_waiting_since"])
+            wait_desc = ci_state["pending_summary"]
+            if timeout_hours > 0 and wait_elapsed >= timedelta(hours=timeout_hours):
+                already_marked = bool(st.get("ci_waiting_timed_out")) and st.get("ci_waiting_head") == sha
+                st["ci_waiting_timed_out"] = True
+                st["ci_waiting_reason"] = f"waiting on CI ({wait_desc})" if wait_desc else "waiting on CI"
+                if not already_marked or first:
+                    self.save_state(gh, repo, n, cid, st, f"waiting on CI (>{timeout_hours:g}h; deferred to daily digest)")
+                self.say(repo, n, "waiting on CI (timed out; deferred to daily digest)")
+                return "wait"
+            if first or first_ci_wait:
+                self.save_state(gh, repo, n, cid, st, f"waiting for checks ({wait_desc})" if wait_desc else "waiting for checks")
             return "wait"
 
-        failed = [r for r in runs if r.get("conclusion") in FAILED and r["name"] not in GOVERNANCE_RUNS]
-        failed_ctx = [s for c, s in statuses.items() if s["state"] in ("failure", "error") and c not in GOVERNANCE_CONTEXTS]
+        st.pop("ci_waiting_head", None)
+        st.pop("ci_waiting_since", None)
+        st.pop("ci_waiting_timed_out", None)
+        st.pop("ci_waiting_reason", None)
+
+        latest_runs = ci_state["latest_runs"]
+        failed = [
+            r for r in latest_runs
+            if r.get("conclusion") in FAILED
+            and r.get("name") not in GOVERNANCE_RUNS
+            and not is_approval_gate_run(r)
+        ]
+        failed_ctx = [
+            s for c, s in statuses.items()
+            if s["state"] in ("failure", "error")
+            and c not in GOVERNANCE_CONTEXTS
+            and not is_approval_gate_status(c, s)
+        ]
 
         # Infrastructure flakes: rerun, counted per head so a real failure is not rerun forever.
         logs = {r["id"]: self.job_log(gh, repo, r) for r in failed}
@@ -1096,13 +1324,16 @@ class Coordinator:
         # Checks that also fail on the default branch are not this PR's fault.
         if failed:
             base_runs, _ = self.checks(gh, repo, pr["base"]["ref"])
-            broken = {r["name"] for r in base_runs if r.get("conclusion") in FAILED - {"cancelled"}}
+            broken = {r["name"] for r in _latest_check_runs(base_runs) if r.get("conclusion") in FAILED - {"cancelled"}}
             mine = [r for r in failed if r["name"] not in broken or r.get("conclusion") == "cancelled"]
             if len(mine) < len(failed):
                 inherited = sorted({r["name"] for r in failed} - {r["name"] for r in mine})
                 if not mine and not failed_ctx:
-                    return self.escalate(gh, repo, n, labels, cid, st,
-                                         "the default branch already fails: " + ", ".join(inherited))
+                    return self.escalate(
+                        gh, repo, n, labels, cid, st,
+                        "the default branch already fails: " + ", ".join(inherited),
+                        context={"pr": pr, "runs": latest_runs, "statuses": statuses, "ci_passed": False, "urgency": URGENCY_DAILY_DIGEST},
+                    )
                 failed = mine
         if failed and not failed_ctx:
             reruns = st.get("reruns", {}).get(sha, 0)
@@ -1489,7 +1720,11 @@ class Coordinator:
         st.setdefault("lease_until", iso(now() + timedelta(hours=pol["lease_hours"])))
         stuck = self.stuck(hist, st, pol["stuck"])
         if stuck:
-            return self.escalate(gh, repo, n, labels, cid, st, f"no progress ({stuck})", blockers, context=context)
+            stuck_ctx = dict(context) if context else {}
+            if any(b.startswith(("check ", "status ", "pr-template:")) for b in blockers):
+                stuck_ctx["ci_passed"] = False
+                stuck_ctx["urgency"] = URGENCY_DAILY_DIGEST
+            return self.escalate(gh, repo, n, labels, cid, st, f"no progress ({stuck})", blockers, context=stuck_ctx or context)
         st.pop("escalated", None)
         is_dependabot = (pr.get("user") or {}).get("login") == DEPENDABOT
         if is_dependabot:
@@ -1725,11 +1960,37 @@ class Coordinator:
         return picked[:5]
 
     @staticmethod
+    def _ci_brief_counts(runs: list[dict], statuses: dict) -> tuple[int, int, bool]:
+        """Count (passed, failed, has_any) across real CI checks, excluding approval gates."""
+        latest_runs = _latest_check_runs(runs or [])
+        non_gate_runs = [r for r in latest_runs if not is_approval_gate_run(r)]
+        non_gate_statuses = {
+            c: s for c, s in (statuses or {}).items()
+            if not is_approval_gate_status(c, s)
+        }
+        if not (non_gate_runs or non_gate_statuses):
+            return 0, 0, False
+        ok = (
+            sum(1 for r in non_gate_runs if r.get("conclusion") == "success")
+            + sum(
+                1 for c, s in non_gate_statuses.items()
+                if s.get("state") == "success" and c not in GOVERNANCE_CONTEXTS
+            )
+        )
+        bad = (
+            sum(1 for r in non_gate_runs if r.get("conclusion") in FAILED)
+            + sum(
+                1 for c, s in non_gate_statuses.items()
+                if s.get("state") in ("failure", "error")
+            )
+        )
+        return ok, bad, True
+
+    @staticmethod
     def _ci_brief_summary(runs: list[dict], statuses: dict) -> str:
-        if not (runs or statuses):
+        ok, bad, has_any = Coordinator._ci_brief_counts(runs, statuses)
+        if not has_any:
             return "no CI summary attached"
-        ok = sum(1 for r in runs if r.get("conclusion") == "success") + sum(1 for c, s in statuses.items() if s.get("state") == "success" and c not in GOVERNANCE_CONTEXTS)
-        bad = sum(1 for r in runs if r.get("conclusion") in FAILED) + sum(1 for s in statuses.values() if s.get("state") in ("failure", "error"))
         return f"{ok} passed, {bad} failed"
 
     @staticmethod
@@ -1799,6 +2060,10 @@ class Coordinator:
             uncertain=bool(context.get("uncertain")),
         )
         if re.fullmatch(r"[0-9a-f]{40}", head_sha) and repo_name and isinstance(pr_num, int):
+            _, ci_bad, _ = Coordinator._ci_brief_counts(runs, statuses)
+            ci_passed = context.get("ci_passed")
+            if ci_passed is None:
+                ci_passed = (ci_bad == 0)
             meta = {
                 "repo": repo_name,
                 "pr": pr_num,
@@ -1806,6 +2071,7 @@ class Coordinator:
                 "deploy": bool(context.get("deploy")),
                 "tier": tier,
                 "urgency": urgency,
+                "ci_passed": bool(ci_passed),
                 "categories": [str(c) for c in (context.get("categories") or []) if str(c).strip()],
             }
             lines.append("")
@@ -1823,12 +2089,17 @@ class Coordinator:
             raw_tier = str(card_ctx.get("tier") or TIER_RED).strip().upper()
             tier = raw_tier if raw_tier in (TIER_RED, TIER_YELLOW) else TIER_RED
             card_ctx["tier"] = tier
-            urgency = classify_red_urgency(
-                tier,
-                raw_cats,
-                reason=reason,
-                uncertain=bool(card_ctx.get("uncertain")),
-            )
+            _, ci_bad, _ = self._ci_brief_counts(card_ctx.get("runs") or [], card_ctx.get("statuses") or {})
+            if card_ctx.get("ci_passed") is False or ci_bad > 0:
+                card_ctx["ci_passed"] = False
+                urgency = URGENCY_DAILY_DIGEST
+            else:
+                urgency = classify_red_urgency(
+                    tier,
+                    raw_cats,
+                    reason=reason,
+                    uncertain=bool(card_ctx.get("uncertain")),
+                )
             card_ctx["urgency"] = urgency
         else:
             urgency = URGENCY_IMMEDIATE

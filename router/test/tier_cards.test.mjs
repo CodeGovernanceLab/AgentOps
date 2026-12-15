@@ -163,3 +163,41 @@ test("YELLOW cap-hit escalations are suppressed from immediate Telegram push (da
   );
   assert.equal(buildDecisionCardPayload(makeCommentPayload(budgetBody, 61), "cgl-agent-coordinator", "en", true), null);
 });
+
+test("RED PR card with failing/pending CI or ci_passed=false is suppressed, while urgent production incidents still alert", () => {
+  const failingCiBody = [
+    "@boss needs a human: touches production deploy workflow.",
+    "",
+    "**Owner Decision Card**",
+    "- **Notification tier**: RED",
+    "- **Diff scope**: 1 file(s) (+2/-1)",
+    "- **CI checks**: 3 passed, 1 failed",
+    "- **Action / rollback**: Add `owner-approved` to approve; Autoland then merges.",
+    "",
+    `<!-- agentops-decision {"ci_passed":false,"deploy":true,"head_sha":"${HEAD_SHA}","pr":62,"repo":"acme/app","tier":"RED","urgency":"immediate"} -->`,
+  ].join("\n");
+  assert.equal(buildDecisionCardPayload(makeCommentPayload(failingCiBody, 62), "cgl-agent-coordinator", "zh", true), null);
+
+  const pendingCiBody = failingCiBody
+    .replace("- **CI checks**: 3 passed, 1 failed", "- **CI checks**: pending")
+    .replace('"ci_passed":false,', "");
+  assert.equal(buildDecisionCardPayload(makeCommentPayload(pendingCiBody, 63), "cgl-agent-coordinator", "en", true), null);
+
+  // Urgent production / funds-path workflow incident still alerts immediately (unaffected by PR card CI gate).
+  const wfPayload = {
+    action: "completed",
+    repository: { full_name: "QuantStrategyLab/InteractiveBrokersPlatform", default_branch: "main" },
+    workflow_run: {
+      id: 9001,
+      name: "Execution Report Heartbeat",
+      path: ".github/workflows/execution-report-heartbeat-protected.yml",
+      event: "schedule",
+      head_branch: "main",
+      conclusion: "failure",
+      html_url: "https://github.com/QuantStrategyLab/InteractiveBrokersPlatform/actions/runs/9001",
+    },
+  };
+  const incident = telegramAlert("workflow_run", wfPayload, "QuantStrategyLab", "cgl-agent-coordinator", "", "zh");
+  assert.ok(incident);
+  assert.match(incident, /生产运行告警/);
+});
