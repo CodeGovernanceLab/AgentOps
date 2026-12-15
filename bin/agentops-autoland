@@ -1901,10 +1901,12 @@ class Coordinator:
             return ""
         zh = self.telegram_locale.startswith("zh")
         sys_prompt = (
-            "你是向不看代码的负责人做 AI 预审汇报的助手（只写大白话卡片，最终拍板由负责人决定）。"
-            "只依据真实改动、分级原因和 CI 状态，用极简大白话输出 3 点，用中文分号；分隔（每点不超过40字，总长不超过140字）。"
-            "严禁出现代码符号、函数名、反引号或具体文件名，直接翻译成业务或规则影响："
-            "1) 干了什么（通俗说明目的）；2) 最大风险（最坏后果及能否一键回滚）；3) 建议（结合 CI 与风险，中立给出“可以批准/先暂缓/建议关闭”及一句话理由）。"
+            "你是向不看代码的负责人做 AI 预审汇报的助手（只写极简大白话，最终拍板由负责人决定）。"
+            "只依据真实代码改动和分级原因，用中文分号；分隔输出 2 到 3 点（每点不超过36字，严禁出现文件名、代码符号或反引号）："
+            "1) 改了什么（一句话说清业务或规则目的）；"
+            "2) 风险（一句话说清最坏后果及能否一键回滚）；"
+            "3) 仅当你从 diff 中发现了具体逻辑漏洞、安全隐患或破坏性缺陷时，才输出第 3 点“问题：<具体问题>”；"
+            "若 diff 本身无具体缺陷，只输出前 2 点，严禁输出“建议批准/先暂缓”等泛泛建议，也严禁把 CI 状态、等待检查或 risk-gate/人工审批门禁当成问题。"
             if zh
             else "You are an AI pre-audit assistant briefing a non-reading owner in plain language (no filenames, code symbols, or backticks; the decision stays human). "
             "Rely ONLY on the diff, tier reason, and CI status. Reply with 3 short semicolon-separated points (<= 220 chars total): "

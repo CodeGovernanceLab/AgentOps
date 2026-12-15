@@ -45,8 +45,14 @@ test("RED card displays [RED] tier badge and plain-language money/trading/loosen
   const zh = buildDecisionCardPayload(makeCommentPayload(body), "cgl-agent-coordinator", "zh", true);
   assert.equal(zh.tier, "RED");
   assert.equal(zh.canApprove, true);
-  assert.match(zh.text, /^🔴 \[RED\] 需要你拍板 · app #55/);
-  assert.match(zh.text, /涉及资金\/交易/);
+  const zhLines = zh.text.split("\n");
+  assert.equal(zhLines.length, 5);
+  assert.equal(zhLines[0], "🔴 [RED] 需要你批 · acme/app#55");
+  assert.equal(zhLines[1], "改了什么：放开了实盘开关");
+  assert.equal(zhLines[2], "风险：可能导致真实下单（可一键回滚）");
+  assert.equal(zhLines[3], "CI 4过 · 改 1 个文件 (+1/-1)");
+  assert.equal(zhLines[4], "🔗 https://github.com/acme/app/pull/55");
+  assert.doesNotMatch(zh.text, /📌 干了什么|⚠️ 最大风险|💡 建议|📎 体检|AI提醒/);
 
   const en = buildDecisionCardPayload(makeCommentPayload(body), "cgl-agent-coordinator", "en", true);
   assert.match(en.text, /^🔴 \[RED\] Action needed · app #55/);
@@ -200,4 +206,34 @@ test("RED PR card with failing/pending CI or ci_passed=false is suppressed, whil
   const incident = telegramAlert("workflow_run", wfPayload, "QuantStrategyLab", "cgl-agent-coordinator", "", "zh");
   assert.ok(incident);
   assert.match(incident, /生产运行告警/);
+});
+
+test("Chinese RED card shows AI caution line ONLY for concrete diff problems, never for pending/approval-gate checks", () => {
+  const makeZhCard = (brief, aiReview = "0 条意见（建议性）") => buildDecisionCardPayload(makeCommentPayload([
+    "@boss needs a human: touches production deploy workflow.",
+    "",
+    "**Owner Decision Card**",
+    "- **Notification tier**: RED",
+    `- **Independent diff brief**: ${brief}`,
+    "- **Diff scope**: 2 file(s) (+15/-3)",
+    "- **CI checks**: 5 passed, 0 failed",
+    `- **AI review**: ${aiReview}`,
+    "- **Action / rollback**: Add `owner-approved` to approve; Autoland then merges. Rollback via single `git revert` of squash commit.",
+    "",
+    `<!-- agentops-decision {"ci_passed":true,"deploy":true,"head_sha":"${HEAD_SHA}","pr":64,"repo":"acme/app","tier":"RED","urgency":"immediate"} -->`,
+  ].join("\n"), 64), "cgl-agent-coordinator", "zh", true);
+
+  // 1) Generic hold/CI/risk-gate comment in part 3 -> suppressed; stays strictly 5 lines.
+  const ciNoise = makeZhCard("新增部署审批环境；仅影响发布流程，可一键回滚；建议先暂缓，等 risk-gate 和 CI 全绿");
+  assert.equal(ciNoise.text.split("\n").length, 5);
+  assert.doesNotMatch(ciNoise.text, /AI提醒/);
+
+  // 2) Pending / approval-gate mention even with explicit prefix -> suppressed.
+  const gateNoise = makeZhCard("新增部署审批环境；影响发布流程，可一键回滚；问题：仍在等待 owner-approved 审批门禁");
+  assert.equal(gateNoise.text.split("\n").length, 5);
+  assert.doesNotMatch(gateNoise.text, /AI提醒/);
+
+  // 3) Concrete diff defect -> shown as AI提醒 line.
+  const realBug = makeZhCard("修改部署环境权限校验；若误判可能放行非主干部署，可回滚；问题：权限判断漏掉空值校验，可能导致越权");
+  assert.match(realBug.text, /^⚠️ AI提醒：权限判断漏掉空值校验，可能导致越权$/m);
 });
