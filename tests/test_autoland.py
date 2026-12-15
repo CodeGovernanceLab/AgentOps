@@ -715,15 +715,15 @@ class AutolandTests(unittest.TestCase):
         self.assertIn("clean (0 blocking findings)", card)
         self.assertIn("`owner-approved`", card)
 
-        # Real blocking findings and failing checks render accurately without hardcoded "clean".
+        # Real failing checks count; approval-gate statuses (risk-gate) NEVER count as failed.
         fail_run = {"name": "unit", "status": "completed", "conclusion": "failure"}
         card_stuck = al.Coordinator.format_decision_card(
             "boss",
             "no progress (same failure)",
             blockers=["finding [HIGH] `a.py`: bug"],
-            context={"pr": rich_pr, "runs": [ok_run, fail_run], "statuses": {"risk-gate": {"state": "failure"}}, "found": ["finding [HIGH] `a.py`: bug"]},
+            context={"pr": rich_pr, "runs": [ok_run, fail_run], "statuses": {"risk-gate": {"state": "failure", "description": "R2: needs owner-approved"}}, "found": ["finding [HIGH] `a.py`: bug"]},
         )
-        self.assertIn("1 passed, 2 failed", card_stuck)
+        self.assertIn("1 passed, 1 failed", card_stuck)
         self.assertIn("1 blocking finding(s)", card_stuck)
         self.assertIn("Review blockers below", card_stuck)
 
@@ -1781,6 +1781,133 @@ class AutolandTests(unittest.TestCase):
         # Second pass using loaded state suppresses duplicate callback.
         c_unsigned.needs_fix(gh, REPO, 1, pr(), {"agent:needs-fix"}, cid, loaded_st, al.DEFAULTS, ["check test: failed"])
         self.assertEqual(len(sent), 1)
+
+    def test_red_card_waits_for_required_checks_and_excludes_approval_gate(self):
+        rules = [{
+            "type": "required_status_checks",
+            "parameters": {
+                "required_status_checks": [
+                    {"context": "unit"},
+                    {"context": "lint"},
+                    {"context": "risk-gate"},
+                    {"context": "owner-approval-gate"},
+                ],
+            },
+        }]
+        risk_need_owner = {"context": "risk-gate", "state": "failure", "description": "R2: needs owner-approved", "creator": GHA}
+        custom_owner_wait = {"context": "owner-approval-gate", "state": "pending", "description": "waiting for owner-approved", "creator": GHA}
+        gov_run_fail = {"id": 90, "name": "Evaluate PR governance", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}}
+        unit_ok = {"id": 10, "name": "unit", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}
+        lint_ok = {"id": 11, "name": "lint", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}}
+        lint_pending = dict(lint_ok, status="in_progress", conclusion=None)
+        red_policy = {"autoland": {"merge_deploys": True}}
+        extra = {f"/repos/{REPO}/rules/branches/main": rules}
+
+        # 1) Just opened: zero runs, only risk-gate waiting for owner -> MUST wait, NO card.
+        _, fake0, res0 = run(routes(pr(), [], [risk_need_owner], policy=red_policy, extra=extra))
+        self.assertEqual(res0, "wait")
+        self.assertFalse(any("Owner Decision Card" in (w[2] or {}).get("body", "") for w in fake0.writes if w[0] == "POST"))
+
+        # 2) Missing required check `lint` -> MUST wait, NO card.
+        _, fake1, res1 = run(routes(pr(), [unit_ok, gov_run_fail], [risk_need_owner, custom_owner_wait], policy=red_policy, extra=extra))
+        self.assertEqual(res1, "wait")
+        self.assertFalse(any("Owner Decision Card" in (w[2] or {}).get("body", "") for w in fake1.writes if w[0] == "POST"))
+
+        # 3) `lint` still in_progress -> MUST wait, NO card.
+        _, fake2, res2 = run(routes(pr(), [unit_ok, lint_pending, gov_run_fail], [risk_need_owner, custom_owner_wait], policy=red_policy, extra=extra))
+        self.assertEqual(res2, "wait")
+        self.assertFalse(any("Owner Decision Card" in (w[2] or {}).get("body", "") for w in fake2.writes if w[0] == "POST"))
+
+        # 4) Both required checks pass; approval gates still failing/pending -> RED card sent with 2 passed, 0 failed!
+        brief_prompts = []
+        r_green = routes(pr(), [unit_ok, lint_ok, gov_run_fail], [risk_need_owner, custom_owner_wait], policy=red_policy, extra=extra)
+        fake3 = Fake(r_green)
+        coord = al.Coordinator(
+            {"AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss", "AGENTOPS_REVIEWER_LOGINS": ""},
+            token_fn=lambda role, owner: "tok",
+            client=lambda tok: fake3,
+            out=lambda *_: None,
+            brief_fn=lambda sys_p, user_p: (brief_prompts.append(user_p), "更新生产配置；可控；建议批准")[1],
+        )
+        res3 = coord.evaluate(REPO, 1)
+        self.assertIn("needs human (RED)", res3)
+        cards = [w[2]["body"] for w in fake3.writes if w[0] == "POST" and w[1].endswith("/comments") and "Owner Decision Card" in w[2]["body"]]
+        self.assertEqual(len(cards), 1)
+        self.assertIn("- **CI checks**: 2 passed, 0 failed", cards[0])
+        self.assertIn('"ci_passed": true', cards[0])
+        self.assertEqual(len(brief_prompts), 1)
+        self.assertIn("CI status: 2 passed, 0 failed", brief_prompts[0])
+        self.assertNotIn("1 failed", brief_prompts[0])
+
+    def test_red_pr_real_ci_failure_routes_to_fix_then_cards_on_green_new_head(self):
+        red_policy = {"autoland": {"merge_deploys": True}}
+        risk_need_owner = {"context": "risk-gate", "state": "failure", "description": "R2: needs owner-approved", "creator": GHA}
+        # Head 1: real CI fails -> goes to agent:needs-fix, NO Owner Decision Card.
+        _, fake_fail, res_fail = run(routes(pr(), [bad_run], [risk_need_owner], policy=red_policy))
+        self.assertIn("needs fix", res_fail)
+        self.assertIn(("POST", f"/repos/{REPO}/issues/1/labels", {"labels": ["agent:needs-fix"]}), fake_fail.writes)
+        self.assertFalse(any("Owner Decision Card" in (w[2] or {}).get("body", "") for w in fake_fail.writes if w[0] == "POST"))
+
+        # Head 2: author/autofix pushes fix, CI passes -> RED Owner Decision Card is sent cleanly.
+        sha2 = "b" * 40
+        pr2 = pr(head={"sha": sha2, "ref": "feat", "repo": {"full_name": REPO}}, labels=[{"name": "agent:needs-fix"}])
+        receipt_sha2 = {
+            "id": 78,
+            "user": {"login": "acme-opencode-reviewer[bot]", "type": "Bot"},
+            "body": f'<!-- ai-review-receipt:v1 {{"review":{{"commit_sha":"{sha2}","status":"completed","unresolved_findings":false}}}} -->',
+        }
+        r2 = routes(pr2, [ok_run], [risk_need_owner], comments=[receipt_sha2], policy=red_policy)
+        r2[f"/repos/{REPO}/commits/{sha2}/check-runs"] = {"check_runs": [ok_run]}
+        r2[f"/repos/{REPO}/commits/{sha2}/statuses"] = [risk_need_owner]
+        _, fake_ok, res_ok = run(r2)
+        self.assertIn("needs human (RED)", res_ok)
+        cards = [w[2]["body"] for w in fake_ok.writes if w[0] == "POST" and w[1].endswith("/comments") and "Owner Decision Card" in w[2]["body"]]
+        self.assertEqual(len(cards), 1)
+        self.assertIn("- **CI checks**: 1 passed, 0 failed", cards[0])
+        self.assertIn(f'"head_sha": "{sha2}"', cards[0])
+
+    def test_ci_pending_timeout_sends_no_card_and_marks_state_for_daily_digest(self):
+        rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "unit"}]}}]
+        old_st = {"ci_waiting_head": SHA, "ci_waiting_since": "2020-01-01T00:00:00Z"}
+        state_comment = {
+            "id": 42,
+            "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+            "body": f"{al.STATE_MARK}{json.dumps(old_st)} -->\n**Autoland:** waiting for checks",
+        }
+        r = routes(
+            pr(),
+            [{"id": 1, "name": "unit", "status": "in_progress", "conclusion": None}],
+            [],
+            comments=[state_comment],
+            policy={"autoland": {"merge_deploys": True, "ci_wait_timeout_hours": 2}},
+            extra={f"/repos/{REPO}/rules/branches/main": rules},
+        )
+        _, fake, res = run(r)
+        self.assertEqual(res, "wait")
+        # Must NOT send any Owner Decision Card or apply needs-human label.
+        self.assertFalse(any("Owner Decision Card" in (w[2] or {}).get("body", "") for w in fake.writes if w[0] == "POST"))
+        self.assertFalse(any(w[1].endswith("/labels") and "needs-human" in (w[2] or {}).get("labels", []) for w in fake.writes))
+        # State comment must be updated with ci_waiting_timed_out=True for daily digest.
+        patches = [w[2]["body"] for w in fake.writes if w[0] == "PATCH" and w[1].endswith("/comments/42")]
+        self.assertEqual(len(patches), 1)
+        self.assertIn('"ci_waiting_timed_out": true', patches[0])
+
+    def test_stuck_real_ci_failure_forces_daily_digest_and_ci_passed_false(self):
+        hist = [{"head": h * 12, "fp": "", "count": 1} for h in "bc"]
+        probe = {}
+        c_probe, _, _ = run(routes(pr(), [bad_run], [ai_ok]))
+        c_probe.needs_fix(Fake({}), REPO, 1, pr(), set(), None, probe, al.DEFAULTS, ["check test: assert 1 == 2"])
+        fp = probe["history"][-1]["fp"]
+        for h in hist:
+            h["fp"] = fp
+        st = {"history": hist, "last_head": "c" * 40, "first_fix": "2099-01-01T00:00:00Z"}
+        state_comment = {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}, "body": f"{al.STATE_MARK}{json.dumps(st)} -->\nx"}
+        _, fake, res = run(routes(pr(), [bad_run], [ai_ok], comments=[state_comment]))
+        self.assertIn("needs human", res)
+        cards = [w[2]["body"] for w in fake.writes if w[0] == "POST" and w[1].endswith("/comments") and "Owner Decision Card" in w[2]["body"]]
+        self.assertEqual(len(cards), 1)
+        self.assertIn('"urgency": "daily_digest"', cards[0])
+        self.assertIn('"ci_passed": false', cards[0])
 
 
 if __name__ == "__main__":

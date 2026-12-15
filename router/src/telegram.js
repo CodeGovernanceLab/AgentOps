@@ -88,7 +88,7 @@ const COPY = {
     toastDone: "Done.",
   },
   zh: {
-    needOwner: "需要你拍板",
+    needOwner: "需要你批",
     needOwnerYellow: "复核升级",
     tierRedBadge: "🔴 [RED]",
     tierYellowBadge: "🟡 [YELLOW]",
@@ -188,7 +188,8 @@ export function parseDecisionMeta(body) {
     if (typeof obj.head_sha !== "string" || !/^[0-9a-f]{40}$/.test(obj.head_sha)) return null;
     const tier = obj.tier !== undefined ? normalizeTier(obj.tier) : "RED";
     const urgency = obj.urgency === "daily_digest" ? "daily_digest" : "immediate";
-    return { repo: obj.repo, pr: obj.pr, head_sha: obj.head_sha, deploy: Boolean(obj.deploy), tier, urgency };
+    const ciPassed = obj.ci_passed === false ? false : true;
+    return { repo: obj.repo, pr: obj.pr, head_sha: obj.head_sha, deploy: Boolean(obj.deploy), tier, urgency, ci_passed: ciPassed };
   } catch {
     return null;
   }
@@ -235,8 +236,31 @@ export async function verifyCallback(secret, token, repo, pr, headSha, nowSec = 
 function cleanBriefPart(text) {
   return String(text || "")
     .replace(/`/g, "")
-    .replace(/^(?:\d+[)）.、]\s*)?(?:干了什么|行为变更|改动|主要改动|最大风险|敏感边界|风险|建议|建议操作|测试\/回滚|注意|What it does|Change|Biggest risk|Risk|Recommendation|Note)\s*[:：]\s*/i, "")
+    .replace(/^(?:\d+[)）.、]\s*)?(?:改了什么|干了什么|行为变更|改动|主要改动|最大风险|敏感边界|风险|建议|建议操作|测试\/回滚|问题|缺陷|注意|What it does|Change|Biggest risk|Risk|Recommendation|Caution|Bug|Note)\s*[:：]\s*/i, "")
     .trim();
+}
+
+const CI_OR_GATE_NOISE_RE = /(?:(?:\bCI\b|检查|跑完|全绿|挂了|失败|未过|待跑|\bpending\b|\bwaiting\b)|risk[- ]?gate|owner[- ]?approved|审批门禁|人工审批|等待审批|暂未通过|需要批准)/i;
+const GENERIC_ADVICE_ONLY_RE = /^(?:可以批准|建议批准|可批准|无明显问题|未发现(?:明显)?问题|暂无问题|建议合并|可以合并|建议先暂缓|先暂缓|建议关闭|approve|looks good|no issues?|lgtm)(?:[，,。.！!：:]|$)/i;
+const CONCRETE_DIFF_PROBLEM_RE = /(?:漏洞|缺陷|逻辑错|越权|泄露|死循环|竞态|覆盖|丢失|崩溃|绕过|误删|异常|未校验|缺少校验|硬编码|破坏|冲突|错配|bug|leak|bypass|race|corrupt|crash|missing check|wrong|broken|inject)/i;
+
+function extractAiDiffCaution(rawThirdPart, aiReviewField = "") {
+  const raw = String(rawThirdPart || "").trim();
+  const explicitPrefix = /^(?:\d+[)）.、]\s*)?(?:问题|缺陷|风险缺陷|注意|caution|bug)\s*[:：]/i.test(raw);
+  const cleaned = cleanBriefPart(raw);
+  if (cleaned && !CI_OR_GATE_NOISE_RE.test(cleaned)) {
+    if (explicitPrefix && !GENERIC_ADVICE_ONLY_RE.test(cleaned)) {
+      return cleaned;
+    }
+    if (CONCRETE_DIFF_PROBLEM_RE.test(cleaned) && !GENERIC_ADVICE_ONLY_RE.test(cleaned)) {
+      return cleaned;
+    }
+  }
+  const m = String(aiReviewField || "").match(/\b([1-9]\d*)\s*blocking finding/i);
+  if (m) {
+    return `AI 审查检出 ${m[1]} 处阻塞问题`;
+  }
+  return "";
 }
 
 function formatBriefSections(brief, locale) {
@@ -250,7 +274,7 @@ function formatBriefSections(brief, locale) {
   return [`${headers[0]}\n${clip(cleanBriefPart(brief), 220)}`];
 }
 
-function formatCheckupLine(ci, scope, locale) {
+function formatCheckupLine(ci, scope, locale, withPrefix = true) {
   const bits = [];
   if (ci) {
     if (locale === "zh") {
@@ -264,6 +288,7 @@ function formatCheckupLine(ci, scope, locale) {
     bits.push(locale === "zh" ? `改 ${scope.replace(/\s*file\(s\)/i, " 个文件")}` : scope);
   }
   if (!bits.length) return "";
+  if (!withPrefix) return bits.join(" · ");
   return `${locale === "zh" ? "📎 体检：" : "📎 Checks: "}${bits.join(" · ")}`;
 }
 
@@ -286,16 +311,60 @@ export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINAT
   const meta = parseDecisionMeta(body);
   const rawTierField = cardField(body, "Notification tier");
   const tier = rawTierField ? normalizeTier(rawTierField.split(/\s+/)[0]) : (meta?.tier ? normalizeTier(meta.tier) : "RED");
-  // Strict Owner rule: immediate Telegram cards are ONLY for RED-immediate.
+  // Strict Owner rule: immediate Telegram cards are ONLY for RED-immediate with green CI.
   // GREEN goes to weekly report only; YELLOW escalations and non-urgent RED batch into the ONE daily digest.
   if (tier !== "RED") return null;
   if (meta?.urgency === "daily_digest") return null;
+  if (meta?.ci_passed === false) return null;
+  const ciChecksField = cardField(body, "CI checks");
+  if (ciChecksField && (/\b[1-9]\d*\s*failed\b/i.test(ciChecksField) || /\b(?:pending|waiting)\b/i.test(ciChecksField))) {
+    return null;
+  }
   const canApprove = /Add `owner-approved`/i.test(action);
   const indepBrief = cardField(body, "Independent diff brief");
   const authorNote = cardField(body, "Author note") || cardField(body, "Decision summary");
-  const checkup = formatCheckupLine(cardField(body, "CI checks"), cardField(body, "Diff scope"), locale);
+  const aiReviewField = cardField(body, "AI review");
+  const scopeField = cardField(body, "Diff scope");
   const tierBadge = tier === "YELLOW" ? t.tierYellowBadge : t.tierRedBadge;
   const titleText = tier === "YELLOW" ? t.needOwnerYellow : t.needOwner;
+
+  if (locale === "zh") {
+    const rawParts = indepBrief ? String(indepBrief).split(/[;；]+/).map((s) => s.trim()).filter(Boolean) : [];
+    const whatLine = rawParts[0]
+      ? cleanBriefPart(rawParts[0])
+      : (authorNote ? cleanBriefPart(authorNote) : clip(issue.title || "-", 120));
+    let riskLine = rawParts[1]
+      ? cleanBriefPart(rawParts[1])
+      : (mappedReason === t.fallbackReason ? clip(reason, 120) : mappedReason);
+    if (!/(?:回滚|revert)/i.test(riskLine)) {
+      riskLine = `${riskLine.replace(/[。.!！]+$/, "")}（可一键回滚）`;
+    }
+    const ciScopeLine = formatCheckupLine(ciChecksField, scopeField, "zh", false) || "CI 已通过";
+    const cautionLine = extractAiDiffCaution(rawParts[2], aiReviewField);
+    const lines = [
+      `${tierBadge} ${titleText} · ${repo}#${issue.number}`,
+      `改了什么：${clip(whatLine, 120)}`,
+      `风险：${clip(riskLine, 120)}`,
+      ciScopeLine,
+    ];
+    if (cautionLine) {
+      lines.push(`⚠️ AI提醒：${clip(cautionLine, 120)}`);
+    }
+    if (issue.html_url) {
+      lines.push(`🔗 ${issue.html_url}`);
+    }
+    return {
+      text: lines.join("\n"),
+      meta: meta || null,
+      tier,
+      url: issue.html_url || "",
+      canApprove,
+      isPr: Boolean(issue.pull_request),
+      locale,
+    };
+  }
+
+  const checkup = formatCheckupLine(ciChecksField, scopeField, locale);
   const blocks = [
     [
       `${tierBadge} ${titleText} · ${shortRepo} #${issue.number}`,
