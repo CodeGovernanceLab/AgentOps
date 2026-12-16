@@ -250,7 +250,7 @@ test("scheduled dispatches autoland-health every 30m and isolates failure from h
       /502/,
     );
     assert.equal(alerts.length, 1);
-    assert.match(alerts[0], /Health 检查定时触发连续失败/);
+    assert.match(alerts[0], /健康检查调度失败 · AgentOps\n\n次数：连续失败 2 次\n原因：GitHub HTTP 502/);
 
     // 3rd failure same UTC day is deduped.
     await assert.rejects(

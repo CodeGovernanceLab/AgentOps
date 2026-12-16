@@ -122,7 +122,7 @@ function fixture(t) {
 
 function card(msg, title) {
   assert.equal(buttons(msg)[0].text, title);
-  assert.ok(msg.text.split("\n").length + msg.reply_markup.inline_keyboard.length <= 5);
+  assert.ok(msg.text.split("\n").length <= 6);
   assert.ok(buttons(msg)[0].callback_data.length <= 64);
 }
 
@@ -135,7 +135,7 @@ test("A: one signed update for an outdated base with an old approval, including 
   assert.equal(w.sendMessage.length, 1);
   const msg = w.sendMessage[0];
   card(msg, "🔄 更新分支");
-  assert.equal(msg.text, "🔄 service #7\nChange rules for this project\n\n基线已更新，需同步分支 · aaaaaaaa");
+  assert.equal(msg.text, "🔄 service #7\nChange rules for this project\n\n原因：基线已更新\n下一步：同步分支后重新检查");
   assert.equal(buttons(msg)[1].url, "https://github.com/acme/service/pull/7/files");
   await tap(w, msg, { user: 3 });
   await tap(w, msg, { chat: 3 });
@@ -150,8 +150,8 @@ test("A: one signed update for an outdated base with an old approval, including 
 
 for (const [code, message, locale, result, link] of [
   [422, "user doesn't have permission to update head repository", "zh",
-    "❌ 无权自动更新，请在 GitHub 点 Update branch", "在 GitHub 更新分支"],
-  [403, "Forbidden", "en", "❌ Cannot update automatically. Use Update branch on GitHub.", "Update on GitHub"],
+    "❌ 无权自动更新\n下一步：在 GitHub 点 Update branch", "在 GitHub 更新分支"],
+  [403, "Forbidden", "en", "❌ Cannot update automatically\nNext step: Use Update branch on GitHub", "Update on GitHub"],
   [422, "Head changed", "zh", "❌ Head changed"],
 ]) {
   test("A: update refusal " + code + " " + message, async t => {
@@ -164,7 +164,7 @@ for (const [code, message, locale, result, link] of [
     await w.emit();
     await tap(w, w.sendMessage[0]);
     assert.deepEqual(w.writes, [["PUT", "pulls/7/update-branch", { expected_head_sha: head }]]);
-    assert.equal(w.last().text.split("\n").at(-1), result + " · aaaaaaaa");
+    assert.equal(w.last().text.split("\n\n").at(-1), result);
     assert.equal(w.answerCallbackQuery.at(-1).text, result);
     assert.deepEqual(buttons(w.last()), link ? [{ text: link, url: `https://github.com/${repo}/pull/7` }] : []);
   });
@@ -200,7 +200,7 @@ test("B: ruleset approval requires confirmation then pinned APPROVE and squash o
     ["POST", "pulls/7/reviews", { event: "APPROVE", commit_id: head }],
     ["PUT", "pulls/7/merge", { sha: head, merge_method: "squash" }],
   ]);
-  assert.match(w.last().text, /已审核并合并/);
+  assert.match(w.last().text, /已审核并合并 · aaaaaaa$/);
   assert.deepEqual(buttons(w.last()), []);
 });
 
@@ -285,7 +285,8 @@ for (const state of ["blocked", "behind", "dirty", "unknown", "unexpected", unde
     await confirmReview(w);
     assert.deepEqual(w.writes.map(write => write[1]), ["pulls/7/reviews"]);
     assert.match(w.last().text, /已审核.*未合并/);
-    assert.ok(w.last().text.endsWith((state ?? "unknown") + " · aaaaaaaa"));
+    const reasons = { blocked: "合并受阻", behind: "分支落后", dirty: "存在冲突", unknown: "状态未知" };
+    assert.ok(w.last().text.endsWith("原因：" + (reasons[state ?? "unknown"] || state)));
     assert.deepEqual(buttons(w.last()), []);
   });
 }
@@ -296,7 +297,7 @@ test("B: GitHub can block the final PR read after a clean inspection", async t =
   w.afterReview = () => { w.afterReviewStates = ["clean", "blocked"]; };
   await confirmReview(w);
   assert.equal(w.writes.length, 1);
-  assert.match(w.last().text, /Merge stopped.*blocked/);
+  assert.match(w.last().text, /Merge stopped\nReason: blocked/);
 });
 
 test("B: pr-review-signal rerun stops merge and a clean PR gets one fresh two-step card", async t => {
@@ -391,7 +392,7 @@ for (const code of [405, 200, 422]) {
     await tap(w, confirm);
     await tap(w, confirm);
     assert.equal(w.writes.length, w.refuseReview ? 1 : 2);
-    assert.ok(w.last().text.endsWith((w.refuseReview ? "Review rejected" : w.refusal.message) + " · aaaaaaaa"));
+    assert.ok(w.last().text.endsWith(w.refuseReview ? "Review rejected" : w.refusal.message));
     await Promise.all([w.emit(), w.emit()]);
     assert.equal(w.sendMessage.length, 2);
   });
@@ -562,7 +563,7 @@ test("a merge edits the existing Owner card in Chinese without sending a new car
   await github(w.env, "pull_request", { action: "closed", pull_request: w.pr });
   assert.equal(w.sendMessage.length, 1);
   assert.equal(w.last().message_id, w.sendMessage[0].message_id);
-  assert.equal(w.last().text, "🔄 service #7\nChange rules for this project\n\n✅ 已合并，无需操作 · aaaaaaa");
+  assert.equal(w.last().text, "🔄 service #7\nChange rules for this project\n\n✅ 已合并，无需操作");
   assert.deepEqual(buttons(w.last()), []);
 });
 

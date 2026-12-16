@@ -1,5 +1,5 @@
 import { hex } from "./signature.js";
-import { constantTimeEqual, resolveLocale, clip } from "./telegram_api.js";
+import { constantTimeEqual, resolveLocale, displayLine } from "./telegram_api.js";
 
 const enc = new TextEncoder();
 export const INITIAL_TTL_SEC = 72 * 3600;
@@ -44,46 +44,40 @@ const LABELS = new Map([
 const COPY = {
   zh: {
     waiting: "🚀 部署待批", approved: "✅ 已批准，部署中", rejected: "❌ 已拒绝部署",
-    success: "✅ 部署成功", failure: "❌ 部署失败", cancelled: "部署已取消",
-    a: "✅ 批准", r: "❌ 拒绝", A: "✅ 确认批准", R: "❌ 确认拒绝", x: "↩️ 取消",
+    success: "✅ 部署成功", failure: "❌ 部署失败", cancelled: "⚠️ 部署已取消",
+    a: "✅ 批准", r: "❌ 拒绝", A: "✅ 确认批准", R: "❌ 确认拒绝", x: "取消",
     confirmApprove: "⚠️ 确认批准部署？", confirmReject: "⚠️ 确认拒绝部署？",
-    link: "运行链接", noPrs: "无关联 PR", count: n => `含 ${n} 个 PR：`,
+    link: "运行链接", noPrs: "关联：无 PR", count: n => `关联：${n} 个 PR`,
   },
   en: {
     waiting: "🚀 Deploy approval", approved: "✅ Approved, deploying", rejected: "❌ Deployment rejected",
-    success: "✅ Deployment succeeded", failure: "❌ Deployment failed", cancelled: "Deployment cancelled",
-    a: "✅ Approve", r: "❌ Reject", A: "✅ Confirm approval", R: "❌ Confirm rejection", x: "↩️ Cancel",
+    success: "✅ Deployment succeeded", failure: "❌ Deployment failed", cancelled: "⚠️ Deployment cancelled",
+    a: "✅ Approve", r: "❌ Reject", A: "✅ Confirm approval", R: "❌ Confirm rejection", x: "Cancel",
     confirmApprove: "⚠️ Approve deployment?", confirmReject: "⚠️ Reject deployment?",
-    link: "View run", noPrs: "No linked PRs", count: n => `${n} PR${n === 1 ? "" : "s"}: `,
+    link: "View run", noPrs: "Linked PRs: None", count: n => `Linked PRs: ${n}`,
   },
 };
 
-function prLine(prs, t) {
+function prLine(prs, locale, name) {
+  const t = COPY[locale];
   const numbers = prs.map(p => Number(p.number)).filter(n => Number.isSafeInteger(n) && n > 0);
   if (!numbers.length) return t.noPrs;
-  const shown = numbers.slice(0, 5).map(n => "#" + n).join(" ");
-  return t.count(numbers.length) + shown + (numbers.length > 5 ? ` (+${numbers.length - 5})` : "");
-}
-
-function singleLine(value) {
-  return String(value).replace(/\s+/g, " ").trim();
+  const lines = [t.count(numbers.length), ...numbers.slice(0, 8).map(n => `· ${name} #${n}`)];
+  if (numbers.length > 8) lines.push(locale === "zh" ? `另 ${numbers.length - 8} 个` : `+${numbers.length - 8} more`);
+  return lines.join("\n");
 }
 
 export function renderDeployCard(card, state = "waiting", job = "") {
   const { repo, locale, envName, headSha, summary, url } = card;
   const t = COPY[locale];
-  const label = LABELS.get(envName)?.[locale] || clip(singleLine(envName), 48);
-  let title = t[state];
-  if (state === "failure" && job) {
-    const name = clip(singleLine(job), 36);
-    title += locale === "zh" ? `（${name}）` : ` (${name})`;
+  const label = LABELS.get(envName)?.[locale] || displayLine(envName, 48);
+  const lines = [`${t[state]} · ${repo.split("/").pop()}`, label, "", summary];
+  if (state === "failure" && job) lines.push((locale === "zh" ? "失败步骤：" : "Failed job: ") + displayLine(job, 36));
+  if (state === "approved" || state === "confirmApprove") {
+    lines.push((locale === "zh" ? "版本：部署提交" : "Version: Deploy commit") + " · " + headSha.slice(0, 7));
   }
-  const text = [
-    `${title} · ${repo.split("/").pop()}`,
-    `${label} · ${headSha.slice(0, 7)}`,
-    summary,
-    `🔗 ${t.link}`,
-  ].join("\n");
+  lines.push(t.link);
+  const text = lines.join("\n");
   // Telegram's entity offsets are UTF-16 code units, just like JS string lengths.
   const entities = [{ type: "text_link", offset: text.length - t.link.length, length: t.link.length, url }];
   return { text, entities };
@@ -102,7 +96,7 @@ export function buildDeployApprovalCardPayload(info, localeRaw = "en") {
     kind: "deploy", repo, runId, envId, headSha, locale,
     envName: String(info.envName || "protected"),
     url: `https://github.com/${repo}/actions/runs/${runId}`,
-    summary: prLine(info.mergedPrs || [], COPY[locale]),
+    summary: prLine(info.mergedPrs || [], locale, repo.split("/").pop()),
   };
   return { ...card, ...renderDeployCard(card) };
 }

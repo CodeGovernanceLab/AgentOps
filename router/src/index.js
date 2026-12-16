@@ -14,7 +14,7 @@ import { dispatchAll, gh, installationToken } from "./github.js";
 import { advisoryWait } from "./advisory.js";
 export { dispatchAll };
 export { appJwt, pemToDer, pkcs1ToPkcs8 } from "./github.js";
-import { ALERT_WORKFLOW_CONCLUSIONS, resolveWorkflowRunAlert, shouldAlertWorkflowRun, utcDayKey } from "./workflow_alerts.js";
+import { formatAutolandCheck, formatWatchdogAlert, ALERT_WORKFLOW_CONCLUSIONS, resolveWorkflowRunAlert, shouldAlertWorkflowRun, utcDayKey } from "./workflow_alerts.js";
 export * from "./workflow_alerts.js";
 import { routeDeploymentEvent } from "./deploy_events.js";
 export { resolveDeploymentApprovalAlert } from "./deploy_lookup.js";
@@ -259,26 +259,11 @@ export function evaluateAutolandWatchdog(runs, repo, opts = {}) {
     ...(reconcileFailures.length >= 2 ? reconcileFailures : []),
   ];
 
-  const reasons = [];
   const stale = lastSuccessMs === null || (nowMs - lastSuccessMs) > maxStaleMinutes * 60_000;
-  if (stale) {
-    if (lastSuccessMs === null) {
-      reasons.push(`Autoland 超过 ${maxStaleMinutes} 分钟无成功运行 (近期无成功记录)`);
-    } else {
-      const ageMin = Math.floor((nowMs - lastSuccessMs) / 60_000);
-      reasons.push(`Autoland 已 ${ageMin} 分钟无成功运行 (阈值 ${maxStaleMinutes} 分钟，上次成功: ${lastSuccessAt})`);
-    }
-  }
-  if (actionableFailures.length) {
-    reasons.push(`近 ${lookbackMinutes} 分钟内检测到 ${actionableFailures.length} 次 Autoland 异常 (${actionableFailures.map((f) => f.conclusion).join(", ")})`);
-  }
-  if (!reasons.length) return null;
-
-  const lines = [`[Autoland 告警] ${repo || "AgentOps"}`, ...reasons.map((r) => `- ${r}`)];
-  for (const f of actionableFailures.slice(0, 3)) {
-    lines.push(`- ${f.title} (${f.event}): ${f.conclusion} @ ${f.at}${f.url ? `\n  ${f.url}` : ""}`);
-  }
-  return lines.join("\n");
+  if (!stale && !actionableFailures.length) return null;
+  return formatWatchdogAlert(repo, opts.locale, {
+    stale, nowMs, lastSuccessMs, lastSuccessAt, maxStaleMinutes, lookbackMinutes, actionableFailures,
+  });
 }
 
 export async function checkAutolandWatchdog(env, fetchImpl = fetch, nowMs = Date.now()) {
@@ -286,6 +271,7 @@ export async function checkAutolandWatchdog(env, fetchImpl = fetch, nowMs = Date
   const data = await gh(fetchImpl, "GET", `/repos/${owner}/${name}/actions/workflows/autoland.yml/runs?per_page=50`, token);
   const msg = evaluateAutolandWatchdog(data?.workflow_runs || [], env.DISPATCH_REPO, {
     nowMs,
+    locale: env.TELEGRAM_LOCALE,
     maxStaleMinutes: env.AUTOLAND_MAX_STALE_MINUTES,
     lookbackMinutes: env.AUTOLAND_ALERT_LOOKBACK_MINUTES,
   });
@@ -295,7 +281,7 @@ export async function checkAutolandWatchdog(env, fetchImpl = fetch, nowMs = Date
     return { alerted, message: msg };
   }
   if (sig.action === "recover") {
-    const rec = `✅ [Autoland 已恢复] ${env.DISPATCH_REPO || "AgentOps"}\n- Autoland 健康检查已恢复正常。`;
+    const rec = formatAutolandCheck(env, "Autoland");
     const alerted = await sendTelegramAlert(env, rec, fetchImpl);
     return { alerted, message: rec };
   }
@@ -507,14 +493,14 @@ async function scheduledHealth(env, cron, nowMs) {
     await dispatchHealth(env, cron);
     const rec = evaluateCronSignal("cron-health-dispatch", false, nowMs, 2);
     if (rec.action === "recover") {
-      await sendTelegramAlert(env, `✅ [Autoland 已恢复] ${env.DISPATCH_REPO || "AgentOps"}\n- Health 检查定时触发已恢复正常。`);
+      await sendTelegramAlert(env, formatAutolandCheck(env, "Health"));
     }
   } catch (err) {
     console.error("scheduled health dispatch failed:", String(err));
     const sig = evaluateCronSignal("cron-health-dispatch", true, nowMs, 2);
     if (sig.action === "alert") {
       try {
-        await sendTelegramAlert(env, `[Autoland 告警] ${env.DISPATCH_REPO || "AgentOps"}\n- Health 检查定时触发连续失败 (${sig.consecutiveFailures} 次): ${String(err)}`);
+        await sendTelegramAlert(env, formatAutolandCheck(env, "Health", sig.consecutiveFailures, err));
       } catch (alertErr) {
         console.error("health telegram alert failed:", String(alertErr));
       }
@@ -544,14 +530,14 @@ async function scheduledWatchdog(env, nowMs) {
     await checkAutolandWatchdog(env, fetch, nowMs);
     const rec = evaluateCronSignal("cron-watchdog", false, nowMs, 2);
     if (rec.action === "recover") {
-      await sendTelegramAlert(env, `✅ [Autoland 已恢复] ${env.DISPATCH_REPO || "AgentOps"}\n- Watchdog 健康检查已恢复正常。`);
+      await sendTelegramAlert(env, formatAutolandCheck(env, "Watchdog"));
     }
   } catch (err) {
     console.error("autoland watchdog failed:", String(err));
     const sig = evaluateCronSignal("cron-watchdog", true, nowMs, 2);
     if (sig.action === "alert") {
       try {
-        await sendTelegramAlert(env, `[Autoland 告警] ${env.DISPATCH_REPO || "AgentOps"}\n- Watchdog 健康检查连续失败 (${sig.consecutiveFailures} 次): ${String(err)}`);
+        await sendTelegramAlert(env, formatAutolandCheck(env, "Watchdog", sig.consecutiveFailures, err));
       } catch (alertErr) {
         console.error("watchdog telegram alert failed:", String(alertErr));
       }
@@ -564,14 +550,14 @@ async function scheduledReconcile(env, cron, nowMs) {
     await dispatchReconcile(env, cron);
     const rec = evaluateCronSignal("cron-reconcile-dispatch", false, nowMs, 2);
     if (rec.action === "recover") {
-      await sendTelegramAlert(env, `✅ [Autoland 已恢复] ${env.DISPATCH_REPO || "AgentOps"}\n- Reconcile 定时触发已恢复正常。`);
+      await sendTelegramAlert(env, formatAutolandCheck(env, "Reconcile"));
     }
   } catch (err) {
     console.error("scheduled reconcile failed:", String(err));
     const sig = evaluateCronSignal("cron-reconcile-dispatch", true, nowMs, 2);
     if (sig.action === "alert") {
       try {
-        await sendTelegramAlert(env, `[Autoland 告警] ${env.DISPATCH_REPO || "AgentOps"}\n- Reconcile 定时触发连续失败 (${sig.consecutiveFailures} 次): ${String(err)}`);
+        await sendTelegramAlert(env, formatAutolandCheck(env, "Reconcile", sig.consecutiveFailures, err));
       } catch (alertErr) {
         console.error("reconcile telegram alert failed:", String(alertErr));
       }

@@ -58,6 +58,7 @@ from gates.notification_tier import (
     classify_pr_tier,
     collect_cursor_pages,
 )
+from gates.ops_notifications import format_audit_telegram
 
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 TELEGRAM_API = "https://api.telegram.org"
@@ -835,10 +836,8 @@ def main() -> int:
         tg_token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
         tg_chat = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
         if tg_token and tg_chat and flagged:
-            tg_lines = [f"🚨 [Monthly Audit] {len(flagged)} auto-approved PR(s) flagged as potential RED:"]
-            for r in flagged[:15]:
-                tg_lines.append(f"- {r['repo']}#{r['number']} ({r['tier']}): {'; '.join(r['flags'][:2])}")
-            send_telegram(tg_token, tg_chat, "\n".join(tg_lines))
+            locale = os.environ.get("AGENTOPS_TELEGRAM_LOCALE", "en")
+            send_telegram(tg_token, tg_chat, format_audit_telegram(flagged, locale))
     return 0
 
 

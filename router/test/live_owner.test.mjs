@@ -57,9 +57,9 @@ for (const n of [322, 1107]) {
 
 for (const [name, files, locale, action, link, diff] of [
   ["workflow change", [{ filename: "README.md" }, { filename: ".github/workflows/x.yml" }], "zh",
-    "改了 workflow 文件，需在 GitHub 点 Update branch", "在 GitHub 更新分支", "查看差异"],
+    "下一步：在 GitHub 点 Update branch", "在 GitHub 更新分支", "查看差异"],
   ["unavailable file list", null, "en",
-    "Changes workflow files. Use Update branch on GitHub.", "Update on GitHub", "View diff"],
+    "Next step: Use Update branch on GitHub", "Update on GitHub", "View diff"],
 ]) {
   test("update links to GitHub for " + name, async t => {
     const w = replay(t, 1107);
@@ -69,7 +69,7 @@ for (const [name, files, locale, action, link, diff] of [
     assert.equal(w.telegram.length, 1);
     const msg = w.telegram[0];
     const url = `https://github.com/${w.repo}/pull/1107`;
-    assert.equal(msg.text.split("\n").at(-1), action + " · " + w.data.pull.head.sha.slice(0, 8));
+    assert.equal(msg.text.split("\n").at(-1), action);
     assert.deepEqual(msg.reply_markup.inline_keyboard.flat(), [{ text: link, url }, { text: diff, url: url + "/files" }]);
     assert.deepEqual(w.writes, []);
   });

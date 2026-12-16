@@ -3,7 +3,7 @@
 import { closedText, prHeading, withStatus } from "./pr_state.js";
 import { handleBatchCallback } from "./batch.js";
 import { handleDeployCallback } from "./deploy_events.js";
-import { addOwnerApprovedLabel, callbackMethods, clip, constantTimeEqual, ghPat, resolveLocale, resolveOwnerPat } from "./telegram_api.js";
+import { addOwnerApprovedLabel, callbackMethods, clip, displayLine, constantTimeEqual, ghPat, resolveLocale, resolveOwnerPat } from "./telegram_api.js";
 export * from "./telegram_api.js";
 export { buildDeployApprovalCardPayload, buildDeployInitialKeyboard, signDeployCallback, verifyDeployCallback } from "./deploy_card.js";
 import { handleOwnerCallback } from "./owner_cards.js";
@@ -16,20 +16,20 @@ const CONFIRM_TTL_SEC = 5 * 60;
 
 const REASON_MAP = [
   [/changes the coordinator itself/i, { en: "Modifies Autoland coordinator itself (core governance)", zh: "改动了 Autoland 自身（治理核心）" }],
-  [/upgraded PR to RED/i, { en: "Independent AI reviewer upgraded this PR to RED", zh: "独立 AI 审查将其升级为 RED 高危" }],
+  [/upgraded PR to RED/i, { en: "Independent AI reviewer upgraded this PR to RED", zh: "独立审查判定为高风险" }],
   [/YELLOW AI reviewers disagreed/i, { en: "Two independent AI reviewers disagreed on YELLOW change", zh: "两家独立 AI 审查意见不一致，升级由你决定" }],
-  [/YELLOW AI reviewer reported HIGH|YELLOW review previously escalated/i, { en: "AI reviewer reported HIGH/blocking finding on YELLOW change", zh: "YELLOW 变更检出高危/阻塞问题（不循环返工）" }],
-  [/YELLOW daily review cap reached/i, { en: "YELLOW daily AI review cap reached; escalated without retry", zh: "YELLOW 每日 AI 复核上限已达，已直接升级由你决定" }],
-  [/YELLOW monthly review budget ceiling reached/i, { en: "YELLOW monthly AI review budget ceiling reached; escalated without retry", zh: "YELLOW 月度 AI 复核预算上限已达，已直接升级由你决定" }],
-  [/YELLOW change needs 2 independent|YELLOW AI reviewer timed out/i, { en: "YELLOW change lacks 2 independent cross-vendor AI approvals", zh: "YELLOW 变更未凑齐两家独立 AI 通过回执" }],
+  [/YELLOW AI reviewer reported HIGH|YELLOW review previously escalated/i, { en: "AI reviewer reported HIGH/blocking finding on YELLOW change", zh: "中风险变更发现严重问题，需你决定" }],
+  [/YELLOW daily review cap reached/i, { en: "YELLOW daily AI review cap reached; escalated without retry", zh: "今日复核次数已用完，需你决定" }],
+  [/YELLOW monthly review budget ceiling reached/i, { en: "YELLOW monthly AI review budget ceiling reached; escalated without retry", zh: "本月复核预算已用完，需你决定" }],
+  [/YELLOW change needs 2 independent|YELLOW AI reviewer timed out/i, { en: "YELLOW change lacks 2 independent cross-vendor AI approvals", zh: "未获两家独立评审同时通过" }],
   [/funds-path deny-list|funds\/trading|live switch|trading limit|risk tier|approval\/(?:frozen|policy-override)/i, { en: "Touches money, trading, live switches, limits, approval files, or funds-path deny-list without supervision proof", zh: "涉及资金/交易（实盘开关、限额、审批文件、风险档或缺少受控证明的资金路径改动）" }],
   [/merging this repository deploys|production deploy/i, { en: "Touches production deployment or triggers deploy on merge", zh: "涉及生产部署或合并后直接触发部署" }],
   [/secrets\/IAM|OIDC/i, { en: "Touches secrets, IAM, auth, or permissions", zh: "涉及密钥、IAM 或权限认证边界" }],
   [/loosens (?:governance|CODEOWNERS|security|test|safety)|deletes or renames (?:workflow|governance)/i, { en: "Loosens or removes a safety or governance rule", zh: "放宽或移除了安全/治理规则" }],
-  [/uncertain classification/i, { en: "Classification uncertain (defaulted to RED)", zh: "分类存在不确定性（默认按 RED 处理）" }],
+  [/uncertain classification/i, { en: "Classification uncertain (defaulted to RED)", zh: "风险不明，按高风险处理" }],
   [/changes owner paths|changes governance code/i, { en: "Touches protected trust-root / governance paths", zh: "改动了受保护路径（治理规则 / 权限 / 认证等）" }],
   [/GitHub refused the merge with 403|must merge manually/i, { en: "GitHub refused automated merge (manual merge needed)", zh: "GitHub 拒绝了自动合并（需手工合并）" }],
-  [/\.github\/workflows|workflow `/i, { en: "Modifies workflow beyond trusted SHA/version pin bumps", zh: "改动了 workflow（超出可信版本固定范围）" }],
+  [/\.github\/workflows|workflow `/i, { en: "Modifies workflow beyond trusted SHA/version pin bumps", zh: "工作流改动超出可信版本更新范围" }],
   [/risk-gate/i, { en: "Risk gate requires explicit owner approval", zh: "风险门禁要求你明确批准" }],
   [/no progress/i, { en: "Agent fix loop made no progress", zh: "AI 多轮修复没有进展，需要你介入" }],
   [/waiting too long/i, { en: "Timed out waiting for required checks or review", zh: "等待超时" }],
@@ -38,29 +38,21 @@ const REASON_MAP = [
 
 const COPY = {
   en: {
-    wfTitle: "Production runtime failure",
-    wfRecoveryTitle: "Runtime recovered",
-    wfLine: (name, ev, branch) => `Workflow: ${name} (event: ${ev}, branch: ${branch})`,
-    wfConclusion: (c, streak = 1) => `Conclusion: ${c}${streak >= 2 ? ` (${streak} consecutive failures)` : ""}`,
-    wfRecoveryLine: (prior = 1) => `Recovered after ${prior} consecutive failure(s).`,
-    wfNext: "Next step: Affects production runtime or live ops; inspect logs to verify or roll back",
     btnApprove: "✅ Approve & Merge",
-    btnHold: "⏸ Hold",
-    btnClose: "❌ Close PR",
-    btnDiff: "🔗 View Diff",
-    btnConfirmApprove: (shortSha) => `✅ Confirm Approve (${shortSha})`,
-    btnConfirmClose: (shortSha) => `❌ Confirm Close (${shortSha})`,
-    btnCancel: "↩️ Cancel",
-    confirmApproveHeader: "⚠️ TWO-STEP CONFIRMATION · APPROVE & MERGE",
-    confirmCloseHeader: "⚠️ TWO-STEP CONFIRMATION · CLOSE PR",
-    confirmDeployWarn: "🚨 WARNING: Merging this PR may trigger a deployment or touch core governance.",
-    confirmApproveEffect: (ref, shortSha) => `Confirming will add \`owner-approved\` to ${ref} at head ${shortSha} for Autoland (valid for 5 minutes).`,
-    confirmCloseEffect: (ref, shortSha) => `Confirming will close ${ref} (head ${shortSha}) without merging (valid for 5 minutes).`,
-    doneApproved: "✅ Marked owner-approved, awaiting checks",
-    doneHeld: "⏸ On hold",
-    doneClosed: "❌ Closed without merging",
+    btnHold: "Hold",
+    btnClose: "Close PR",
+    btnDiff: "View diff",
+    btnConfirmApprove: "✅ Confirm approval",
+    btnConfirmClose: "Confirm close",
+    btnCancel: "Cancel",
+    confirmApprove: "Confirm approval and auto-merge within 5 min",
+    confirmClose: "Confirm closing without merging within 5 min",
+    confirmDeployWarn: " (may deploy or change governance)",
+    doneApproved: "✅ Approved, awaiting checks",
+    doneHeld: "⚠️ On hold",
+    doneClosed: "⚠️ Closed without merging",
     errExpired: "Button expired. Open the PR on GitHub or wait for the next escalation.",
-    errHeadChanged: (cur) => `Blocked: PR head changed to ${cur}. Inspect the new commit before approving.`,
+    errHeadChanged: "⚠️ New commit. Check the diff before approving",
     errNotOpen: (state) => `No action taken: PR is already ${state}.`,
     errNoPat: "OWNER_APPROVAL_PAT is not configured on the router.",
     errUnauthorized: "Unauthorized action.",
@@ -70,29 +62,21 @@ const COPY = {
     toastDone: "Done.",
   },
   zh: {
-    wfTitle: "生产运行告警",
-    wfRecoveryTitle: "运行已恢复",
-    wfLine: (name, ev, branch) => `Workflow: ${name}（触发: ${ev}，分支: ${branch}）`,
-    wfConclusion: (c, streak = 1) => `结论: ${c}${streak >= 2 ? `（连续失败 ${streak} 次）` : ""}`,
-    wfRecoveryLine: (prior = 1) => `此前连续失败 ${prior} 次，现已恢复正常。`,
-    wfNext: "你要做: 涉及生产运行、实盘或关键守护，请打开日志确认是否需要介入或回滚",
     btnApprove: "✅ 批准并合入",
-    btnHold: "⏸ 暂缓",
-    btnClose: "❌ 关闭 PR",
-    btnDiff: "🔗 看 Diff",
-    btnConfirmApprove: (shortSha) => `✅ 确认批准 (${shortSha})`,
-    btnConfirmClose: (shortSha) => `❌ 确认关闭 (${shortSha})`,
-    btnCancel: "↩️ 取消",
-    confirmApproveHeader: "⚠️ 二步确认 · 批准并合入 main",
-    confirmCloseHeader: "⚠️ 二步确认 · 关闭 PR",
-    confirmDeployWarn: "🚨 高风险提示：合并该 PR 可能触发生产部署或修改治理核心。",
-    confirmApproveEffect: (ref, shortSha) => `确认后将给 ${ref}（精确提交 ${shortSha}）打上 owner-approved，Autoland 随后自动合并（5 分钟内有效）。`,
-    confirmCloseEffect: (ref, shortSha) => `确认后将直接关闭 ${ref}（提交 ${shortSha}），不会合入代码（5 分钟内有效）。`,
-    doneApproved: "✅ 已标记批准，等待检查",
-    doneHeld: "⏸ 已暂缓",
-    doneClosed: "❌ 已关闭（未合并）",
+    btnHold: "暂缓",
+    btnClose: "关闭 PR",
+    btnDiff: "查看差异",
+    btnConfirmApprove: "✅ 确认批准",
+    btnConfirmClose: "确认关闭",
+    btnCancel: "取消",
+    confirmApprove: "二步确认：5 分钟内批准并自动合并",
+    confirmClose: "二步确认：5 分钟内关闭，不合并",
+    confirmDeployWarn: "（可能触发生产部署或修改治理核心）",
+    doneApproved: "✅ 已批准，等待检查",
+    doneHeld: "⚠️ 已暂缓",
+    doneClosed: "⚠️ 已关闭（未合并）",
     errExpired: "确认已过期，请直接打开 GitHub 或等待最新卡片。",
-    errHeadChanged: (cur) => `已拦截：PR 有新提交（当前 ${cur}），与按钮绑定的代码不一致，请核对后再批。`,
+    errHeadChanged: "⚠️ PR 有新提交，请核对差异后再批",
     errNotOpen: (state) => `未执行：PR 当前状态已是 ${state}。`,
     errNoPat: "Router 尚未配置 OWNER_APPROVAL_PAT，无法代打 owner-approved。",
     errUnauthorized: "无权执行此操作。",
@@ -185,6 +169,7 @@ async function verifyLegacyCallback(secret, parts, repo, pr, headSha, nowSec) {
 
 function cleanBriefPart(text) {
   return String(text || "")
+    .replace(/^Coordinator follow-up:\s*/i, "")
     .replace(/`/g, "")
     .replace(/^(?:\d+[)）.、]\s*)?(?:改了什么|干了什么|行为变更|改动|主要改动|最大风险|敏感边界|风险|建议|建议操作|测试\/回滚|问题|缺陷|注意|What it does|Change|Biggest risk|Risk|Recommendation|Caution|Bug|Note)\s*[:：]\s*/i, "")
     .trim();
@@ -194,7 +179,7 @@ const CI_OR_GATE_NOISE_RE = /(?:(?:\bCI\b|检查|跑完|全绿|挂了|失败|未
 const GENERIC_ADVICE_ONLY_RE = /^(?:可以批准|建议批准|可批准|无明显问题|未发现(?:明显)?问题|暂无问题|建议合并|可以合并|建议先暂缓|先暂缓|建议关闭|approve|looks good|no issues?|lgtm)(?:[，,。.！!：:]|$)/i;
 const CONCRETE_DIFF_PROBLEM_RE = /(?:漏洞|缺陷|逻辑错|越权|泄露|死循环|竞态|覆盖|丢失|崩溃|绕过|误删|异常|未校验|缺少校验|硬编码|破坏|冲突|错配|bug|leak|bypass|race|corrupt|crash|missing check|wrong|broken|inject)/i;
 
-function extractAiDiffCaution(rawThirdPart, aiReviewField = "") {
+function extractAiDiffCaution(rawThirdPart, aiReviewField, zh) {
   const raw = String(rawThirdPart || "").trim();
   const explicitPrefix = /^(?:\d+[)）.、]\s*)?(?:问题|缺陷|风险缺陷|注意|caution|bug)\s*[:：]/i.test(raw);
   const cleaned = cleanBriefPart(raw);
@@ -208,13 +193,13 @@ function extractAiDiffCaution(rawThirdPart, aiReviewField = "") {
   }
   const m = String(aiReviewField || "").match(/\b([1-9]\d*)\s*blocking finding/i);
   if (m) {
-    return `AI 审查检出 ${m[1]} 处阻塞问题`;
+    return zh ? "审查发现 " + m[1] + " 处阻塞问题" : "Review found " + m[1] + " blocking issue(s)";
   }
   return "";
 }
 
 function sentence(text) {
-  const first = cleanBriefPart(text).replace(/\s+/g, " ").split(/[。！？；;]|[.!?](?:\s|$)/, 1)[0];
+  const first = displayLine(cleanBriefPart(text), 260).split(/[。！？；;]|[.!?](?:\s|$)/, 1)[0];
   return first.length > 140 ? first.slice(0, 139) + "…" : first;
 }
 
@@ -237,7 +222,7 @@ function decisionSummary(brief, title, review, reason, locale, deploy) {
   const zh = locale === "zh";
   const parts = String(brief || "").split(/[;；]+/);
   const summary = sentence(parts[0]) || sentence(title) || (zh ? "请查看代码差异" : "See the PR diff");
-  const caution = extractAiDiffCaution(parts[2], review);
+  const caution = extractAiDiffCaution(parts[2], review, zh);
   const risk = sentence(caution || parts[1]) || worstCase(reason, locale, deploy);
   return { summary, risk };
 }
@@ -257,16 +242,17 @@ export function decisionCard({ meta, tier, repo, pr, url, title, authorNote, rea
   const next = decisionAction(zh, manual, canApprove, buttons);
   const heading = prHeading({ repo, pr, title, summary, tier });
   const lines = zh ? [
-    "改了什么：" + summary + "。",
-    "最坏情况：" + risk + "。",
-    "请你决定：" + next + "。",
+    "改了什么：" + summary,
+    "最坏情况：" + risk,
+    "下一步：" + next,
   ] : [
-    "What changed: " + summary + ".",
-    "Worst case: " + risk + ".",
-    "Your action: " + next + ".",
+    "What changed: " + summary,
+    "Worst case: " + risk,
+    "Next step: " + next,
   ];
   if (meta?.deploy) lines[1] += zh ? "（涉及部署）" : " (deployment)";
-  if (!buttons && url) lines[2] += " " + url;
+  if (heading.split("\n")[1] === summary) lines.shift();
+  if (!buttons && url) lines.push(url);
   const text = heading + "\n\n" + lines.join("\n");
   return { text, heading, repo, pr, summary, risk, meta, tier, url, canApprove, isPr, locale };
 }
@@ -338,28 +324,37 @@ export async function buildInitialKeyboard(payload, secret, nowSec = Math.floor(
   return { inline_keyboard: rows };
 }
 
+export function workflowFailure(conclusion, zh) {
+  if (conclusion === "startup_failure") return zh ? "启动失败" : "Failed to start";
+  if (conclusion === "timed_out") return zh ? "运行超时" : "Timed out";
+  return zh ? "运行失败" : "Run failed";
+}
+
 export function formatWorkflowAlert(repo, run, localeRaw = "en", info = {}) {
-  const locale = resolveLocale(localeRaw);
-  const t = COPY[locale];
+  const zh = resolveLocale(localeRaw) === "zh";
   const streak = Number(info?.consecutiveFailures || 1);
+  const name = repo.split("/").pop();
   const lines = [
-    `⚠️ ${t.wfTitle} · ${repo}`,
-    t.wfLine(run.name || "unknown", run.event || "unknown", run.head_branch || "-"),
-    t.wfConclusion(run.conclusion || "failure", streak),
-    t.wfNext,
+    zh ? `❌ 生产运行告警 · ${name}` : `❌ Production failure · ${name}`,
+    displayLine(run.name, 60) || (zh ? "未知任务" : "Unknown task"), "",
+    (zh ? "原因：" : "Reason: ") + workflowFailure(run.conclusion, zh),
+    zh ? `次数：连续失败 ${streak} 次` : `Consecutive failures: ${streak}`,
+    zh ? "影响：可能影响生产或实盘运行" : "Impact: Production or live operations at risk",
+    zh ? "下一步：查看日志，判断是否回滚" : "Next step: Check logs and decide whether to roll back",
   ];
   if (run.html_url) lines.push(run.html_url);
   return lines.join("\n");
 }
 
 export function formatWorkflowRecovery(repo, run, localeRaw = "en", info = {}) {
-  const locale = resolveLocale(localeRaw);
-  const t = COPY[locale];
+  const zh = resolveLocale(localeRaw) === "zh";
   const prior = Number(info?.priorFailures || 1);
+  const name = repo.split("/").pop();
   const lines = [
-    `✅ ${t.wfRecoveryTitle} · ${repo}`,
-    t.wfLine(run.name || "unknown", run.event || "unknown", run.head_branch || "-"),
-    t.wfRecoveryLine(prior),
+    zh ? `✅ 生产运行恢复 · ${name}` : `✅ Production recovered · ${name}`,
+    displayLine(run.name, 60) || (zh ? "未知任务" : "Unknown task"), "",
+    zh ? `此前：连续失败 ${prior} 次` : `Prior consecutive failures: ${prior}`,
+    zh ? "状态：本次运行成功" : "Status: Latest run passed",
   ];
   if (run.html_url) lines.push(run.html_url);
   return lines.join("\n");
@@ -487,7 +482,7 @@ async function validatePr(ctx) {
   const closed = closedText(live.data, ctx.locale);
   if (closed) {
     await answer(closed, true);
-    await edit(withStatus(baseText, closed, live.data.head?.sha || headRef), { inline_keyboard: [] }).catch(() => {});
+    await edit(withStatus(baseText, closed), { inline_keyboard: [] }).catch(() => {});
     return new Response("ok\n", { status: 200 });
   }
   if (live.data.state !== "open") {
@@ -497,7 +492,7 @@ async function validatePr(ctx) {
   const liveHead = String(live.data.head?.sha || "").toLowerCase();
   const matchesHead = headRef.length === 40 ? liveHead === headRef.toLowerCase() : liveHead.startsWith(headRef.toLowerCase());
   if (!matchesHead) {
-    const errText = t.errHeadChanged(liveHead.slice(0, 7) || "unknown");
+    const errText = t.errHeadChanged;
     await edit(withStatus(baseText, errText), { inline_keyboard: [] });
     await answer(errText, true);
     return new Response("ok\n", { status: 200 });
@@ -510,23 +505,19 @@ async function applyPrAction(ctx) {
   const { verified, target, headRef, nowSec, secret, locale, answer, edit, t, baseText } = ctx;
   const { repo, pr, url, deploy } = target;
   const shortSha = headRef.slice(0, 7);
-  const ref = `${repo.split("/").pop()} #${pr}`;
 
   // Step 1 -> Step 2 confirmation view (原地刷新，5 分钟过期，强绑定 head_sha).
   if (verified.op === "a" || verified.op === "c") {
     const isApprove = verified.op === "a";
     const confirmExp = nowSec + CONFIRM_TTL_SEC;
     const confirmOp = isApprove ? "A" : "C";
-    const confirmLines = [
-      isApprove ? t.confirmApproveHeader : t.confirmCloseHeader,
-      ...(isApprove && deploy ? [t.confirmDeployWarn] : []),
-      isApprove ? t.confirmApproveEffect(ref, shortSha) : t.confirmCloseEffect(ref, shortSha),
-    ];
+    const warning = isApprove && deploy ? t.confirmDeployWarn : "";
+    const confirmation = isApprove ? t.confirmApprove + warning + " · " + shortSha : t.confirmClose;
     const kb = {
       inline_keyboard: [
         [
           {
-            text: isApprove ? t.btnConfirmApprove(shortSha) : t.btnConfirmClose(shortSha),
+            text: isApprove ? t.btnConfirmApprove : t.btnConfirmClose,
             callback_data: await signCallback(secret, confirmOp, repo, pr, headRef, confirmExp),
           },
           { text: t.btnCancel, callback_data: await signCallback(secret, "x", repo, pr, headRef, confirmExp) },
@@ -534,7 +525,7 @@ async function applyPrAction(ctx) {
         ...(url ? [[{ text: t.btnDiff, url: `${url}/files` }]] : []),
       ],
     };
-    await edit(baseText + "\n\n" + confirmLines.join("\n"), kb);
+    await edit(baseText + "\n\n⚠️ " + confirmation, kb);
     await answer(t.toastStep2);
     return new Response("ok\n", { status: 200 });
   }
@@ -562,7 +553,7 @@ async function writePrAction(ctx, shortSha) {
       await answer(`GitHub API error (${res.status})`, true);
       return new Response("ok\n", { status: 200 });
     }
-    await edit(withStatus(baseText, t.doneHeld, shortSha), { inline_keyboard: [] });
+    await edit(withStatus(baseText, t.doneHeld), { inline_keyboard: [] });
     await answer(t.toastDone);
     return new Response("ok\n", { status: 200 });
   }
@@ -585,7 +576,7 @@ async function writePrAction(ctx, shortSha) {
       await answer(`GitHub API error (${closeRes.status})`, true);
       return new Response("ok\n", { status: 200 });
     }
-    await edit(withStatus(baseText, t.doneClosed, shortSha), { inline_keyboard: [] });
+    await edit(withStatus(baseText, t.doneClosed), { inline_keyboard: [] });
     await answer(t.toastDone);
     return new Response("ok\n", { status: 200 });
   }

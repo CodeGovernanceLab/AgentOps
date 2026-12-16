@@ -18,6 +18,12 @@ export function clip(text, max = FIELD_MAX) {
   return text.length > max ? text.slice(0, max - 3) + "..." : text;
 }
 
+// Keep free-form titles, notes and diagnostics on one line, separate from card links.
+export function displayLine(value, max = 100) {
+  return clip(String(value || "").replace(/https?:\/\/[^\s，。；）]+|\b(?!\d{7,12}\b)[0-9a-f]{7,40}\b/gi, "")
+    .replace(/\s+/g, " ").trim(), max);
+}
+
 export function telegramRequest(fetchImpl, token, method, body) {
   return fetchImpl(`${TELEGRAM_API}/bot${token}/${method}`, {
     method: "POST",
@@ -113,25 +119,21 @@ function expiryAlerts(parsed, nowMs, warnDays) {
 export function formatPatExpiryReminder(alerts, localeRaw = "en") {
   if (!Array.isArray(alerts) || !alerts.length) return "";
   const zh = resolveLocale(localeRaw) === "zh";
-  const header = zh
-    ? "🔑 [提醒] Telegram 一键审批 PAT 即将到期"
-    : "🔑 [Reminder] Telegram owner-approval PAT expiring soon";
-  const lines = [header, ""];
-  for (const item of alerts) {
-    if (zh) {
-      lines.push(
-        item.expired
-          ? `- ${item.org}: 已过期或日期无效（${item.expiresAt}），请立即在 GitHub 续签并用 wrangler secret put 更新`
-          : `- ${item.org}: 剩余 ${item.daysLeft} 天到期（${item.expiresAt}），请提前续签并用 wrangler secret put OWNER_APPROVAL_PAT_${item.org.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()} 更新`,
-      );
-    } else {
-      lines.push(
-        item.expired
-          ? `- ${item.org}: EXPIRED/invalid (${item.expiresAt}); rotate fine-grained PAT and run wrangler secret put`
-          : `- ${item.org}: expires in ${item.daysLeft} day(s) (${item.expiresAt}); rotate and run wrangler secret put OWNER_APPROVAL_PAT_${item.org.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`,
-      );
-    }
+  if (alerts[0].org === "OWNER_APPROVAL_PAT_EXPIRIES" && alerts[0].expiresAt === "invalid-json") {
+    return zh ? "⚠️ 审批令牌到期日配置有误\n\n下一步：修正 OWNER_APPROVAL_PAT_EXPIRIES 的 JSON"
+      : "⚠️ Invalid approval token dates\n\nNext step: Fix the JSON in OWNER_APPROVAL_PAT_EXPIRIES";
   }
+  const lines = [zh ? "⚠️ 审批令牌到期提醒" : "⚠️ Approval token expiry", ""];
+  for (const item of alerts.slice(0, 8)) {
+    const status = item.expired ? (zh ? "已过期或日期无效" : "Expired or invalid date")
+      : (zh ? "剩余 " + item.daysLeft + " 天" : item.daysLeft + (item.daysLeft === 1 ? " day left" : " days left"));
+    const org = clip(item.org.replace(/\s+/g, " "), 40);
+    lines.push("· " + org + " " + status + " · " + displayLine(item.expiresAt, 24));
+  }
+  if (alerts.length > 8) lines.push(zh ? "另 " + (alerts.length - 8) + " 个" : "+" + (alerts.length - 8) + " more");
+  const org = alerts.length === 1 ? alerts[0].org.replace(/[^A-Za-z0-9]/g, "_").toUpperCase() : "<ORG>";
+  lines.push(zh ? "下一步：在 GitHub 续签，再更新对应组织的令牌" : "Next step: Renew on GitHub and update each token");
+  lines.push((zh ? "命令：" : "Command: ") + "wrangler secret put OWNER_APPROVAL_PAT_" + org);
   return lines.join("\n");
 }
 

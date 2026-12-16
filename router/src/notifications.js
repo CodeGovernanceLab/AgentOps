@@ -51,7 +51,7 @@ async function updatePrCards(env, store, change, locale, fetchImpl) {
     }).catch(() => console.warn("PR card edit failed"));
   };
   for (const card of cards) {
-    const head = change.action === "synchronize" ? undefined : change.head || card.head;
+    const head = change.action === "labeled" && change.label === "owner-approved" ? change.head || card.head : undefined;
     await edit(card, withStatus(card.text, change.status, head));
   }
   for (const b of batches) {

@@ -6,19 +6,22 @@ import { constantTimeEqual, resolveLocale, tgApi } from "./telegram_api.js";
 
 const COPY = {
   zh: {
-    workflow: "改了 workflow 文件，需在 GitHub 点 Update branch", updateOnGitHub: "在 GitHub 更新分支",
-    update: "基线已更新，需同步分支", review: "仓库规则要求审核", manual: "需手动合并", policy: "新增治理策略，需手动合并",
-    renew: "提交已变，旧批准已失效", confirm: "5 分钟内确认审核并 squash 合并",
-    replace: "5 分钟内确认移除旧标签并重新批准", deploy: "⚠️ 可能触发部署",
+    workflow: "原因：工作流文件可能有改动\n下一步：在 GitHub 点 Update branch", updateOnGitHub: "在 GitHub 更新分支",
+    update: "原因：基线已更新\n下一步：同步分支后重新检查", review: "原因：仓库规则要求审核\n下一步：审核并合并",
+    manual: "下一步：手动审核并合并", policy: "原因：新增治理策略\n下一步：手动审核并合并",
+    renew: "原因：提交已变，旧批准已失效\n下一步：核对差异后重新批准", confirm: "下一步：5 分钟内确认审核并压缩合并",
+    replace: "下一步：5 分钟内确认移除旧标签并重新批准", deploy: "风险：合并可能触发部署",
     u: "🔄 更新分支", m: "✅ 审核并合并", r: "✅ 重新批准", x: "取消", A: "✅ 确认", diff: "查看差异",
     error: "⚠️ 无法确认 GitHub 结果，已停止", stale: "卡片已失效或已处理",
   },
   en: {
-    workflow: "Changes workflow files. Use Update branch on GitHub.", updateOnGitHub: "Update on GitHub",
-    update: "Base outdated. Update branch.", review: "Repository rules require review", manual: "Manual merge needed",
-    policy: "New governance policy. Manual merge needed.", renew: "Head changed. Previous approval expired.",
-    confirm: "Confirm review and squash merge within 5 min",
-    replace: "Confirm removing and reapplying approval within 5 min", deploy: "⚠️ May deploy",
+    workflow: "Reason: Workflow files may have changed\nNext step: Use Update branch on GitHub", updateOnGitHub: "Update on GitHub",
+    update: "Reason: Base branch changed\nNext step: Update the branch to rerun checks",
+    review: "Reason: Review required by repository rules\nNext step: Review and merge",
+    manual: "Next step: Review and merge manually", policy: "Reason: New governance policy\nNext step: Review and merge manually",
+    renew: "Reason: New commits invalidated approval\nNext step: Check the diff and renew approval",
+    confirm: "Next step: Confirm review and squash merge within 5 min",
+    replace: "Next step: Confirm removing and reapplying approval within 5 min", deploy: "Risk: Merging may trigger deployment",
     u: "🔄 Update branch", m: "✅ Review & merge", r: "✅ Renew approval", x: "Cancel", A: "✅ Confirm", diff: "View diff",
     error: "⚠️ GitHub result unavailable", stale: "Card expired or already handled",
   },
@@ -28,7 +31,9 @@ function text(card, t, result) {
   let action = card.changesWorkflow ? t.workflow : t[card.kind];
   if (card.stage === "confirm") action = card.kind === "renew" ? t.replace : t.confirm;
   const risk = card.deploy && !result ? t.deploy + "\n" : "";
-  return prHeading(card) + "\n\n" + risk + (result || action) + " · " + card.head.slice(0, 8);
+  const approved = result?.ok && card.kind !== "update";
+  const version = approved || card.stage === "confirm" ? " · " + card.head.slice(0, 7) : "";
+  return prHeading(card) + "\n\n" + risk + (result?.text || action) + version;
 }
 
 async function signed(secret, op, { id, ver }) {
@@ -110,7 +115,7 @@ async function applyCallback(ctx, record, t, store) {
     await store.call("owner", { op: "release", id: record.id, ver: record.ver, reviewed: result.reviewed });
   }
   const buttons = result.updateOnGitHub ? [[githubUpdateButton(record, t)]] : [];
-  await edit(text(record, t, result.text), { inline_keyboard: buttons });
+  await edit(text(record, t, result), { inline_keyboard: buttons });
   await answer(result.text);
 }
 

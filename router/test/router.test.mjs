@@ -162,15 +162,15 @@ test("telegramAlert: critical workflow_run failures and Autoland decision cards 
     workflow_run: { name: "Deploy production", event: "push", conclusion: "failure", head_branch: "main", html_url: "https://github.com/o/r/actions/runs/1", ...overrides },
   });
   const enMsg = telegramAlert("workflow_run", wf({}), OWNERS);
-  assert.match(enMsg, /Production runtime failure · o\/r/);
-  assert.match(enMsg, /Deploy production \(event: push/);
+  assert.match(enMsg, /❌ Production failure · r/);
+  assert.match(enMsg, /Deploy production\n\nReason: Run failed/);
   assert.match(enMsg, /Next step:/);
   const zhMsg = telegramAlert("workflow_run", wf({}), OWNERS, undefined, "", "zh");
-  assert.match(zhMsg, /生产运行告警 · o\/r/);
-  assert.match(zhMsg, /Deploy production（触发: push/);
-  assert.match(zhMsg, /你要做:/);
+  assert.match(zhMsg, /❌ 生产运行告警 · r/);
+  assert.match(zhMsg, /Deploy production\n\n原因：运行失败/);
+  assert.match(zhMsg, /下一步：/);
   const sfMsg = telegramAlert("workflow_run", wf({ name: "Autoland", event: "repository_dispatch", conclusion: "startup_failure" }), OWNERS, undefined, "", "zh");
-  assert.match(sfMsg, /结论: startup_failure/);
+  assert.match(sfMsg, /原因：启动失败/);
   // Background best-effort workers and routine ignored workflows stay quiet;
   // unignored default-branch `schedule` workflows fail safe (monitored at threshold 2).
   assert.equal(telegramAlert("workflow_run", wf({ name: "Builder autofix", event: "repository_dispatch" }), OWNERS), null);
@@ -204,17 +204,18 @@ test("telegramAlert: critical workflow_run failures and Autoland decision cards 
     issue: { number: 12, title: "Retire monitor", pull_request: {}, html_url: "https://github.com/o/r/pull/12" },
     comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: card }, ...over });
   const mEn = telegramAlert("issue_comment", ev(), OWNERS);
-  assert.equal(mEn.split("\n").length, 6);
+  assert.equal(mEn.split("\n").length, 7);
   assert.match(mEn, /🔴 RED · r #12\nRetire monitor\n\nWhat changed: Tightens live risk threshold/);
   assert.match(mEn, /Worst case: touches CODEOWNERS/);
-  assert.match(mEn, /Your action: Review and add owner-approved/);
+  assert.match(mEn, /Next step: Review and add owner-approved/);
   assert.doesNotMatch(mEn, /Author note: Author explanation here/);
   const m = telegramAlert("issue_comment", ev(), OWNERS, undefined, "", "zh");
   const mLines = m.split("\n");
-  assert.equal(mLines.length, 6);
-  assert.deepEqual(mLines.slice(0, 4), ["🔴 RED · r #12", "Retire monitor", "", "改了什么：Tightens live risk threshold。"]);
-  assert.equal(mLines[4], "最坏情况：touches CODEOWNERS。");
-  assert.match(mLines[5], /请核对后在 GitHub 添加 owner-approved。 https:\/\/github.com\/o\/r\/pull\/12/);
+  assert.equal(mLines.length, 7);
+  assert.deepEqual(mLines.slice(0, 4), ["🔴 RED · r #12", "Retire monitor", "", "改了什么：Tightens live risk threshold"]);
+  assert.equal(mLines[4], "最坏情况：touches CODEOWNERS");
+  assert.equal(mLines[5], "下一步：请核对后在 GitHub 添加 owner-approved");
+  assert.equal(mLines[6], ev().issue.html_url);
   assert.doesNotMatch(m, /📌 干了什么|⚠️ 最大风险|💡 建议|📎 体检|原因：|Head:/);
   const stuck = telegramAlert("issue_comment", ev({ comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" },
     body: "@boss needs a human: no progress (same failure on 3 consecutive pushes).\n\n- **Action / rollback**: Review blockers below and push fix or comment guidance." } }), OWNERS, undefined, "", "zh");
@@ -378,9 +379,9 @@ test("evaluateAutolandWatchdog: alerts on stale Autoland, startup_failure, and f
     "cg/AgentOps",
     { nowMs, maxStaleMinutes: 150, lookbackMinutes: 130 },
   );
-  assert.match(staleMsg, /\[Autoland 告警\] cg\/AgentOps/);
+  assert.match(staleMsg, /⚠️ 自动合并异常 · AgentOps/);
   assert.match(staleMsg, /已 173 分钟无成功运行/);
-  assert.match(staleMsg, /startup_failure/);
+  assert.match(staleMsg, /启动失败/);
   assert.match(staleMsg, /47900607596/);
 
   // startup_failure within lookback still alerts even when another run succeeded recently
@@ -398,7 +399,7 @@ test("evaluateAutolandWatchdog: alerts on stale Autoland, startup_failure, and f
     "cg/AgentOps",
     { nowMs, maxStaleMinutes: 150, lookbackMinutes: 130 },
   );
-  assert.match(sfOnlyMsg, /startup_failure/);
+  assert.match(sfOnlyMsg, /启动失败/);
   assert.doesNotMatch(sfOnlyMsg, /无成功运行/);
 
   // Empty run list alerts as stale
@@ -445,14 +446,14 @@ test("checkAutolandWatchdog and scheduled: sends Telegram alert on startup_failu
 
   const res = await checkAutolandWatchdog(env, globalThis.fetch, nowMs);
   assert.equal(res.alerted, true);
-  assert.match(tgMessages[0], /startup_failure/);
+  assert.match(tgMessages[0], /启动失败/);
 
   // scheduled() suppresses a single reconcile dispatch 502 flake and alerts on the 2nd consecutive failure
   tgMessages.length = 0;
   await assert.rejects(() => worker.scheduled({ cron: "23 */2 * * *", scheduledTime: nowMs }, env), /502/);
-  assert.equal(tgMessages.some((m) => m.includes("Reconcile 定时触发")), false);
+  assert.equal(tgMessages.some((m) => m.includes("定时补查调度")), false);
   await assert.rejects(() => worker.scheduled({ cron: "23 */2 * * *", scheduledTime: nowMs + 3600_000 }, env), /502/);
-  assert.ok(tgMessages.some((m) => m.includes("Reconcile 定时触发连续失败")));
+  assert.ok(tgMessages.some((m) => m.includes("定时补查调度失败")));
 });
 
 test("autofixTargets: dispatches only for open non-draft Builder PRs labelled agent:needs-fix", () => {
@@ -554,7 +555,9 @@ test("B5 PAT expiry reminder triggers within 7 days and prefers per-org OWNER_AP
   assert.equal(alerts[0].expired, true);
   assert.equal(alerts[1].daysLeft, 7);
   const zhText = formatPatExpiryReminder(alerts, "zh");
-  assert.match(zhText, /OWNER_APPROVAL_PAT_CODEGOVERNANCELAB/);
+  assert.match(formatPatExpiryReminder([alerts[1]], "zh"), /OWNER_APPROVAL_PAT_CODEGOVERNANCELAB$/);
+  assert.match(zhText, /剩余 7 天 · 2027-03-15/);
+  assert.match(zhText, /wrangler secret put OWNER_APPROVAL_PAT_<ORG>$/);
   assert.match(zhText, /已过期/);
   assert.doesNotMatch(zhText, /QuantStrategyLab/);
 

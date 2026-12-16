@@ -55,6 +55,22 @@ class FakeClient:
 
 
 class PinSyncTests(unittest.TestCase):
+    def test_telegram_alert_has_short_names_reasons_and_a_single_list(self):
+        alerts = [{"repo": f"org/app{i}", "pins": [OLD_SHA], "note": "read-only audit"} for i in range(10)]
+        alerts[1]["note"] = "throttled (max_prs=5 reached for this run)"
+        alerts[2]["note"] = "auto-PR failed: open PR returned 422"
+        text = ps.format_pin_alert(alerts, "zh")
+        self.assertEqual(text.splitlines()[:6], [
+            "⚠️ PrGovernance 版本落后", "10 个仓库尚未发起升级。", "",
+            "· app0 仅检查，无写入权限", "· app1 本轮已达上限 (5)", "· app2 创建升级请求失败 (HTTP 422)",
+        ])
+        self.assertEqual(text.count("\n· "), 8)
+        self.assertIn("\n另 2 个\n下一步：", text)
+        self.assertNotIn(OLD_SHA[:7], text)
+        self.assertNotIn("org/", text)
+        self.assertIn("\n+2 more\nNext step: ", ps.format_pin_alert(alerts, "en"))
+
+
     def test_detects_stale_repo_and_opens_single_sha_upgrade_pr(self):
         wf_old = f"jobs:\n  eval:\n    steps:\n      - uses: CodeGovernanceLab/PrGovernance/pr-governance@{OLD_SHA}\n"
         wf_cur = f"jobs:\n  eval:\n    steps:\n      - uses: CodeGovernanceLab/PrGovernance/pr-governance@{NEW_SHA}\n"

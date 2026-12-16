@@ -50,9 +50,9 @@ test("RED card separates badge, PR title and facts in both locales and keeps the
     "🔴 RED · app #55",
     "Governance or trading update",
     "",
-    "改了什么：放开了实盘开关。",
-    "最坏情况：可能导致真实下单。",
-    "请你决定：请核对差异后选择批准、暂缓或关闭。",
+    "改了什么：放开了实盘开关",
+    "最坏情况：可能导致真实下单",
+    "下一步：请核对差异后选择批准、暂缓或关闭",
   ]);
   assert.doesNotMatch(zh.text, /📌 干了什么|⚠️ 最大风险|💡 建议|📎 体检|AI提醒/);
 
@@ -61,9 +61,9 @@ test("RED card separates badge, PR title and facts in both locales and keeps the
     "🔴 RED · app #55",
     "Governance or trading update",
     "",
-    "What changed: 放开了实盘开关.",
-    "Worst case: 可能导致真实下单.",
-    "Your action: Review the diff and approve, hold or close.",
+    "What changed: 放开了实盘开关",
+    "Worst case: 可能导致真实下单",
+    "Next step: Review the diff and approve, hold or close",
   ]);
   const kb = await buildInitialKeyboard(en, "test");
   assert.equal(kb.inline_keyboard[1][0].url, "https://github.com/acme/app/pull/55/files");
@@ -154,7 +154,7 @@ test("Two-step confirmation Cancel strips confirmation banner cleanly in both lo
   await handleTelegramWebhook(cbReq(kb.inline_keyboard[0][0].callback_data, card.text, kb), env, fakeFetch, nowSec);
   const step1 = tgCalls.find(([m]) => m === "editMessageText")[1];
   assert.ok(step1.text.startsWith(card.text + "\n\n⚠️"));
-  assert.match(step1.text, /⚠️ 二步确认/);
+  assert.match(step1.text, /⚠️ 二步确认：5 分钟内/);
   const cancelData = step1.reply_markup.inline_keyboard[0][1].callback_data;
 
   tgCalls.length = 0;

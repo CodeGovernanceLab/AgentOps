@@ -25,8 +25,8 @@ function batchFixture(t) {
 
 function completed(msg) {
   assert.equal(msg.method, "editMessageText");
-  assert.match(msg.text, /^✅ .*无需操作。$/);
-  assert.doesNotMatch(msg.text, /待你批|最坏情况|未审查|#/);
+  assert.match(msg.text, /^✅ .*无需操作$/);
+  assert.doesNotMatch(msg.text, /待批|最坏情况|未审查|#/);
   assert.deepEqual(msg.reply_markup.inline_keyboard, []);
 }
 
@@ -36,7 +36,7 @@ test("separate approvals retire the batch and clear all buttons", async t => {
   await store.call("batch_create", { batch: { id, exp: nowSec + 600, items }, nowSec });
   await store.call("batch_set_msg", { id, messageId: 10, chatId: "1" });
   await approve(0);
-  assert.match(w.telegram.at(-1).text, /1 个 PR 待你批/);
+  assert.match(w.telegram.at(-1).text, /1 个 PR 待批/);
   await approve(1);
   completed(w.telegram.at(-1));
   assert.equal(w.telegram.at(-1).message_id, 10);
@@ -50,7 +50,7 @@ test("no empty daily send or revived skipped items in either locale", async t =>
   for (const empty of [[], items.map(it => ({ ...it, skipped: true }))]) {
     const batch = { items: empty };
     assert.doesNotMatch(renderBatchText(batch, "en"), /Worst case|ready|#/);
-    assert.doesNotMatch(renderBatchText(batch, "zh"), /最坏情况|待你批|#/);
+    assert.doesNotMatch(renderBatchText(batch, "zh"), /最坏情况|待批|#/);
     assert.deepEqual((await buildBatchKeyboard(batch, "test", "en", nowSec)).inline_keyboard, []);
     await assert.rejects(dailyBatch(env, store, empty, "zh", nowSec, fetch));
   }
