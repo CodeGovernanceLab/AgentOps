@@ -59,3 +59,10 @@ export async function installationTokenForRepo(env, repoFullName, permissions, f
 export async function installationToken(env, permissions, fetchImpl = fetch) {
   return installationTokenForRepo(env, env.DISPATCH_REPO, permissions, fetchImpl);
 }
+
+export async function dispatchAll(env, list, fetchImpl = fetch, eventType = "autoland") {
+  const { owner, name, token } = await installationToken(env, { contents: "write" }, fetchImpl);
+  for (const t of list) {
+    await gh(fetchImpl, "POST", `/repos/${owner}/${name}/dispatches`, token, { event_type: eventType, client_payload: t });
+  }
+}

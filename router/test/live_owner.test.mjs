@@ -1,0 +1,117 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import worker from "../src/index.js";
+import { replay } from "./snapshot.mjs";
+
+function oneCard(w, action) {
+  const sent = w.telegram.filter(m => m.method === "sendMessage");
+  assert.equal(sent.length, 1);
+  const button = sent[0].reply_markup.inline_keyboard[0][0];
+  assert.equal(button.text, action);
+  assert.match(button.callback_data, /^p1:/);
+  assert.equal(w.writes.length, 0);
+  return button;
+}
+
+test("labeled webhook delivers exactly one renewal across concurrent and repeated events", async t => {
+  const w = replay(t, 105);
+  await Promise.all([w.label(), w.label()]);
+  await w.label();
+  assert.equal(w.dispatches.length, 3);
+  oneCard(w, "✅ 重新批准");
+});
+
+test("labeled webhook with the configured App ID but no optional login still sees Coordinator evidence", async t => {
+  const w = replay(t, 105);
+  delete w.env.COORDINATOR_LOGIN;
+  await w.label();
+  oneCard(w, "✅ 重新批准");
+});
+
+function tap(w, button) {
+  return worker.fetch(new Request("https://router.example/telegram", {
+    method: "POST", headers: { "x-telegram-bot-api-secret-token": w.env.TELEGRAM_WEBHOOK_SECRET },
+    body: JSON.stringify({ callback_query: {
+      id: "action", from: { id: 2 }, data: button.callback_data, message: { message_id: 1, chat: { id: 1 } },
+    } }),
+  }), w.env);
+}
+
+for (const n of [322, 1107]) {
+  test("outdated approval uses the current branch tip for " + n, async t => {
+    const w = replay(t, n);
+    assert.equal(w.data.compare.behind_by, 0);
+    await w.label();
+    assert.equal(w.liveComparisons, 1);
+    const button = oneCard(w, "🔄 更新分支");
+    await Promise.all([tap(w, button), tap(w, button)]);
+    assert.equal(w.liveComparisons, 2);
+    assert.equal(w.writes.length, 1);
+    const [method, path, body] = w.writes[0];
+    assert.equal(method, "PUT");
+    assert.equal(path, "pulls/" + n + "/update-branch");
+    assert.ok(body.expected_head_sha === w.data.pull.head.sha);
+  });
+}
+
+test("a second base advance invalidates the original update button", async t => {
+  const w = replay(t, 322);
+  await w.label();
+  const button = oneCard(w, "🔄 更新分支");
+  w.data.branch.commit.sha = "f".repeat(40);
+  await tap(w, button);
+  assert.equal(w.liveComparisons, 2);
+  assert.equal(w.writes.length, 0);
+});
+
+test("a pre-label renewal with unchanged CI cannot suppress a usable renewal", async t => {
+  const w = replay(t, 105);
+  const pr = w.data.pull;
+  pr.labels = pr.labels.filter(l => l.name !== "documentation");
+  await w.label("needs-human");
+  const first = oneCard(w, "✅ 重新批准");
+  w.telegram.length = 0;
+  pr.labels.push({ name: "documentation" });
+  await w.label();
+  await w.label();
+  const second = oneCard(w, "✅ 重新批准");
+  assert.notEqual(first.callback_data, second.callback_data);
+});
+
+for (const [name, change] of Object.entries({
+  "wrong Coordinator App": w => { delete w.env.COORDINATOR_LOGIN; w.env.COORDINATOR_APP_ID = "0"; },
+  "wrong explicit login": w => { w.env.COORDINATOR_LOGIN = "another"; },
+  "only a similarly named PAT": w => {
+    const owner = w.repo.split("/")[0];
+    w.env.OWNER_APPROVAL_PATS = JSON.stringify({ [owner + "GovOps"]: "other-test" });
+  },
+  "not allowlisted": w => { w.env.ALLOWED_OWNERS = "other"; },
+})) {
+  test("renewal fails closed with " + name, async t => {
+    const w = replay(t, 105);
+    change(w);
+    await w.label();
+    assert.equal(w.telegram.length, 0);
+    assert.equal(w.writes.length, 0);
+  });
+}
+
+for (const [name, change] of Object.entries({
+  "wrong branch": w => { w.data.branch.name = "release"; },
+  "invalid tip": w => { w.data.branch.commit.sha = "main"; },
+  "no commits behind": w => { w.behind = 0; },
+  "failed tests": w => { w.data["check-runs"].check_runs.find(r => r.name === "test").conclusion = "failure"; },
+  "required cancelled job": w => {
+    w.data.branch.protection = { required_status_checks: { contexts: ["Evaluate PR governance"] } };
+  },
+  "untrusted gate": w => { w.data.statuses[0].creator.login = "other"; },
+  "wrong approval actor": w => { w.env.OWNER_LOGIN = "other"; },
+})) {
+  test("no update on " + name, async t => {
+    const w = replay(t, 1107);
+    change(w);
+    await w.label();
+    assert.equal(w.telegram.length, 0);
+    assert.equal(w.writes.length, 0);
+  });
+}

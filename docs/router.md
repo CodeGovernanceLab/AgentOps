@@ -68,6 +68,12 @@ agentops-router Cron Trigger (every 30 minutes)
   own runs do not trigger more runs.
 - Autoland runs evaluate once and exit; concurrent events for the same pull
   request queue behind each other.
+- When the Coordinator records a wait for advisory AI review, the router reads
+  the deadline from the signed state comment and sets one Durable Object alarm
+  per PR in `APPROVAL_BATCH_STORE`. A newer wait replaces the old one. At the
+  deadline the router checks the allowlist again and dispatches a targeted
+  Autoland evaluation, with up to two retries on dispatch failure. The alarm
+  uses the Coordinator App and needs no Telegram configuration or Owner PAT.
 
 ## Telegram interactive owner decisions (optional)
 
@@ -160,7 +166,9 @@ in Telegram without opening GitHub:
      or empty check data fails closed), then add `owner-approved` with the per-org Owner PAT
      through the same helper as the single card. Items that fail any check are skipped and listed
      in the result message with the reason; there is no pre-validated bulk write.
-   - `Skip` removes an item from this batch; the same head is not batched again.
+   - `Skip` removes an item from this batch and keeps that head out of future batches.
+     When no items remain, the router replaces the card with a short completion
+     message and removes its buttons.
    - Deploy-marked PRs never batch: a deploy label, or a deploy-flagged decision comment for the
      current head, is re-checked at confirm (the item is skipped), and a deploy-flagged card for
      an item already pooled or batched removes it from both and bumps the batch version.
@@ -191,10 +199,19 @@ track evaluation. Neither proves that Telegram delivered a decision. A head chan
 invalidates the old buttons. When checks finish, a PR that still needs approval
 gets a fresh decision even if Autoland posts no new decision comment. Immediate
 delivery and the daily digest share a Durable Object reservation per PR and head.
+A delivered action only suppresses another actionable card while its approval
+event, labels and other callback evidence still match. If no Coordinator login
+is configured, the router can verify the bot against GitHub's App attribution
+using the configured Coordinator App ID and matching bot slug.
 
-- **Update branch** appears when the PR branch is behind its base and the only failing checks
-  report `base-outdated`. One tap checks the PR and Owner evidence again and
-  submits `expected_head_sha`. Autoland retains responsibility for same-diff carry.
+- **Update branch** compares the PR head against the current default branch
+  tip. It requires Owner evidence and only `base-outdated` failures. When
+  the base has advanced and an old approval is stale, the workflow's
+  `risk-gate` may also be waiting for renewed approval. A cancelled optional
+  governance job can then be evaluated through its workflow status. This
+  exception applies only to branch updates. One tap rechecks the tip, PR,
+  checks and Owner evidence and submits `expected_head_sha`. Autoland
+  retains responsibility for same-diff carry.
 - **Renew approval** is a separate two-step action for a stale Owner label.
   The confirmation explicitly replaces the previous label event. The router
   rechecks the head and hold between removal and reapplication. If interrupted

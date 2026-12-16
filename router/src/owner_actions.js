@@ -1,3 +1,4 @@
+import { sameSnapshot } from "./owner_store.js";
 import { eligible, inspectOwnerPr, mergeAllowed, ownerApi } from "./owner_evidence.js";
 import { clip } from "./telegram_api.js";
 
@@ -5,12 +6,6 @@ function refusal(res) {
   const detail = res.data?.errors?.find?.(e => e?.message)?.message;
   const message = detail || res.data?.message || "GitHub HTTP " + res.status;
   return "❌ " + clip(String(message).replace(/[\r\n]+/g, " "), 155);
-}
-
-function sameSnapshot(card, live) {
-  if (!live) return false;
-  return ["kind", "head", "base", "ref", "event", "fingerprint", "deploy", "labels"]
-    .every(field => card[field] === live[field]);
 }
 
 function unchangedPr(pr, card, approved) {

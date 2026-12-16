@@ -9,6 +9,7 @@ function checkRun(run) {
   const text = [run.output?.title, run.output?.summary].join(" ");
   const done = run.status === "completed";
   return { name: run.name, result: run.conclusion, id: run.id, app: run.app?.id, text,
+    cancelled: done && run.conclusion === "cancelled" && run.app?.slug === "github-actions",
     green: done && PASSED.has(run.conclusion), failed: done && run.conclusion === "failure" };
 }
 
@@ -52,6 +53,19 @@ function baseOnly(check) {
   return check.failed && /^(?:ai-review|risk-gate|evaluate pr governance)$/i.test(check.name) && BASE.test(check.text);
 }
 
+// A cancelled, optional governance job can accompany the workflow's actual
+// risk-gate status. Only the update action may use that status in its place.
+function updateSignals(red, required, latest, moved) {
+  const risk = latest.get("risk-gate");
+  const workflow = moved && risk?.creator?.login === "github-actions[bot]" && risk.state === "failure";
+  const failures = red.filter(c => !(workflow && c.cancelled && c.name === "Evaluate PR governance"
+    && !required.names.includes(c.name)));
+  const outdated = failures.length > 0 && failures.every(baseOnly);
+  const staleGate = workflow && /^R\d+: needs owner-approved$/i.test(risk.description)
+    && failures.every(c => baseOnly(c) || (c.name === "risk-gate" && c.id === risk.id && c.failed));
+  return { outdated, staleGate };
+}
+
 function extraReview(rule) {
   if (rule.type !== "pull_request") return false;
   const p = rule.parameters || {};
@@ -73,7 +87,8 @@ export async function liveChecks(api, pr, state) {
     api.pages("rules/branches/" + ref),
     api.get("branches/" + ref),
   ]);
-  if (branch.commit.sha !== pr.base.sha) return null;
+  const tip = branch.commit?.sha;
+  if (!/^[a-f0-9]{40}$/.test(tip) || branch.name !== pr.base.ref) return null;
   // /statuses is newest-first and, unlike the combined status, includes the creator.
   const latest = new Map();
   for (const status of statuses) if (!latest.has(status.context)) latest.set(status.context, status);
@@ -85,10 +100,14 @@ export async function liveChecks(api, pr, state) {
     names: required.names.filter(n => !APPROVAL.test(n)),
     pinned: required.pinned.filter(c => !APPROVAL.test(c.context)),
   }, checks)) return null;
+  return summarize(checks, required, rules, latest, complete, tip, pr.base.sha);
+}
+
+async function summarize(checks, required, rules, latest, complete, tip, base) {
   const red = checks.filter(c => !c.green);
   return {
     green: complete && checks.length > 0 && !red.length,
-    outdated: complete && red.length > 0 && red.every(baseOnly),
+    tip, ...(complete && updateSignals(red, required, latest, tip !== base)),
     ready: checks.some(c => c.green && !APPROVAL.test(c.name)) &&
       red.every(c => APPROVAL.test(c.name) && !BASE.test(c.text)),
     needsOwner: red.some(c => APPROVAL.test(c.name) && /owner-approved|owner approval/i.test(c.text)

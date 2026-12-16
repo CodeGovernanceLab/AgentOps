@@ -49,12 +49,12 @@ function reads(w, path) {
   const routes = {
     "pulls/7": w.pr, "issues/7/comments": w.comments, "issues/7/timeline": w.timeline, "pulls/7/files": w.files,
     "pulls/8": { ...w.pr, number: 8 }, "issues/8/comments": w.comments,
-    "branches/main": { commit: { sha: base }, protection: { required_status_checks: { contexts: ["ci"] } } },
+    "branches/main": { name: "main", commit: { sha: base }, protection: { required_status_checks: { contexts: ["ci"] } } },
     "rules/branches/main": w.rules,
     ["commits/" + head + "/check-runs"]: { total_count: w.total, check_runs: [w.check] },
     ["commits/" + head + "/status"]: { statuses: w.statuses },
     ["commits/" + head + "/statuses"]: w.statuses, ["commits/" + head + "/pulls"]: [w.pr],
-    ["compare/" + base + "..." + head]: { behind_by: w.behind },
+    ["compare/" + base + "..." + head]: { behind_by: w.behind ?? (w.pr.mergeable_state === "behind" ? 1 : 0) },
   };
   if (!Object.hasOwn(routes, path)) throw Error("Unexpected path");
   return Response.json(routes[path]);

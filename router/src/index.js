@@ -8,14 +8,16 @@ import { cardReceipt } from "./telegram_api.js";
 import { daily, remember, updateNotifications } from "./notifications.js";
 import { verifySignature } from "./signature.js";
 export { hex, verifySignature } from "./signature.js";
-import { gh, installationToken } from "./github.js";
+import { dispatchAll, gh, installationToken } from "./github.js";
+import { advisoryWait } from "./advisory.js";
+export { dispatchAll };
 export { appJwt, pemToDer, pkcs1ToPkcs8 } from "./github.js";
 import { ALERT_WORKFLOW_CONCLUSIONS, resolveWorkflowRunAlert, shouldAlertWorkflowRun, utcDayKey } from "./workflow_alerts.js";
 export * from "./workflow_alerts.js";
 import { routeDeploymentEvent } from "./deploy_events.js";
 export { resolveDeploymentApprovalAlert } from "./deploy_lookup.js";
 import { maybeBatchCard } from "./batch.js";
-import { ApprovalBatchStore } from "./batch_store.js";
+import { ApprovalBatchStore, batchStoreClient } from "./batch_store.js";
 import {
   buildDecisionCardPayload,
   buildDeployApprovalCardPayload,
@@ -165,13 +167,6 @@ export function autofixTargets(event, p, builderLogin, allowedOwners = "") {
   if (!pr || pr.draft || pr.state === "closed" || pr.number == null) return [];
   if (!authors.includes(pr.user?.login)) return [];
   return [{ repo, pr: String(pr.number) }];
-}
-
-export async function dispatchAll(env, list, fetchImpl = fetch, eventType = "autoland") {
-  const { owner, name, token } = await installationToken(env, { contents: "write" }, fetchImpl);
-  for (const t of list) {
-    await gh(fetchImpl, "POST", `/repos/${owner}/${name}/dispatches`, token, { event_type: eventType, client_payload: t });
-  }
 }
 
 export async function dispatchReconcile(env, cron = "", fetchImpl = fetch) {
@@ -451,6 +446,13 @@ async function dispatchEvent(event, payload, env, alerted) {
   return new Response(null, { status: 202 });
 }
 
+async function scheduleAdvisory(payload, env) {
+  const wait = advisoryWait(env, payload);
+  if (!wait) return;
+  const name = "advisory:" + wait.repo.toLowerCase() + "#" + wait.ref;
+  await batchStoreClient(env, name)?.call("advisory", wait);
+}
+
 export default {
   async fetch(request, env) {
     if (request.method !== "POST") return new Response("agentops-router\n", { status: 200 });
@@ -466,6 +468,9 @@ export default {
     const event = request.headers.get("x-github-event") || "";
     let payload;
     try { payload = JSON.parse(body); } catch { return new Response("bad json\n", { status: 400 }); }
+    if (event === "issue_comment") {
+      await scheduleAdvisory(payload, env).catch(() => console.error("Advisory alarm scheduling failed"));
+    }
     const deployment = await routeDeploymentEvent(event, payload, env).catch(() => {
       console.error("deployment notification failed");
       return null;

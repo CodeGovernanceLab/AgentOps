@@ -11,13 +11,23 @@ const pointer = id => "button:" + id;
 const ttl = 72 * 3600;
 const sendTimeout = 10 * 60;
 
+export function sameSnapshot(card, live) {
+  if (!live) return false;
+  return ["kind", "head", "base", "tip", "ref", "event", "fingerprint", "deploy", "labels"]
+    .every(field => card[field] === live[field]);
+}
+
 function duplicate(old, item, chat, now) {
   if (!old || old.chat !== chat || old.kind !== item.kind) return false;
   if (old.head !== item.head || old.fingerprint !== item.fingerprint) return false;
   if (item.deploy && !old.deploy && item.kind === "decision") return false;
   // A missing Telegram receipt must not consume the entire button lifetime.
   if (old.stage === "sending") return now < old.exp - ttl + sendTimeout;
-  return old.exp >= now;
+  // A label event can invalidate a delivered action without changing CI.
+  // Do not suppress its replacement with a button the callback would reject.
+  if (old.exp < now) return false;
+  if (item.kind === "decision" || old.stage === "used") return true;
+  return Boolean(old.messageId) && sameSnapshot(old, item);
 }
 
 async function reserve(storage, { item, now, chat }) {
