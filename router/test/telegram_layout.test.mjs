@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { decisionCard, formatPatExpiryReminder, formatWorkflowAlert, formatWorkflowRecovery } from "../src/telegram.js";
+import { decisionCard, formatPatExpiryReminder, formatWorkflowAlert, formatWorkflowRecovery, buildTelegramEntities } from "../src/telegram.js";
 import { evaluateAutolandWatchdog, formatAutolandCheck } from "../src/index.js";
 import { toggleSummary } from "../src/toggles.js";
 import { renderBatchText } from "../src/batch.js";
@@ -65,4 +65,16 @@ test("a yellow batch shows its shared risk once and drops action prompts on expi
   const text = renderBatchText({ items }, "zh");
   assert.match(text, /^🟡 批量审批 · 2 个 PR 待批\n\n· app #1 检查权限\n· app #2 检查权限\n最坏情况：可能误拒绝\n下一步：/);
   assert.doesNotMatch(renderBatchText({ items, expired: true }, "zh"), /待批|下一步/);
+});
+
+test("buildTelegramEntities highlights card headers, field labels, and commit SHA pills in UTF-16 offsets", () => {
+  const sample = "🔴 RED · AgentOps #134\nfix(autoland): parse badges\n\n原因：基线已更新\n状态：已批准 · 94c66d8";
+  const entities = buildTelegramEntities(sample);
+  const slices = entities.map(e => [e.type, sample.slice(e.offset, e.offset + e.length)]);
+  assert.deepEqual(slices, [
+    ["bold", "🔴 RED · AgentOps #134"],
+    ["bold", "原因："],
+    ["bold", "状态："],
+    ["code", "94c66d8"],
+  ]);
 });

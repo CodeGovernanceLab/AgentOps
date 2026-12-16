@@ -80,6 +80,7 @@ def classify_red_urgency(
     return URGENCY_DAILY_DIGEST
 
 DEFAULT_TRUSTED_ACTIONS = (
+    "CodeGovernanceLab/*",
     "CodeGovernanceLab/PrGovernance",
     "actions/*",
     "github/*",
