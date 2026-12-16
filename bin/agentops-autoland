@@ -120,6 +120,7 @@ from gates.cross_vendor_review import (
     resolve_yellow_vendor_b_candidates,
     run_api_reviewer,
 )
+from gates.base_update import gate_base_update, only_base_outdated, update_behind_branch
 from gates.dependabot_guard import find_dependabot_rebase_rejection
 from gates.notification_tier import (
     CODEOWNERS_PATH_RE,
@@ -505,6 +506,7 @@ class Coordinator:
         self.gate_hashes = set(allow.get("merge_gate_sha256", []))
         self.canonical_gate = allow.get("canonical_gate")
         self.gh: dict[str, GitHub] = {}
+        self._state_bodies: dict[int, str] = {}
         # Owner-managed overrides: optional private-repo JSON (reviewed via PR) plus
         # optional emergency env secret override (highest precedence): {"owner/repo": {...}}
         self.overrides_repo = (cfg.get("AGENTOPS_POLICY_OVERRIDES_REPO") or "").strip()
@@ -725,6 +727,7 @@ class Coordinator:
         for c in reversed(all_comments):
             body = c.get("body") or ""
             if is_bot(c["user"], self.coordinator) and body.startswith(STATE_MARK):
+                self._state_bodies[c["id"]] = body
                 try:
                     return c["id"], json.loads(body[len(STATE_MARK):body.index(" -->")])
                 except ValueError:
@@ -736,7 +739,11 @@ class Coordinator:
         if st.get("ai_summary"):
             body += f"\nAI 评审：{st['ai_summary']}"
         if cid:
-            self.act(gh, "PATCH", f"/repos/{repo}/issues/comments/{cid}", {"body": body})
+            if self._state_bodies.get(cid) == body:
+                return
+            status, _ = self.act(gh, "PATCH", f"/repos/{repo}/issues/comments/{cid}", {"body": body})
+            if status < 300:
+                self._state_bodies[cid] = body
         else:
             self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": body})
 
@@ -1436,6 +1443,11 @@ class Coordinator:
                 )
             # Otherwise a major/grouped/modified update is ordinary work: AI review and green checks.
 
+        # Private repositories must also check the gate's reasons before updating.
+        if (not pol["_private_gate"] and not blockers
+                and only_base_outdated(pr, pol, statuses, dependabot=dependabot)):
+            ms = "behind"
+
         found = None
         if not advisory:
             found = self.findings(gh, repo, n, sha, comments=comments, **self.review_limit(gh, repo, n, sha, labels, statuses, pol, st=st, pr=pr))
@@ -1452,55 +1464,10 @@ class Coordinator:
                         f"waiting: advisory AI review window ({int(pol['ai_review_wait_minutes'])}m max; until {deadline})",
                     )
                 return "wait"
-        if ms == "behind" and not dependabot:
-            if not blockers:
-                if OWNER_OK in labels:
-                    if advisory or found == [] or (found is None and not pol.get("require_review", True)):
-                        prev_carry = st.get("owner_approved_carry") or {}
-                        already_tried = prev_carry.get("approved_sha") == sha
-                        if (
-                            not already_tried
-                            and self.can_carry_owner_approval(repo, pol, statuses)
-                            and self.is_owner_approved(gh, repo, n, sha, labels, statuses, st=st, pr=pr)
-                        ):
-                            if self._pr_touches_funds_path(gh, repo, n, pol, expected_count=pr.get("changed_files")):
-                                return self._skip_funds_update_branch(gh, repo, n, pr, cid, st, sha)
-                            patch_id = self.pr_patch_id(gh, repo, (pr.get("base") or {}).get("sha") or "", sha)
-                            if patch_id:
-                                status_code, _ = self.act(
-                                    gh, "PUT", f"/repos/{repo}/pulls/{n}/update-branch", {"expected_head_sha": sha}
-                                )
-                                if status_code < 300:
-                                    st["owner_approved_carry"] = {
-                                        "approved_sha": sha,
-                                        "base_ref": pr["base"]["ref"],
-                                        "base_sha": (pr.get("base") or {}).get("sha") or "",
-                                        "patch_id": patch_id,
-                                    }
-                                    self.save_state(
-                                        gh, repo, n, cid, st,
-                                        f"updated owner-approved branch `{sha[:7]}` with base (clean-merge carry-forward)",
-                                    )
-                                    return self.say(repo, n, "updated owner-approved branch with base")
-                        return self.escalate(
-                            gh, repo, n, labels, cid, st,
-                            "branch is behind base while owner-approved; update branch manually to avoid silently invalidating approval",
-                            context={"pr": pr, "runs": runs, "statuses": statuses, "found": found},
-                        )
-                    if found is None:
-                        return self.waiting(gh, repo, n, labels, cid, st, pol, "AI review evidence for this head")
-                elif NEEDS_HUMAN in labels:
-                    return self.say(repo, n, "needs human (behind base; skipped automatic branch update)")
-                else:
-                    ai_st = statuses.get("ai-review") or {}
-                    base_outdated = ai_st.get("state") == "failure" and "base-outdated" in (ai_st.get("description") or "")
-                    if advisory or found == [] or (found is None and (base_outdated or not pol.get("require_review", True))):
-                        if self._pr_touches_funds_path(gh, repo, n, pol, expected_count=pr.get("changed_files")):
-                            return self._skip_funds_update_branch(gh, repo, n, pr, cid, st, sha)
-                        self.act(gh, "PUT", f"/repos/{repo}/pulls/{n}/update-branch", {"expected_head_sha": sha})
-                        return self.say(repo, n, "updated branch with base")
-                    if found is None:
-                        return self.waiting(gh, repo, n, labels, cid, st, pol, "AI review evidence for this head")
+        if ms == "behind" and not dependabot and not blockers:
+            result = self._update_behind_branch(gh, repo, n, pr, labels, cid, st, pol, runs, statuses, found)
+            if result is not None:
+                return result
 
         if blockers:
             return self.needs_fix(gh, repo, n, pr, labels, cid, st, pol, blockers,
@@ -1539,6 +1506,10 @@ class Coordinator:
             gh, repo, n, pr, labels, cid, st, pol, statuses,
             runs=runs, found=found, comments=comments, dependabot_kind=dependabot_kind,
         )
+
+    def _update_behind_branch(self, gh, repo, n, pr, labels, cid, st, pol, runs, statuses, found):
+        return update_behind_branch(self, gh, repo, n, pr, labels, cid, st, pol, runs, statuses, found,
+                                    approved=OWNER_OK in labels, needs_human=NEEDS_HUMAN in labels)
 
     def agent_run(self, gh, repo, n, pr, labels, pol, label):
         """Run a verification workflow an agent asked for, only if the repository allows it."""
@@ -2008,6 +1979,17 @@ class Coordinator:
         return f"{ok} passed, {bad} failed"
 
     @staticmethod
+    def _decision_action(reason: str) -> str:
+        lower_reason = reason.lower()
+        if "update branch manually" in lower_reason:
+            return "Update the branch manually and verify the new head before approving."
+        if "must merge manually" in lower_reason:
+            return "Owner must merge manually (GitHub refused the Coordinator's merge with 403); rollback via single `git revert` of squash commit."
+        if any(k in lower_reason for k in ("no progress", "waiting too long", "already fails", "refused the merge")):
+            return "Review blockers below and push fix or comment guidance."
+        return "Add `owner-approved` to approve; Autoland then merges. Rollback via single `git revert` of squash commit."
+
+    @staticmethod
     def format_decision_card(owner_login: str, reason: str, blockers=(), context: dict | None = None) -> str:
         header = f"@{owner_login} needs a human: {reason}."
         if not context:
@@ -2037,13 +2019,6 @@ class Coordinator:
             ai_str = "exempt / pending"
         raw_tier = str(context.get("tier") or TIER_RED).strip().upper()
         tier = raw_tier if raw_tier in (TIER_RED, TIER_YELLOW) else TIER_RED
-        lower_reason = reason.lower()
-        if "must merge manually" in lower_reason:
-            action_str = "Owner must merge manually (GitHub refused the Coordinator's merge with 403); rollback via single `git revert` of squash commit."
-        elif any(k in lower_reason for k in ("no progress", "waiting too long", "already fails", "refused the merge")):
-            action_str = "Review blockers below and push fix or comment guidance."
-        else:
-            action_str = "Add `owner-approved` to approve; Autoland then merges. Rollback via single `git revert` of squash commit."
         indep_brief = str(context.get("independent_brief") or "").strip()
         summary_str = Coordinator.extract_pr_decision_summary(pr_obj.get("body") or "")
         sens_files = [str(f) for f in (context.get("sensitive_files") or []) if f]
@@ -2058,7 +2033,7 @@ class Coordinator:
             f"- **Diff scope**: {scope_str}",
             f"- **CI checks**: {ci_str}",
             f"- **AI review**: {ai_str}",
-            f"- **Action / rollback**: {action_str}",
+            f"- **Action / rollback**: {Coordinator._decision_action(reason)}",
         ]
         if blockers:
             lines.append("")
@@ -2959,6 +2934,9 @@ class Coordinator:
             except ValueError:
                 return self.waiting(gh, repo, n, labels, cid, st, pol, "merge gate output unreadable")
             reasons = verdict.get("reasons") or []
+            result = gate_base_update(self, gh, repo, n, pr, labels, cid, st, pol, reasons, context, DEPENDABOT)
+            if result is not None:
+                return result
             if verdict.get("verdict") == "pass":
                 if self.dry:
                     return self.say(repo, n, "would merge through gate")

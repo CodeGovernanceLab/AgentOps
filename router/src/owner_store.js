@@ -1,3 +1,5 @@
+import { prHeading } from "./pr_state.js";
+
 // All transitions run on BatchStoreCore's serialized queue. One slot per PR and
 // action, shared by immediate, daily and state-driven decisions.
 function slot(item) {
@@ -109,7 +111,7 @@ export async function invalidateOwnerCards(storage, change, cards) {
     await storage.delete(key);
     await storage.delete(pointer(card.id));
     if (card.stage !== "used" && card.kind !== "decision" && card.messageId) {
-      cards.push({ chat_id: card.chat, message_id: card.messageId, text: card.repo + "#" + card.pr + "\n" + card.head.slice(0, 7) });
+      cards.push({ chat_id: card.chat, message_id: card.messageId, text: prHeading(card), head: card.head });
     }
   }
 }

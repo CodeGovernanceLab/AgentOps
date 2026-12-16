@@ -18,6 +18,14 @@ function unchangedPr(pr, card, approved) {
 
 async function update(api, card, zh) {
   const res = await api.call("PUT", "pulls/" + card.pr + "/update-branch", { expected_head_sha: card.head });
+  const denied = /permission to update head repository/i;
+  const permissionError = denied.test(res.data?.message) || res.data?.errors?.some?.(e => denied.test(e?.message));
+  if (res.status === 403 || (res.status === 422 && permissionError)) {
+    return {
+      updateOnGitHub: true,
+      text: zh ? "❌ 无权自动更新，请在 GitHub 点 Update branch" : "❌ Cannot update automatically. Use Update branch on GitHub.",
+    };
+  }
   if (!res.ok) return { text: refusal(res) };
   return { ok: true, text: zh ? "🔄 已请求更新，等待重新检查" : "🔄 Update requested. Waiting for checks." };
 }
@@ -79,7 +87,9 @@ async function renew(api, card, zh) {
 export async function executeOwnerAction(env, card, fetchImpl, zh) {
   const api = ownerApi(env, card.repo, fetchImpl);
   const live = api && await inspectOwnerPr(env, api, card);
-  if (!sameSnapshot(card, live) || !unchangedPr(await api.get("pulls/" + card.pr), card, true)) {
+  // A failed file lookup must block the callback without changing delivery deduplication.
+  if (!sameSnapshot(card, live) || card.changesWorkflow || live.changesWorkflow ||
+    !unchangedPr(await api.get("pulls/" + card.pr), card, true)) {
     return { text: zh ? "⚠️ PR、检查或批准已变，已停止" : "⚠️ PR, checks or approval changed. Stopped." };
   }
   if (card.kind === "update") return update(api, card, zh);

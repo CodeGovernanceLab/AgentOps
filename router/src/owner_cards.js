@@ -1,10 +1,12 @@
 import { batchStoreClient } from "./batch_store.js";
 import { executeOwnerAction } from "./owner_actions.js";
 import { callbackMac } from "./signature.js";
-import { clip, constantTimeEqual, resolveLocale, tgApi } from "./telegram_api.js";
+import { prHeading } from "./pr_state.js";
+import { constantTimeEqual, resolveLocale, tgApi } from "./telegram_api.js";
 
 const COPY = {
   zh: {
+    workflow: "改了 workflow 文件，需在 GitHub 点 Update branch", updateOnGitHub: "在 GitHub 更新分支",
     update: "基线已更新，需同步分支", review: "仓库规则要求审核", manual: "需手动合并", policy: "新增治理策略，需手动合并",
     renew: "提交已变，旧批准已失效", confirm: "5 分钟内确认审核并 squash 合并",
     replace: "5 分钟内确认移除旧标签并重新批准", deploy: "⚠️ 可能触发部署",
@@ -12,6 +14,7 @@ const COPY = {
     error: "⚠️ 无法确认 GitHub 结果，已停止", stale: "卡片已失效或已处理",
   },
   en: {
+    workflow: "Changes workflow files. Use Update branch on GitHub.", updateOnGitHub: "Update on GitHub",
     update: "Base outdated. Update branch.", review: "Repository rules require review", manual: "Manual merge needed",
     policy: "New governance policy. Manual merge needed.", renew: "Head changed. Previous approval expired.",
     confirm: "Confirm review and squash merge within 5 min",
@@ -22,12 +25,10 @@ const COPY = {
 };
 
 function text(card, t, result) {
-  const ref = card.repo + "#" + card.pr + " · " + card.head.slice(0, 8);
-  const title = clip(String(card.title || "").replace(/\s+/g, " ").trim(), 65);
-  let action = t[card.kind];
+  let action = card.changesWorkflow ? t.workflow : t[card.kind];
   if (card.stage === "confirm") action = card.kind === "renew" ? t.replace : t.confirm;
-  const risk = card.deploy ? t.deploy : "";
-  return [ref, title, risk, result || action].filter(Boolean).join("\n");
+  const risk = card.deploy && !result ? t.deploy + "\n" : "";
+  return prHeading(card) + "\n\n" + risk + (result || action) + " · " + card.head.slice(0, 8);
 }
 
 async function signed(secret, op, { id, ver }) {
@@ -42,11 +43,18 @@ async function verify(secret, token) {
   return constantTimeEqual(token, await signed(secret, args.op, args)) ? args : null;
 }
 
+function githubUpdateButton(card, t) {
+  return { text: t.updateOnGitHub, url: `https://github.com/${card.repo}/pull/${card.pr}` };
+}
+
 async function keyboard(card, t, secret) {
   const btn = async (op, label = op) => ({ text: t[label], callback_data: await signed(secret, op, card) });
   if (card.stage === "confirm") return { inline_keyboard: [[await btn("A"), await btn("x")]] };
+  const link = githubUpdateButton(card, t);
+  const diff = { text: t.diff, url: link.url + "/files" };
+  if (card.changesWorkflow) return { inline_keyboard: [[link, diff]] };
   const action = card.kind === "update" ? await btn("u") : await btn("a", card.kind === "renew" ? "r" : "m");
-  return { inline_keyboard: [[action, { text: t.diff, url: `https://github.com/${card.repo}/pull/${card.pr}/files` }]] };
+  return { inline_keyboard: [[action, diff]] };
 }
 
 export async function reserveDelivery(env, item) {
@@ -101,7 +109,8 @@ async function applyCallback(ctx, record, t, store) {
   if (!result.ok) {
     await store.call("owner", { op: "release", id: record.id, ver: record.ver, reviewed: result.reviewed });
   }
-  await edit(text(record, t, result.text), { inline_keyboard: [] });
+  const buttons = result.updateOnGitHub ? [[githubUpdateButton(record, t)]] : [];
+  await edit(text(record, t, result.text), { inline_keyboard: buttons });
   await answer(result.text);
 }
 

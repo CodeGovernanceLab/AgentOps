@@ -112,10 +112,13 @@ in Telegram without opening GitHub:
      - Minimum permissions for **PR approvals** (`Approve & Merge`, `Hold`, `Close PR`):
        `Pull requests: Read and write`, `Issues: Read and write`, `Metadata: Read-only`.
      - Owner cards also read checks, commit statuses, repository contents and branch
-       rules. Use read access for these lookups. Updating a branch and submitting a
-       review use pull request write access. The [squash merge endpoint](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
-       additionally requires `Contents: write` on the target repository. GitHub can
-       still refuse a workflow change or enforce further branch rules.
+       rules. Read access suffices for these lookups. Submitting a review uses
+       pull request write access. **Update branch** and the
+       [squash merge endpoint](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
+       also require `Contents: Read and write`. We intentionally omit `Workflows`
+       write access. For PRs that change `.github/workflows/` or whose file list
+       is unavailable, the card links to the PR on GitHub instead of offering
+       the automatic update button.
      - Additional minimum permissions for **GitHub Environment deploy approvals**
        (`POST /repos/{owner}/{repo}/actions/runs/{run_id}/pending_deployments`):
        `Actions: Read-only`, `Deployments: Read and write`.
@@ -128,9 +131,13 @@ in Telegram without opening GitHub:
      runs deterministic rule re-audit plus `AGENTOPS_BRIEF_*` under `QuantAIService`'s
      `union_of_blockers_no_majority_override` contract.
 4. **Telegram card tiers**:
-   - Every Owner Decision Card carries its tier (`🔴 [RED]` or `🟡 [YELLOW]`); missing or
+   - Every Owner Decision Card carries its tier (`🔴 RED` or `🟡 YELLOW`). Missing or
      unrecognized tiers default to `RED`. `GREEN` cards are never sent (weekly report only).
-   - PR cards use three lines for the change, the worst case and the requested action.
+   - Single PR cards start with the short repository name, PR number and title.
+     Decision cards put the change, worst case and action on separate lines. Links
+     retain the full repository path. Status edits keep the header and title and
+     show the localized status with a short SHA. A PR already known to be merged
+     or closed gets no new card.
      The store tracks Telegram message IDs. PR webhooks update single cards and batch
      entries when the head changes or a PR is held, marked approved, merged, closed,
      reopened or converted to draft. The first tap and confirmation both check live state.
@@ -209,9 +216,10 @@ using the configured Coordinator App ID and matching bot slug.
   the base has advanced and an old approval is stale, the workflow's
   `risk-gate` may also be waiting for renewed approval. A cancelled optional
   governance job can then be evaluated through its workflow status. This
-  exception applies only to branch updates. One tap rechecks the tip, PR,
-  checks and Owner evidence and submits `expected_head_sha`. Autoland
-  retains responsibility for same-diff carry.
+  exception applies only to branch updates. The automatic update button
+  rechecks the tip, PR, changed files, checks and Owner evidence and submits
+  `expected_head_sha`. If GitHub denies permission, the card links to the PR
+  for a manual update. Autoland retains responsibility for same-diff carry.
 - **Renew approval** is a separate two-step action for a stale Owner label.
   The confirmation explicitly replaces the previous label event. The router
   rechecks the head and hold between removal and reapplication. If interrupted

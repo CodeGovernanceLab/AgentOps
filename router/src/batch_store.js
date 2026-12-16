@@ -8,6 +8,7 @@
 
 import { queueAdvisory, wakeAdvisory } from "./advisory.js";
 import { flushToggles, queueToggle, toggleSummary } from "./toggles.js";
+import { prHeading } from "./pr_state.js";
 import { tgApi } from "./telegram_api.js";
 import { ownerTransition, invalidateOwnerCards } from "./owner_store.js";
 import { handleDeployment } from "./deploy_store.js";
@@ -81,7 +82,7 @@ export class BatchStoreCore {
     if (pool && affected(pool) && !pool.skip) await this.storage.delete(POOL_PREFIX + key);
     const cards = (await this.storage.get("card:" + key) || []).filter(affected);
     if (pool?.single_msg && affected(pool) && !cards.some(c => c.message_id === pool.single_msg)) {
-      cards.push({ chat_id: pool.single_chat, message_id: pool.single_msg, text: key + "\n" + pool.summary });
+      cards.push({ chat_id: pool.single_chat, message_id: pool.single_msg, text: pool.heading || prHeading(pool), head: pool.head });
     }
     await invalidateOwnerCards(this.storage, change, cards);
     const batches = [];

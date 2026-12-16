@@ -40,6 +40,7 @@ function tap(w, button) {
 for (const n of [322, 1107]) {
   test("outdated approval uses the current branch tip for " + n, async t => {
     const w = replay(t, n);
+    w.data.files = [{ filename: "src/app.js" }];
     assert.equal(w.data.compare.behind_by, 0);
     await w.label();
     assert.equal(w.liveComparisons, 1);
@@ -54,8 +55,42 @@ for (const n of [322, 1107]) {
   });
 }
 
+for (const [name, files, locale, action, link, diff] of [
+  ["workflow change", [{ filename: "README.md" }, { filename: ".github/workflows/x.yml" }], "zh",
+    "改了 workflow 文件，需在 GitHub 点 Update branch", "在 GitHub 更新分支", "查看差异"],
+  ["unavailable file list", null, "en",
+    "Changes workflow files. Use Update branch on GitHub.", "Update on GitHub", "View diff"],
+]) {
+  test("update links to GitHub for " + name, async t => {
+    const w = replay(t, 1107);
+    w.env.TELEGRAM_LOCALE = locale;
+    w.data.files = files;
+    await w.label();
+    assert.equal(w.telegram.length, 1);
+    const msg = w.telegram[0];
+    const url = `https://github.com/${w.repo}/pull/1107`;
+    assert.equal(msg.text.split("\n").at(-1), action + " · " + w.data.pull.head.sha.slice(0, 8));
+    assert.deepEqual(msg.reply_markup.inline_keyboard.flat(), [{ text: link, url }, { text: diff, url: url + "/files" }]);
+    assert.deepEqual(w.writes, []);
+  });
+}
+
+test("a changed workflow flag suppresses duplicate delivery and stops the original callback", async t => {
+  const w = replay(t, 322);
+  w.data.files = [];
+  await w.label();
+  const button = oneCard(w, "🔄 更新分支");
+  w.data.files = [{ filename: ".github/workflows/x.yml" }];
+  await w.label();
+  oneCard(w, "🔄 更新分支");
+  await tap(w, button);
+  assert.deepEqual(w.writes, []);
+  assert.match(w.telegram.find(m => m.method === "editMessageText").text, /已停止/);
+});
+
 test("a second base advance invalidates the original update button", async t => {
   const w = replay(t, 322);
+  w.data.files = [];
   await w.label();
   const button = oneCard(w, "🔄 更新分支");
   w.data.branch.commit.sha = "f".repeat(40);
