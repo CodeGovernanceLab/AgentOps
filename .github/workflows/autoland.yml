@@ -20,6 +20,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 concurrency:
   group: autoland-${{ github.event.client_payload.repo || inputs.repo || 'reconcile' }}-${{ github.event.client_payload.ref || inputs.ref || 'all' }}
@@ -49,6 +50,7 @@ jobs:
       AGENTOPS_REVIEWER_LOGINS: ${{ vars.AGENTOPS_REVIEWER_LOGINS }}
       AGENTOPS_REVIEWER_VENDORS: ${{ vars.AGENTOPS_REVIEWER_VENDORS }}
       AGENTOPS_TELEGRAM_LOCALE: ${{ vars.AGENTOPS_TELEGRAM_LOCALE || 'en' }}
+      AI_GATEWAY_URL: ${{ vars.AI_GATEWAY_URL }}
       AGENTOPS_BRIEF_API_URL: ${{ vars.AGENTOPS_BRIEF_API_URL }}
       AGENTOPS_BRIEF_MODEL: ${{ vars.AGENTOPS_BRIEF_MODEL }}
       # Existing OpenCode repo variables (rotated by refresh-builder-model.yml).
@@ -88,6 +90,10 @@ jobs:
               fi
             } > "$dir/config" )
           echo "AGENTOPS_CONFIG=$dir/config" >> "$GITHUB_ENV"
+      - name: Mint central AI gateway token
+        if: ${{ vars.AI_GATEWAY_URL != '' }}
+        continue-on-error: true
+        uses: CodeGovernanceLab/AiTaskService/.github/actions/gateway-token@8165c08952716a0ba706c45841bcb88951e52108
       - name: Evaluate and land
         env:
           TARGET_REPO: ${{ github.event.client_payload.repo || inputs.repo }}
