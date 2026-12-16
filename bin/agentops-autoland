@@ -467,6 +467,8 @@ class Coordinator:
         self.notify_fn = notify_fn
         self.yellow_review_fn = yellow_review_fn
         self.yellow_usage_fn = yellow_usage_fn
+        self.ai_gateway_url = (cfg.get("AI_GATEWAY_URL") or "").strip().rstrip("/")
+        self.ai_gateway_token = (cfg.get("AI_GATEWAY_TOKEN") or "").strip()
         self.brief_api_url = (cfg.get("AGENTOPS_BRIEF_API_URL") or "").strip()
         self.brief_api_key = (cfg.get("AGENTOPS_BRIEF_API_KEY") or "").strip()
         self.brief_model = (cfg.get("AGENTOPS_BRIEF_MODEL") or "deepseek-flash").strip()
@@ -1885,7 +1887,8 @@ class Coordinator:
         """Ask an independent read-only model to write the plain-language pre-audit brief (fail-open)."""
         if self.dry:
             return ""
-        if self.brief_fn is None and (not self.brief_api_url or not self.brief_api_key):
+        has_gateway = bool(self.ai_gateway_url and self.ai_gateway_token)
+        if self.brief_fn is None and not has_gateway and (not self.brief_api_url or not self.brief_api_key):
             return ""
         if not pr_files:
             return ""
@@ -1929,6 +1932,29 @@ class Coordinator:
         try:
             if self.brief_fn is not None:
                 raw_text = str(self.brief_fn(sys_prompt, user_prompt) or "").strip()
+            elif has_gateway:
+                endpoint = f"{self.ai_gateway_url}/v1/chat/completions"
+                parsed = urllib.parse.urlparse(endpoint)
+                if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                    return ""
+                body = {
+                    "scenario": "review",
+                    "stream": False,
+                    "temperature": 0.1,
+                    "max_tokens": 300,
+                    "messages": [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}],
+                }
+                req = urllib.request.Request(
+                    endpoint,
+                    data=json.dumps(body).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.ai_gateway_token}", "User-Agent": "agentops-autoland"},
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    if resp.status < 200 or resp.status >= 300:
+                        return ""
+                    data = json.loads(resp.read().decode("utf-8", "replace"))
+                raw_text = str((((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or "").strip()
             else:
                 parsed = urllib.parse.urlparse(self.brief_api_url)
                 if parsed.scheme not in ("http", "https") or not parsed.netloc:

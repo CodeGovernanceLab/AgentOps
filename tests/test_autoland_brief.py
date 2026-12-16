@@ -73,6 +73,29 @@ class IndependentBriefPayloadTests(unittest.TestCase):
         self.assertIn("CodeGovernanceLab", captured[0]["messages"][0]["content"])
         self.assertIn("AiTaskService", captured[0]["messages"][0]["content"])
 
+    def test_prefers_central_ai_gateway_with_review_scenario(self):
+        captured: list[tuple[str, str, dict]] = []
+
+        def fake_urlopen(req, timeout=15):
+            captured.append((req.full_url, req.get_header("Authorization"), json.loads(req.data.decode("utf-8"))))
+            return _FakeResp("Gateway brief; low risk")
+
+        coord = al.Coordinator({
+            "AGENTOPS_OWNERS": "acme",
+            "AI_GATEWAY_URL": "https://gateway.example.invalid/",
+            "AI_GATEWAY_TOKEN": "jwt-gateway-token",
+            "AGENTOPS_BRIEF_API_URL": "https://api.deepseek.com/v1/chat/completions",
+            "AGENTOPS_BRIEF_API_KEY": "legacy-key",
+        })
+        with mock.patch.object(al.urllib.request, "urlopen", side_effect=fake_urlopen):
+            out = coord.generate_independent_brief("acme/app", 9, "owner path", [{"filename": "a.py", "patch": "+x"}])
+        self.assertEqual(out, "Gateway brief; low risk")
+        self.assertEqual(captured[0][0], "https://gateway.example.invalid/v1/chat/completions")
+        self.assertEqual(captured[0][1], "Bearer jwt-gateway-token")
+        self.assertEqual(captured[0][2]["scenario"], "review")
+        self.assertIs(captured[0][2]["stream"], False)
+        self.assertNotIn("model", captured[0][2])
+
 
 if __name__ == "__main__":
     unittest.main()
