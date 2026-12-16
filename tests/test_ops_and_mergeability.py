@@ -84,8 +84,10 @@ class OpsAndMergeabilityTests(unittest.TestCase):
         self.assertIn("disable heartbeat.yml", res[0])
         self.assertIn(("PUT", f"/repos/{REPO}/actions/workflows/heartbeat.yml/disable", None), ci_writes)
         self.assertEqual(len(alerts), 1)
-        self.assertIn("heartbeat.yml", alerts[0])
-        self.assertIn(REPO, alerts[0])
+        self.assertEqual(alerts[0].splitlines(), [
+            "⚠️ 工作流已停用 · app", "", "工作流：heartbeat.yml",
+            "申请人：cgl-agent-builder（机器人） (#42)", f"https://github.com/{REPO}/issues/42",
+        ])
 
         # Enable and run must NOT trigger disable alert.
         _, _, alerts_enable = run_ops("agentops:enable", "heartbeat.yml")

@@ -5,7 +5,7 @@ import {
   normalizeWorkflowFile,
 } from "./alert_registries.js";
 import { gh, installationTokenForRepo } from "./github.js";
-import { formatWorkflowAlert, formatWorkflowRecovery } from "./telegram.js";
+import { displayLine, formatWorkflowAlert, formatWorkflowRecovery, resolveLocale, workflowFailure } from "./telegram.js";
 
 export const ALERT_WORKFLOW_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure"]);
 const IGNORED_ALERT_WORKFLOW_EVENTS = new Set([
@@ -277,4 +277,48 @@ export async function resolveWorkflowRunAlert(
   if (decision.action === "alert") return formatWorkflowAlert(repo, run, locale, decision);
   if (decision.action === "recover") return formatWorkflowRecovery(repo, run, locale, decision);
   return null;
+}
+
+export function formatWatchdogAlert(repo, locale, info) {
+  const zh = resolveLocale(locale || "zh") === "zh";
+  const { stale, nowMs, lastSuccessMs, lastSuccessAt, maxStaleMinutes, lookbackMinutes, actionableFailures } = info;
+  const name = (repo || "AgentOps").split("/").pop();
+  const lines = [zh ? `⚠️ 自动合并异常 · ${name}` : `⚠️ Autoland alert · ${name}`, ""];
+  if (stale) {
+    const age = Math.floor((nowMs - lastSuccessMs) / 60_000);
+    const delay = lastSuccessMs === null ? (zh ? "近期无成功记录" : "No recent success")
+      : (zh ? `已 ${age} 分钟无成功运行` : `No success for ${age} min`);
+    lines.push(zh ? `状态：${delay}（阈值 ${maxStaleMinutes} 分钟）` : `Status: ${delay} (limit ${maxStaleMinutes} min)`);
+    if (lastSuccessAt) lines.push((zh ? "上次成功：" : "Last success: ") + lastSuccessAt);
+  }
+  const n = actionableFailures.length;
+  if (n) {
+    lines.push(zh ? `次数：近 ${lookbackMinutes} 分钟异常 ${n} 次` : `Failures in ${lookbackMinutes} min: ${n}`);
+    for (const f of actionableFailures.slice(0, 8)) {
+      const task = f.title === "autoland-reconcile" ? (zh ? "定时补查" : "Reconciliation") : displayLine(f.title, 44);
+      lines.push(`· ${task} ${workflowFailure(f.conclusion, zh)} · ${f.at}`);
+    }
+    if (n > 8) lines.push(zh ? `另 ${n - 8} 个` : `+${n - 8} more`);
+  }
+  lines.push(zh ? "下一步：查看自动合并日志" : "Next step: Check Autoland logs");
+  const link = actionableFailures.find(f => f.url)?.url;
+  if (link) lines.push(link);
+  return lines.join("\n");
+}
+
+export function formatAutolandCheck(env, kind, failures, error) {
+  const zh = resolveLocale(env.TELEGRAM_LOCALE || "zh") === "zh";
+  const repo = (env.DISPATCH_REPO || "AgentOps").split("/").pop();
+  const subject = zh
+    ? { Autoland: "自动合并", Health: "健康检查调度", Watchdog: "运行监控", Reconcile: "定时补查调度" }[kind]
+    : { Autoland: "Autoland", Health: "Health dispatch", Watchdog: "Watchdog", Reconcile: "Reconciliation" }[kind];
+  if (!failures) return zh ? `✅ ${subject}已恢复 · ${repo}` : `✅ ${subject} recovered · ${repo}`;
+  const status = String(error).match(/: (\d{3})$/);
+  const reason = status ? "GitHub HTTP " + status[1] : displayLine(error, 64);
+  return [
+    zh ? `❌ ${subject}失败 · ${repo}` : `❌ ${subject} failed · ${repo}`, "",
+    zh ? `次数：连续失败 ${failures} 次` : `Consecutive failures: ${failures}`,
+    (zh ? "原因：" : "Reason: ") + reason,
+    zh ? "下一步：检查自动合并调度日志" : "Next step: Check Autoland scheduler logs",
+  ].join("\n");
 }

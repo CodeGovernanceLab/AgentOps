@@ -1,11 +1,11 @@
 import { sameSnapshot } from "./owner_store.js";
 import { eligible, inspectOwnerPr, mergeAllowed, ownerApi } from "./owner_evidence.js";
-import { clip } from "./telegram_api.js";
+import { displayLine } from "./telegram_api.js";
 
-function refusal(res) {
+function refusal(res, prefix = "❌ ") {
   const detail = res.data?.errors?.find?.(e => e?.message)?.message;
   const message = detail || res.data?.message || "GitHub HTTP " + res.status;
-  return "❌ " + clip(String(message).replace(/[\r\n]+/g, " "), 155);
+  return prefix + (displayLine(message) || "GitHub HTTP " + res.status);
 }
 
 function unchangedPr(pr, card, approved) {
@@ -23,7 +23,7 @@ async function update(api, card, zh) {
   if (res.status === 403 || (res.status === 422 && permissionError)) {
     return {
       updateOnGitHub: true,
-      text: zh ? "❌ 无权自动更新，请在 GitHub 点 Update branch" : "❌ Cannot update automatically. Use Update branch on GitHub.",
+      text: zh ? "❌ 无权自动更新\n下一步：在 GitHub 点 Update branch" : "❌ Cannot update automatically\nNext step: Use Update branch on GitHub",
     };
   }
   if (!res.ok) return { text: refusal(res) };
@@ -38,7 +38,8 @@ function validReview(env, data, head) {
 
 function mergeStopped(pr, zh) {
   const state = /^[a-z_]{1,32}$/.test(pr.mergeable_state || "") ? pr.mergeable_state : "unknown";
-  return { text: (zh ? "⚠️ 已审核，未合并 · " : "⚠️ Reviewed. Merge stopped · ") + state };
+  const reasons = { blocked: "合并受阻", behind: "分支落后", dirty: "存在冲突", unknown: "状态未知" };
+  return { text: zh ? "⚠️ 已审核，未合并\n原因：" + (reasons[state] || state) : "⚠️ Reviewed. Merge stopped\nReason: " + state };
 }
 
 async function mergeAfterReview(env, api, card, zh) {
@@ -53,7 +54,9 @@ async function mergeAfterReview(env, api, card, zh) {
   if (!mergeAllowed(latest)) return mergeStopped(latest, zh);
   if (!unchangedPr(latest, card, true)) return changed;
   const res = await api.call("PUT", path + "/merge", { merge_method: "squash", sha: card.head });
-  if (!res.ok || res.data?.merged !== true) return { text: (zh ? "已审核 · " : "Reviewed · ") + refusal(res) };
+  if (!res.ok || res.data?.merged !== true) {
+    return { text: refusal(res, zh ? "❌ 已审核，合并失败\n原因：" : "❌ Reviewed, merge failed\nReason: ") };
+  }
   return { ok: true, text: zh ? "✅ 已审核并合并" : "✅ Reviewed and merged" };
 }
 

@@ -1,8 +1,8 @@
 import { batchStoreClient, MAX_BATCH_ITEMS } from "./batch_store.js";
-import { batchItem, buildBatchKeyboard, dailyBatch, renderBatchText, validateReadyPr } from "./batch.js";
+import { batchItem, dailyBatch, updatePrCards, validateReadyPr } from "./batch.js";
 import { buildInitialKeyboard, decisionCard, resolveLocale, resolveOwnerPat, tgApi } from "./telegram.js";
 import { verifySignature } from "./signature.js";
-import { prChange, withStatus } from "./pr_state.js";
+import { prChange } from "./pr_state.js";
 import { inspectOwnerPr, ownerApi } from "./owner_evidence.js";
 import { publishOwnerCard, reserveDecision, sendReserved } from "./owner_cards.js";
 import { toggleReceipt, toggleSummary } from "./toggles.js";
@@ -23,11 +23,11 @@ export async function remember(env, card, id) {
 
 export async function updateNotifications(event, payload, env, fetchImpl = fetch) {
   if (!allowed(env, payload.repository?.full_name) || !env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return;
-  const store = batchStoreClient(env);
   const locale = resolveLocale(env.TELEGRAM_LOCALE);
   if (event === "issue_comment") {
     const receipt = toggleReceipt(payload, env);
     if (!receipt) return;
+    const store = batchStoreClient(env);
     if (store) {
       try { return await store.call("ops", { receipt }); }
       catch { console.warn("toggle queue unavailable"); }
@@ -37,28 +37,7 @@ export async function updateNotifications(event, payload, env, fetchImpl = fetch
     });
   }
   const change = event === "pull_request" && prChange(payload, locale);
-  if (!store || !change) return;
-  return updatePrCards(env, store, change, locale, fetchImpl);
-}
-
-async function updatePrCards(env, store, change, locale, fetchImpl) {
-  const nowSec = Math.floor(Date.now() / 1000);
-  const { cards, batches } = await store.call("pr_change", { ...change, nowSec });
-  const edit = async (msg, text, reply_markup = { inline_keyboard: [] }) => {
-    if (String(msg.chat_id) !== String(env.TELEGRAM_CHAT_ID)) return;
-    await tgApi(fetchImpl, env.TELEGRAM_BOT_TOKEN, "editMessageText", {
-      chat_id: msg.chat_id, message_id: msg.message_id, text, reply_markup, disable_web_page_preview: true,
-    }).catch(() => console.warn("PR card edit failed"));
-  };
-  for (const card of cards) {
-    const head = change.action === "synchronize" ? undefined : change.head || card.head;
-    await edit(card, withStatus(card.text, change.status, head));
-  }
-  for (const b of batches) {
-    const kb = !b.used && !b.expired && env.TELEGRAM_WEBHOOK_SECRET
-      ? await buildBatchKeyboard(b, env.TELEGRAM_WEBHOOK_SECRET, locale, nowSec) : undefined;
-    await edit(b, renderBatchText(b, locale), kb);
-  }
+  if (change) return updatePrCards(env, change, locale, fetchImpl);
 }
 
 async function inspectDaily(env, item, locale, fetchImpl) {
@@ -76,7 +55,7 @@ async function inspectDaily(env, item, locale, fetchImpl) {
     meta: { repo, pr, head_sha, deploy }, tier, repo, pr, title, reason, locale,
     url: "https://github.com/" + repo + "/pull/" + pr, canApprove: true, isPr: true, interactive: true,
   });
-  const delivery = await reserveDecision(env, card.meta);
+  const delivery = await reserveDecision(env, card.meta, card.heading, fetchImpl);
   if (!delivery) return { skip: true };
   return { card: { ...card, required, daily: true }, single: deploy, delivery };
 }

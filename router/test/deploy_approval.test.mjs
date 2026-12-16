@@ -109,9 +109,11 @@ test("deployment lookup returns a compact localized card with a clickable run li
   assert.equal(card.envId, ENV_ID);
   assert.equal(card.text, [
     "🚀 部署待批 · QuantRuntimeSettings",
-    "控制台部署 · 768b6be",
-    "含 2 个 PR：#1437 #1430",
-    "🔗 运行链接",
+    "控制台部署", "",
+    "关联：2 个 PR",
+    "· QuantRuntimeSettings #1437",
+    "· QuantRuntimeSettings #1430",
+    "运行链接",
   ].join("\n"));
   assert.equal(card.entities[0].url, `https://github.com/${REPO}/actions/runs/${RUN_ID}`);
   assert.equal(card.text.slice(card.entities[0].offset), "运行链接");

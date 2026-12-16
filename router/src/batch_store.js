@@ -47,7 +47,7 @@ export class BatchStoreCore {
       case "pr_change": return this.run(() => this.prChange(a));
       case "pool_add": return this.run(() => this.poolAdd(a.item, a.nowSec));
       case "pool_set_msg": return this.run(() => this.poolSetMsg(a.key, a.head, a.messageId, a.chatId));
-      case "pool_remove": return this.run(() => this.poolRemove(a.keys));
+      case "pool_remove": return this.run(() => this.poolRemove(a.keys, a.heads));
       case "pool_mark_skipped": return this.run(() => this.poolMarkSkipped(a.key, a.head, a.item));
       case "deploy_revoke": return this.run(() => this.deployRevoke(a.key, a.nowSec));
       default: return this.callBatch(op, a);
@@ -76,19 +76,29 @@ export class BatchStoreCore {
 
   async prChange(change) {
     const { key, head, status, action, nowSec } = change;
-    const affected = it => it.key === key && (action === "synchronize" ? it.head !== head :
+    // The callback and its webhook describe the same transition, even when the
+    // callback has more specific wording. Keep tracking later changes (e.g. merge).
+    const lastChange = [action, change.label, head].join(":");
+    const affected = it => it.key === key && it.lastChange !== lastChange && (action === "synchronize" ? it.head !== head :
       !head || !it.head || it.head === head || ["closed", "reopened"].includes(action));
+    const remembered = await this.storage.get("card:" + key) || [];
+    const cards = remembered.filter(affected);
+    if (cards.length) {
+      await this.storage.put("card:" + key, remembered.map(c => affected(c) ? { ...c, lastChange } : c));
+    }
     const pool = await this.storage.get(POOL_PREFIX + key);
-    if (pool && affected(pool) && !pool.skip) await this.storage.delete(POOL_PREFIX + key);
-    const cards = (await this.storage.get("card:" + key) || []).filter(affected);
-    if (pool?.single_msg && affected(pool) && !cards.some(c => c.message_id === pool.single_msg)) {
-      cards.push({ chat_id: pool.single_chat, message_id: pool.single_msg, text: pool.heading || prHeading(pool), head: pool.head });
+    if (pool && affected(pool)) {
+      if (pool.skip) await this.storage.put(POOL_PREFIX + key, { ...pool, lastChange });
+      else await this.storage.delete(POOL_PREFIX + key);
+      if (pool.single_msg) {
+        cards.push({ chat_id: pool.single_chat, message_id: pool.single_msg, text: pool.heading || prHeading(pool), head: pool.head });
+      }
     }
     await invalidateOwnerCards(this.storage, change, cards);
     const batches = [];
     for (const [k, b] of await this.storage.list({ prefix: BATCH_PREFIX })) {
-      if (!b.items.some(affected)) continue;
-      const items = b.items.map(i => affected(i) ? { ...i, skipped: true, status } : i);
+      if (b.used || !b.items.some(affected)) continue;
+      const items = b.items.map(i => affected(i) ? { ...i, skipped: true, status, lastChange } : i);
       const next = { ...b, items, ver: b.ver + 1 };
       await this.storage.put(k, next);
       if (b.message_id) batches.push({ ...next, expired: nowSec > next.exp });
@@ -132,8 +142,11 @@ export class BatchStoreCore {
     return { ok: true };
   }
 
-  async poolRemove(keys) {
-    for (const k of Array.isArray(keys) ? keys : []) await this.storage.delete(POOL_PREFIX + k);
+  async poolRemove(keys, heads) {
+    for (const [index, key] of (keys || []).entries()) {
+      if (heads && (await this.storage.get(POOL_PREFIX + key))?.head !== heads[index]) continue;
+      await this.storage.delete(POOL_PREFIX + key);
+    }
     return { ok: true };
   }
 

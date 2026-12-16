@@ -37,7 +37,9 @@ test("ten disables, one enable and a redelivery share one durable ten-minute win
   assert.equal(alarm, 600000);
   await flushToggles(storage, 600001, send);
   assert.equal(sent.length, 1);
-  assert.match(sent[0], /Disabled 10 .*Enabled 1 .*per Owner decision/);
+  assert.match(sent[0], /Disabled: 10\nEnabled: 1\n· app #1\n/);
+  assert.equal(sent[0].match(/^· /gm).length, 8);
+  assert.match(sent[0], /\+3 more\nReason: per Owner decision$/);
   assert.doesNotMatch(sent[0], /⚠/);
   assert.equal(alarm, 1200000);
   await flushToggles(storage, 1200000, send);

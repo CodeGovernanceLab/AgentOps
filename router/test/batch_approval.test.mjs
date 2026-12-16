@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import worker, { buildDecisionCardPayload, handleTelegramWebhook } from "../src/index.js";
 import { BatchStoreCore } from "../src/batch_store.js";
+import { remember, updateNotifications } from "../src/notifications.js";
+import { reserveDelivery } from "../src/owner_cards.js";
 import {
   buildBatchKeyboard,
   evaluateLiveCi,
@@ -171,9 +173,9 @@ test("batch happy path: second READY card forms ONE batch card; two-step confirm
   const sends = world.tg.filter(([m]) => m === "sendMessage");
   assert.equal(sends.length, 1);
   const msg = sends[0][1];
-  assert.match(msg.text, /Batch approval · 2 PRs ready/);
-  assert.match(msg.text, /app#1 · .* · aaaaaaa/);
-  assert.match(msg.text, /app#2 · .* · bbbbbbb/);
+  assert.match(msg.text, /Batch approval · 2 PRs/);
+  assert.match(msg.text, /^· app #1 .*Worst case: risk 1 is bounded$/m);
+  assert.match(msg.text, /^· app #2 .*Worst case: risk 2 is bounded$/m);
   assert.match(msg.text, /change 1 does a thing/);
   assert.doesNotMatch(msg.text, /acme/);
   assert.equal(msg.reply_markup.inline_keyboard[0][0].url, "https://github.com/acme/app/pull/1");
@@ -185,21 +187,37 @@ test("batch happy path: second READY card forms ONE batch card; two-step confirm
 
   const approveAll = findBtn(msg.reply_markup, /Approve all 2/);
   assert.ok(approveAll);
-  assert.ok(findBtn(msg.reply_markup, /Skip app#1/) && findBtn(msg.reply_markup, /Skip app#2/));
+  assert.ok(findBtn(msg.reply_markup, /Skip app #1/) && findBtn(msg.reply_markup, /Skip app #2/));
   const step2 = await tap(env, world, approveAll.callback_data);
-  assert.match(lastEdit(step2.calls).text, /TWO-STEP CONFIRMATION · APPROVE ALL/);
+  assert.match(lastEdit(step2.calls).text, /app #1 .* · aaaaaaa\n· app #2 .* · bbbbbbb\nNext step: Confirm all 2 within 5 min/);
   assert.equal(world.writes.length, 0, "step one writes nothing");
   const confirm = findBtn(lastEdit(step2.calls).reply_markup, /Confirm approve 2/);
 
+  const second = cardFor("acme/app", 2, sha("b"));
+  await remember(env, second, 56);
+  for (const [kind, messageId] of [["decision", 56], ["review", 57], ["update", 58]]) {
+    const d = await reserveDelivery(env, { kind, repo: second.repo, pr: 2, head: sha("b"), title: "PR 2" });
+    await d.finish("sent", messageId);
+  }
   const done = await tap(env, world, confirm.callback_data);
+  const edits = done.calls.filter(([m]) => m === "editMessageText").map(([, data]) => data);
+  assert.deepEqual(edits.map(e => e.message_id), [55, 56, 57, 58, 101]);
+  for (const e of edits.slice(0, -1)) {
+    assert.match(e.text, /^.*app #(\d)\nPR \1\n\n✅ Approved in batch, awaiting checks$/);
+    assert.deepEqual(e.reply_markup.inline_keyboard, []);
+  }
+  const count = world.tg.length;
+  await updateNotifications("pull_request", { action: "labeled", label: { name: "owner-approved" },
+    repository: { full_name: second.repo }, pull_request: { number: 2, head: { sha: sha("b") } } }, env, world.fetchImpl);
+  assert.equal(world.tg.length, count);
   assert.deepEqual(world.writes.map((w) => [w.repo, w.pr, w.labels]), [
     ["acme/app", 1, ["owner-approved"]],
     ["acme/app", 2, ["owner-approved"]],
   ]);
   assert.ok(world.writes.every((w) => w.auth === "Bearer acme-pat"));
   const text = lastEdit(done.calls).text;
-  assert.match(text, /app#1 \(aaaaaaa\) approved/);
-  assert.match(text, /app#2 \(bbbbbbb\) approved/);
+  assert.match(text, /app #1 Approved · aaaaaaa/);
+  assert.match(text, /app #2 Approved · bbbbbbb/);
   assert.deepEqual(lastEdit(done.calls).reply_markup, { inline_keyboard: [] });
 });
 
@@ -211,7 +229,7 @@ test("stale head, hold, closed and non-green items are skipped and reported; the
     await maybeBatchCard(env, cardFor("acme/app", n, sha(h)), { fetchImpl: world.fetchImpl, nowSec: NOW + 2, locale: "en" });
   }
   const upd = world.tg.filter(([m]) => m === "editMessageText").at(-1)[1];
-  assert.match(upd.text, /4 PRs ready/);
+  assert.match(upd.text, /4 PRs/);
   const approveAll = findBtn(upd.reply_markup, /Approve all 4/);
   const step2 = await tap(env, world, approveAll.callback_data);
   const confirm = findBtn(lastEdit(step2.calls).reply_markup, /Confirm approve 4/);
@@ -222,11 +240,12 @@ test("stale head, hold, closed and non-green items are skipped and reported; the
   world.prs.get("acme/app#4").ci = "red";
   const done = await tap(env, world, confirm.callback_data);
   assert.equal(world.writes.length, 0);
+  assert.deepEqual(done.calls.filter(([m]) => m === "editMessageText").map(([, e]) => e.message_id), [101]);
   const text = lastEdit(done.calls).text;
-  assert.match(text, /app#1 \(aaaaaaa\) skipped: head changed/);
-  assert.match(text, /app#2 \(bbbbbbb\) skipped: on hold/);
-  assert.match(text, /app#3 \(ccccccc\) skipped: Closed: without merging/);
-  assert.match(text, /app#4 \(ddddddd\) skipped: CI is not green/);
+  assert.match(text, /app #1 Skipped: head changed/);
+  assert.match(text, /app #2 Skipped: on hold/);
+  assert.match(text, /app #3 Skipped: Closed: without merging/);
+  assert.match(text, /app #4 Skipped: CI is not green\nStatus: No PRs approved$/);
 
   // Mixed outcome in a fresh batch: only the valid one is written.
   const w2 = await setupTwo();
@@ -247,7 +266,7 @@ test("each item is validated just before its own write (no approval on data that
   world.hooks.afterLabel = (repo, n) => { if (n === 1) world.prs.get("acme/app#2").labels.push("do-not-merge/hold"); };
   const done = await tap(env, world, c.callback_data);
   assert.deepEqual(world.writes.map((w) => w.pr), [1]);
-  assert.match(lastEdit(done.calls).text, /app#2 \(bbbbbbb\) skipped: on hold/);
+  assert.match(lastEdit(done.calls).text, /app #2 Skipped: on hold/);
 });
 
 test("replay and concurrent double confirm approve at most once", async () => {
@@ -355,7 +374,7 @@ test("a single READY PR keeps today's single card and no batch is created", asyn
     await post(2, sha("b"));
     const sends2 = tgBodies.filter(([m]) => m === "sendMessage");
     assert.equal(sends2.length, 2);
-    assert.match(sends2[1][1].text, /Batch approval · 2 PRs ready/);
+    assert.match(sends2[1][1].text, /Batch approval · 2 PRs/);
     assert.equal(findBtn(sends2[1][1].reply_markup, /Approve & Merge/), undefined);
   } finally {
     globalThis.fetch = orig;
@@ -399,16 +418,16 @@ test("Skip removes one item from the batch and it is not approved; changed batch
   // A third READY PR joins the same batch card: the older confirm (which showed 2 items) must not work.
   await maybeBatchCard(env, cardFor("acme/app", 3, sha("c")), { fetchImpl: world.fetchImpl, nowSec: NOW + 3, locale: "en" });
   const refreshed = world.tg.filter(([m]) => m === "editMessageText").at(-1)[1];
-  assert.match(refreshed.text, /3 PRs ready/);
+  assert.match(refreshed.text, /3 PRs/);
   const stale = await tap(env, world, staleConfirm.callback_data);
   assert.match(lastAnswer(stale.calls).text, /batch changed/i);
   assert.equal(world.writes.length, 0);
 
-  const skip2 = findBtn(refreshed.reply_markup, /Skip app#2/);
+  const skip2 = findBtn(refreshed.reply_markup, /Skip app #2/);
   const sk = await tap(env, world, skip2.callback_data);
   const afterSkip = lastEdit(sk.calls);
-  assert.match(afterSkip.text, /2 PRs ready/);
-  assert.match(afterSkip.text, /app#2 \(bbbbbbb\) ⏭ skipped/);
+  assert.match(afterSkip.text, /2 PRs/);
+  assert.match(afterSkip.text, /app #2 Skipped/);
   const all = findBtn(afterSkip.reply_markup, /Approve all 2/);
   const st = await tap(env, world, all.callback_data);
   const conf = findBtn(lastEdit(st.calls).reply_markup, /Confirm/);
@@ -467,7 +486,7 @@ test("buildBatchKeyboard offers per-item Skip plus one Approve all button", asyn
     { key: "a/b#3", repo: "a/b", pr: 3, head: sha("3"), skipped: false },
   ] };
   const kb = await buildBatchKeyboard(batch, SECRET, "en", NOW);
-  assert.deepEqual(buttons(kb).map((b) => b.text), ["⏭ Skip b#1", "⏭ Skip b#3", "✅ Approve all 2"]);
+  assert.deepEqual(buttons(kb).map((b) => b.text), ["Skip b #1", "Skip b #3", "✅ Approve all 2"]);
 });
 
 test("B6: a deploy marker or label that appears after the item entered a batch revokes it and is re-checked at confirm", async () => {
@@ -481,8 +500,8 @@ test("B6: a deploy marker or label that appears after the item entered a batch r
   const out = await maybeBatchCard(a.env, cardFor("acme/app", 2, sha("b"), { deploy: true }), { fetchImpl: a.world.fetchImpl, nowSec: NOW + 3, locale: "en" });
   assert.equal(out.handled, false);
   const refreshed = a.world.tg.filter(([m]) => m === "editMessageText").at(-1)[1];
-  assert.match(refreshed.text, /2 PRs ready/);
-  assert.match(refreshed.text, /app#2 \(bbbbbbb\) ⏭ skipped/);
+  assert.match(refreshed.text, /2 PRs/);
+  assert.match(refreshed.text, /app #2 Skipped/);
   const stale = await tap(a.env, a.world, oldAll.callback_data);
   assert.match(lastAnswer(stale.calls).text, /batch changed/i);
   const all = findBtn(refreshed.reply_markup, /Approve all 2/);
@@ -496,7 +515,7 @@ test("B6: a deploy marker or label that appears after the item entered a batch r
   b.world.prs.get("acme/app#2").labels.push("deploy-prod");
   const d1 = await tap(b.env, b.world, findBtn(lastEdit(s1.calls).reply_markup, /Confirm/).callback_data);
   assert.deepEqual(b.world.writes.map((w) => w.pr), [1]);
-  assert.match(lastEdit(d1.calls).text, /app#2 \(bbbbbbb\) skipped: deploy-marked/);
+  assert.match(lastEdit(d1.calls).text, /app #2 Skipped: deploy-marked/);
 
   // (c) a deploy-marked decision comment for the same head is skipped at confirm; one for an older head is ignored.
   const c = await setupTwo();
@@ -531,10 +550,10 @@ test("signed daily digest batches current RED and escalated YELLOW only, with ma
     assert.deepEqual((await res.json()).handled.sort(), [0, 1, 2, 3]);
     assert.equal(world.tg.length, 1);
     const msg = batchMessage(world);
-    assert.equal(msg.text.split("\n").length, 3);
-    assert.match(msg.text, /Batch approval · 2 PRs ready/);
-    assert.match(msg.text, /\[YELLOW\] app#2/);
-    assert.doesNotMatch(msg.text, /app#[34]/);
+    assert.equal(msg.text.split("\n").length, 6);
+    assert.match(msg.text, /Batch approval · 2 PRs/);
+    assert.match(msg.text, /app #2 🟡/);
+    assert.doesNotMatch(msg.text, /app #[34]/);
     const first = await tap(env, world, findBtn(msg.reply_markup, /Approve all 2/).callback_data, { nowSec: ts + 1 });
     const confirm = findBtn(lastEdit(first.calls).reply_markup, /Confirm approve/).callback_data;
     world.prs.get("acme/app#2").ci = "red";
@@ -545,7 +564,6 @@ test("signed daily digest batches current RED and escalated YELLOW only, with ma
 
 test("a signed close updates both the original single card and the batch, invalidating the old version", async () => {
   const { world, env } = await setupTwo();
-  const { remember } = await import("../src/notifications.js");
   await remember(env, cardFor("acme/app", 1, sha("a")), 55);
   const btn = findBtn(batchMessage(world).reply_markup, /Approve all 2/);
   const body = JSON.stringify({ action: "closed", repository: { full_name: "acme/app" },
@@ -567,15 +585,15 @@ test("a signed close updates both the original single card and the batch, invali
   assert.deepEqual(world.writes, []);
 });
 
-test("batch confirmation reports a merged PR in Chinese and keeps the three-line layout", async () => {
+test("batch confirmation reports a merged PR in Chinese and keeps one line per PR", async () => {
   const { world, env } = await setupTwo({ extraEnv: { TELEGRAM_LOCALE: "zh" } });
   const approve = findBtn(batchMessage(world).reply_markup, /Approve all/);
   const step = await tap(env, world, approve.callback_data);
   const confirmation = lastEdit(step.calls);
-  assert.equal(confirmation.text.split("\n").length, 3);
+  assert.equal(confirmation.text.split("\n").length, 5);
   const pr = world.prs.get("acme/app#1");
   pr.mergeOnRead = pr.reads + 1;
   const done = await tap(env, world, findBtn(confirmation.reply_markup, /确认批准/).callback_data);
-  assert.match(lastEdit(done.calls).text, /app#1（aaaaaaa）已跳过：✅ 已合并，无需操作/);
+  assert.match(lastEdit(done.calls).text, /app #1 已跳过：✅ 已合并，无需操作/);
   assert.deepEqual(world.writes.map(w => w.pr), [2]);
 });

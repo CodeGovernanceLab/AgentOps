@@ -53,8 +53,8 @@ function newDecision(item, env) {
   });
 }
 
-async function deliverOnce(env, card, deliver) {
-  const delivery = await reserveDecision(env, card.meta);
+async function deliverOnce(env, card, deliver, fetchImpl) {
+  const delivery = await reserveDecision(env, card.meta, card.heading, fetchImpl);
   if (!delivery) return true;
   const sent = await deliver(env, card, card.locale, true);
   if (sent === null) return false; // Unknown receipt. Keep only the short sending reservation.
@@ -76,14 +76,14 @@ async function notifyTarget(env, api, target, card, deliver, fetchImpl) {
   if (card?.canApprove && !live.labels.some(l => l.name === "owner-approved")) {
     if (live.state !== "open" || live.head?.sha !== target.head || live.draft) return false;
     if (live.labels.some(l => l.name === "do-not-merge/hold")) return false;
-    return deliverOnce(env, card, deliver);
+    return deliverOnce(env, card, deliver, fetchImpl);
   }
   if (!eligible(live, target)) return false;
   const key = target.repo + "#" + target.pr;
   const { changed, retryReview } = await batchStoreClient(env).call("owner", { op: "changed", key, head: live.head.sha });
   const item = await inspectOwnerPr(env, api, { ...target, live, changed, retryReview });
   if (!item) return false;
-  if (item.kind === "decision") return deliverOnce(env, newDecision(item, env), deliver);
+  if (item.kind === "decision") return deliverOnce(env, newDecision(item, env), deliver, fetchImpl);
   await publishOwnerCard(env, item, fetchImpl);
   return true;
 }

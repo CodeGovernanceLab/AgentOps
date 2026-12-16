@@ -10,6 +10,7 @@ import { MAX_BATCH_ITEMS, batchStoreClient } from "./batch_store.js";
 import {
   addOwnerApprovedLabel,
   clip,
+  displayLine,
   constantTimeEqual,
   ghPat,
   parseDecisionMeta,
@@ -17,7 +18,7 @@ import {
   resolveOwnerPat,
   tgApi,
 } from "./telegram.js";
-import { closedText } from "./pr_state.js";
+import { closedText, withStatus } from "./pr_state.js";
 
 const enc = new TextEncoder();
 const INITIAL_TTL_SEC = 72 * 3600;
@@ -39,17 +40,18 @@ const APPROVAL_WAIT_RE = /\b(?:needs|requires|waiting for|awaiting|missing)\s+`?
 
 const COPY = {
   en: {
-    title: (n) => `🔴 [RED] Batch approval · ${n} PR${n === 1 ? "" : "s"} ready`,
+    title: (n) => `Batch approval · ${n} PR${n === 1 ? "" : "s"}`,
     btnAll: (n) => `✅ Approve all ${n}`,
-    btnSkip: (ref) => `⏭ Skip ${ref}`,
+    btnSkip: (ref) => `Skip ${ref}`,
     btnConfirm: (n) => `✅ Confirm approve ${n}`,
-    btnCancel: "↩️ Cancel",
-    confirmHeader: "⚠️ TWO-STEP CONFIRMATION · APPROVE ALL",
-    confirmEffect: (n) => `Confirming will add \`owner-approved\` to the ${n} PRs above at the listed heads (valid for 5 minutes).`,
-    skippedMark: "⏭ skipped",
-    resultHeader: "Batch result",
-    approved: (ref, sha) => `✅ ${ref} (${sha}) approved; Autoland will merge it.`,
-    skipped: (ref, sha, why) => `⏭ ${ref} (${sha}) skipped: ${why}`,
+    btnCancel: "Cancel",
+    confirmEffect: (n) => `Next step: Confirm all ${n} within 5 min`,
+    skippedMark: "Skipped",
+    resultHeader: (n, total) => `${n ? "✅" : "⚠️"} Batch result · ${n} of ${total} approved`,
+    resultStatus: n => n ? "Status: Approved PRs merge after checks pass" : "Status: No PRs approved",
+    approved: (ref, sha) => `· ${ref} Approved · ${sha}`,
+    batchApproved: "✅ Approved in batch, awaiting checks",
+    skipped: (ref, why) => `· ${ref} Skipped: ${why}`,
     reasons: {
       deploy: "deploy-marked PR (single card only)",
       closed: "PR is no longer open",
@@ -67,7 +69,7 @@ const COPY = {
     toastStep2: "Review the list and click Confirm within 5 minutes.",
     toastCancelled: "Cancelled.",
     toastDone: "Done.",
-    complete: "✅ Batch complete. No action needed.",
+    complete: "✅ Batch complete, no action needed",
     toastSkipped: "Removed from this batch.",
     errExpired: "Button expired. Wait for the next card.",
     errBadToken: "Invalid or tampered callback signature.",
@@ -76,27 +78,28 @@ const COPY = {
     errStale: "The batch changed; the card was refreshed. Review and tap again.",
   },
   zh: {
-    title: (n) => `🔴 [RED] 批量审批 · ${n} 个 PR 待你批`,
+    title: (n) => `批量审批 · ${n} 个 PR 待批`,
     btnAll: (n) => `✅ 全部批准 ${n} 个`,
-    btnSkip: (ref) => `⏭ 跳过 ${ref}`,
+    btnSkip: (ref) => `跳过 ${ref}`,
     btnConfirm: (n) => `✅ 确认批准 ${n} 个`,
-    btnCancel: "↩️ 取消",
-    confirmHeader: "⚠️ 二步确认 · 全部批准",
-    confirmEffect: (n) => `确认后将给上面 ${n} 个 PR（按所列提交）打上 owner-approved（5 分钟内有效）。`,
-    skippedMark: "⏭ 已跳过",
-    resultHeader: "批量结果",
-    approved: (ref, sha) => `✅ ${ref}（${sha}）已批准，Autoland 将自动合并。`,
-    skipped: (ref, sha, why) => `⏭ ${ref}（${sha}）已跳过：${why}`,
+    btnCancel: "取消",
+    confirmEffect: (n) => `下一步：5 分钟内确认批准这 ${n} 项`,
+    skippedMark: "已跳过",
+    resultHeader: (n, total) => `${n ? "✅" : "⚠️"} 批量审批 · 已批准 ${n}/${total} 项`,
+    resultStatus: n => n ? "状态：已批准项待检查通过后自动合并" : "状态：本次未批准任何 PR",
+    approved: (ref, sha) => `· ${ref} 已批准 · ${sha}`,
+    batchApproved: "✅ 已在批量中批准，等待检查",
+    skipped: (ref, why) => `· ${ref} 已跳过：${why}`,
     reasons: {
-      deploy: "带部署标记（只走单卡）",
-      closed: "PR 已不是打开状态",
-      head_changed: "卡片之后有新提交",
+      deploy: "涉及部署，请单独审批",
+      closed: "PR 已关闭",
+      head_changed: "已有新提交",
       resolved: "已无需审批",
-      hold: "已被暂缓",
-      ci_not_green: "CI 未全绿",
-      already_approved: "已经有 owner-approved",
+      hold: "已暂缓",
+      ci_not_green: "检查未全部通过",
+      already_approved: "已经批准",
       org_not_allowed: "组织不在允许范围",
-      no_pat: "该组织未配置审批 PAT",
+      no_pat: "未配置审批令牌",
       api_error: "GitHub API 出错",
       write_failed: "写入审批失败",
     },
@@ -104,7 +107,7 @@ const COPY = {
     toastStep2: "请核对清单，5 分钟内点击确认生效。",
     toastCancelled: "已取消。",
     toastDone: "已完成。",
-    complete: "✅ 本批已处理，无需操作。",
+    complete: "✅ 本批已处理，无需操作",
     toastSkipped: "已从本批移除。",
     errExpired: "按钮已过期，请等待下一张卡片。",
     errBadToken: "回调签名无效，已拒绝。",
@@ -251,21 +254,29 @@ export function renderBatchText(batch, localeRaw, extra = []) {
   const act = activeItems(batch);
   const zh = resolveLocale(localeRaw) === "zh";
   if (!act.length) return t.complete;
-  if (batch.used) return extra.length ? extra.filter(Boolean).join("\n") : t.complete;
-  const refs = batch.items.map(it => {
-    const ref = (it.tier === "YELLOW" ? "[YELLOW] " : "") + it.repo.split("/").pop() + "#" + it.pr;
-    if (it.skipped) return ref + " (" + shortSha(it.head) + ") " + (it.status || t.skippedMark);
-    return ref + " · " + it.summary + " · " + shortSha(it.head);
-  });
-  const risks = [...new Set(act.map(({ it }) => it.risk).filter(Boolean))].join(" / ");
-  const title = batch.items.every(it => it.tier === "YELLOW")
-    ? t.title(act.length).replace("🔴 [RED]", "🟡 [YELLOW]") : t.title(act.length);
-  const lines = [
-    title + " — " + refs.join(" / ") + (zh ? "。" : "."),
-    (zh ? "最坏情况：" : "Worst case: ") + (risks || (zh ? "未审查的变更可能合入" : "Unreviewed changes could merge")) + (zh ? "。" : "."),
-    zh ? "核对每项差异，跳过暂缓项后批准其余变更。" : "Review each diff, skip any you want to hold and approve the rest.",
-  ];
-  if (batch.expired) lines[2] = zh ? "无需操作。" : "No action needed.";
+  if (batch.used) return extra.length ? extra.join("\n") : t.complete;
+  const yellow = batch.items.every(it => it.tier === "YELLOW");
+  const title = batch.expired ? (zh ? "⚠️ 批量审批已过期" : "⚠️ Batch expired")
+    : (yellow ? "🟡 " : "🔴 ") + t.title(act.length);
+  const lines = [title, ""];
+  const risks = new Set(act.map(({ it }) => displayLine(it.risk)).filter(Boolean));
+  const confirming = extra.length > 0;
+  const worst = zh ? "最坏情况：" : "Worst case: ";
+  for (const it of batch.items.slice(0, MAX_BATCH_ITEMS)) {
+    const badge = !yellow && it.tier === "YELLOW" ? "🟡 " : "";
+    const ref = "· " + it.repo.split("/").pop() + " #" + it.pr + " " + badge;
+    if (it.skipped) lines.push(ref + (it.status || t.skippedMark));
+    else {
+      const risk = risks.size > 1 && it.risk ? " · " + worst + displayLine(it.risk) : "";
+      lines.push(ref + displayLine(it.summary, 48) + risk + (confirming ? " · " + shortSha(it.head) : ""));
+    }
+  }
+  const more = batch.items.length - MAX_BATCH_ITEMS;
+  if (more > 0) lines.push(zh ? "另 " + more + " 个" : "+" + more + " more");
+  if (risks.size <= 1) lines.push(worst + ([...risks][0] || (zh ? "未经审查的变更可能合入" : "Unreviewed changes could merge")));
+  if (batch.expired) lines.push(zh ? "状态：无需操作" : "Status: No action needed");
+  else if (confirming) lines.push(...extra);
+  else lines.push(zh ? "下一步：核对差异，跳过暂缓项后批准其余项" : "Next step: Review each diff, skip any on hold and approve the rest");
   return lines.join("\n");
 }
 
@@ -276,11 +287,37 @@ export async function buildBatchKeyboard(batch, secret, localeRaw, nowSec) {
   const rows = [];
   for (const { it, index } of activeItems(batch)) {
     rows.push([{ text: "PR #" + it.pr, url: "https://github.com/" + it.repo + "/pull/" + it.pr },
-      { text: clip(t.btnSkip(`${it.repo.split("/").pop()}#${it.pr}`), 60), callback_data: await signBatchCallback(secret, `s${index}`, batch.id, batch.ver, exp) }]);
+      { text: clip(t.btnSkip(`${it.repo.split("/").pop()} #${it.pr}`), 60), callback_data: await signBatchCallback(secret, `s${index}`, batch.id, batch.ver, exp) }]);
   }
   const n = activeItems(batch).length;
   if (n > 0) rows.push([{ text: t.btnAll(n), callback_data: await signBatchCallback(secret, "a", batch.id, batch.ver, exp) }]);
   return { inline_keyboard: rows };
+}
+
+// Callbacks and webhooks share the same serialized transition. The callback
+// edits its own message separately, even when tracking is unavailable.
+export async function updatePrCards(env, change, locale, fetchImpl, nowSec = Math.floor(Date.now() / 1000), sourceId) {
+  const store = batchStoreClient(env);
+  if (!store) return;
+  const { cards, batches } = await store.call("pr_change", { ...change, nowSec });
+  const chat = String(env.TELEGRAM_CHAT_ID || "").trim();
+  const seen = new Set([String(sourceId)]);
+  const edit = async (msg, text, reply_markup = { inline_keyboard: [] }) => {
+    if (!chat || String(msg.chat_id) !== chat || seen.has(String(msg.message_id))) return;
+    seen.add(String(msg.message_id));
+    await tgApi(fetchImpl, env.TELEGRAM_BOT_TOKEN, "editMessageText", {
+      chat_id: chat, message_id: msg.message_id, text, reply_markup, disable_web_page_preview: true,
+    }).catch(() => console.warn("PR card edit failed"));
+  };
+  const approved = change.action === "labeled" && change.label === OWNER_LABEL && !change.batchApproved;
+  for (const card of cards) {
+    await edit(card, withStatus(card.text, change.status, approved ? change.head || card.head : undefined));
+  }
+  for (const b of batches) {
+    const kb = !b.used && !b.expired && env.TELEGRAM_WEBHOOK_SECRET
+      ? await buildBatchKeyboard(b, env.TELEGRAM_WEBHOOK_SECRET, locale, nowSec) : undefined;
+    await edit(b, renderBatchText(b, locale), kb);
+  }
 }
 
 // Remove a deploy-marked PR from the pool and the active batch, and refresh the batch card.
@@ -290,18 +327,19 @@ async function revokeDeploy(env, store, ref, fetchImpl, nowSec) {
   const batch = res.batch;
   const token = String(env.TELEGRAM_BOT_TOKEN || "").trim();
   const secret = String(env.TELEGRAM_WEBHOOK_SECRET || "").trim();
-  if (!res.changed || !batch?.message_id || !token || !secret) return;
+  const chat = String(env.TELEGRAM_CHAT_ID || "").trim();
+  if (!res.changed || !batch?.message_id || !token || !secret || !chat || String(batch.chat_id) !== chat) return;
   const locale = resolveLocale(env.TELEGRAM_LOCALE);
   const left = activeItems(batch).length;
   try {
     await tgApi(fetchImpl, token, "editMessageText", {
-      chat_id: batch.chat_id || String(env.TELEGRAM_CHAT_ID || ""),
+      chat_id: chat,
       message_id: batch.message_id,
       text: renderBatchText(batch, locale),
       disable_web_page_preview: true,
       reply_markup: left ? await buildBatchKeyboard(batch, secret, locale, nowSec) : { inline_keyboard: [] },
     });
-  } catch { /* best effort; stale buttons are rejected by the version check */ }
+  } catch { console.warn("Batch refresh failed"); }
 }
 
 // ---- forming / updating the batch when a READY card arrives ----
@@ -372,12 +410,12 @@ export async function maybeBatchCard(env, card, opts = {}) {
   // Remove single-card buttons only once the replacement has been delivered.
   for (const it of batch.items) {
     const old = added.items.find((x) => x.key === it.key);
-    if (old?.single_msg) {
+    if (old?.single_msg && String(old.single_chat) === chatId) {
       try {
         await tgApi(fetchImpl, token, "editMessageReplyMarkup", {
-          chat_id: old.single_chat || chatId, message_id: old.single_msg, reply_markup: { inline_keyboard: [] },
+          chat_id: chatId, message_id: old.single_msg, reply_markup: { inline_keyboard: [] },
         });
-      } catch { /* best effort */ }
+      } catch { console.warn("PR card edit failed"); }
     }
   }
   return { handled: true, batch };
@@ -396,13 +434,13 @@ async function publishBatch(env, store, batch, locale, nowSec, fetchImpl) {
   const text = renderBatchText(batch, locale);
   const markup = await buildBatchKeyboard(batch, secret, locale, nowSec);
   let edited = false;
-  if (batch.message_id) {
+  if (chatId && batch.message_id && String(batch.chat_id) === String(chatId)) {
     try {
       await tgApi(fetchImpl, token, "editMessageText", {
-        chat_id: batch.chat_id || chatId, message_id: batch.message_id, text, disable_web_page_preview: true, reply_markup: markup,
+        chat_id: chatId, message_id: batch.message_id, text, disable_web_page_preview: true, reply_markup: markup,
       });
       edited = true;
-    } catch { edited = false; }
+    } catch { console.warn("Batch refresh failed"); }
   }
   if (!edited && !batch.used && activeItems(batch).length) {
     const sent = await tgApi(fetchImpl, token, "sendMessage", { chat_id: chatId, text, disable_web_page_preview: true, reply_markup: markup });
@@ -424,9 +462,7 @@ async function showBatchConfirmation(batch, locale, secret, nowSec, edit) {
   const t = COPY[locale];
   const { id, ver } = batch;
   const confirmExp = nowSec + CONFIRM_TTL_SEC;
-  const lines = renderBatchText(batch, locale).split("\n").slice(0, 2);
-  lines.push(t.confirmHeader + " · " + t.confirmEffect(n));
-  await edit(lines.join("\n"), {
+  await edit(renderBatchText(batch, locale, [t.confirmEffect(n)]), {
     inline_keyboard: [[
       { text: t.btnConfirm(n), callback_data: await signBatchCallback(secret, "A", id, ver, confirmExp) },
       { text: t.btnCancel, callback_data: await signBatchCallback(secret, "x", id, ver, confirmExp) },
@@ -484,19 +520,15 @@ export async function handleBatchCallback({ cb, env, fetchImpl, nowSec, secret, 
     await answer(t.toastStep2);
     return ok();
   }
-
   if (op === "A") {
     // Atomic one-shot claim: a replay or a concurrent double confirm gets used/stale and writes nothing.
     const claim = await store.call("batch_claim", { id, ver, nowSec });
     if (!claim.ok) return refuse(claim);
     const lines = [];
-    const doneKeys = [];
     let approved = 0;
     for (const item of claim.items) {
-      const ref = `${item.repo.split("/").pop()}#${item.pr}`;
-      const sha = shortSha(item.head);
-      doneKeys.push(item.key);
-      const skip = (reason) => lines.push(t.skipped(ref, sha, t.reasons[reason] || reason));
+      const ref = `${item.repo.split("/").pop()} #${item.pr}`;
+      const skip = (reason) => lines.push(t.skipped(ref, t.reasons[reason] || reason));
       if (!owners.includes(orgOf(item.repo))) { skip("org_not_allowed"); continue; }
       const pat = resolveOwnerPat(env, item.repo);
       if (!pat) { skip("no_pat"); continue; }
@@ -506,13 +538,17 @@ export async function handleBatchCallback({ cb, env, fetchImpl, nowSec, secret, 
       const res = await addOwnerApprovedLabel(fetchImpl, pat, item.repo, item.pr);
       if (!res.ok) { skip("write_failed"); continue; }
       approved += 1;
-      lines.push(t.approved(ref, sha));
+      lines.push(t.approved(ref, shortSha(item.head)));
+      const change = { key: item.key, head: item.head, action: "labeled", label: OWNER_LABEL,
+        batchApproved: true, status: t.batchApproved };
+      await updatePrCards(env, change, locale, fetchImpl, nowSec, cb.message.message_id)
+        .catch(() => console.warn("Batch approval card sync failed"));
     }
-    await store.call("pool_remove", { keys: doneKeys });
-    const base = renderBatchText(claim.batch, locale, ["", t.resultHeader, ...lines]);
-    await edit(base, { inline_keyboard: [] });
+    await store.call("pool_remove", { keys: claim.items.map(i => i.key), heads: claim.items.map(i => i.head) });
+    lines.push(t.resultStatus(approved));
+    const base = renderBatchText(claim.batch, locale, [t.resultHeader(approved, claim.items.length), "", ...lines]);
+    await edit(base, { inline_keyboard: [] }).catch(() => console.warn("Batch result edit failed"));
     await answer(approved ? t.toastDone : t.allSkipped, !approved);
-    return ok();
   }
   return ok();
 }

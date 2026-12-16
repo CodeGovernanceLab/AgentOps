@@ -1,11 +1,11 @@
-import { clip } from "./telegram_api.js";
+import { displayLine } from "./telegram_api.js";
 
-const KIND = { update: "🔄", renew: "♻️", review: "🔎", manual: "✋", policy: "📋" };
+const KIND = { update: "🔄", renew: "🔴", review: "🔴", manual: "🔴", policy: "🔴" };
 
 export function prHeading({ repo, pr, title, summary, tier, kind }) {
   const badge = KIND[kind] || (tier === "YELLOW" ? "🟡 YELLOW ·" : "🔴 RED ·");
-  const subject = String(title || "").trim() || summary || "PR #" + pr;
-  return badge + " " + repo.split("/").pop() + " #" + pr + "\n" + clip(subject.replace(/\s+/g, " "), 70);
+  const subject = displayLine(title, 70) || displayLine(summary, 70) || "PR #" + pr;
+  return badge + " " + repo.split("/").pop() + " #" + pr + "\n" + subject;
 }
 
 export function closedText(pr, locale = "en") {
@@ -25,8 +25,8 @@ export function withStatus(text, status, head) {
 function labelChange(action, label, zh) {
   if (action === "unlabeled") {
     if (["do-not-merge/hold", "owner-approved"].includes(label)) return zh ? "已打开，等待检查" : "Open, awaiting checks";
-  } else if (label === "do-not-merge/hold") return zh ? "已暂缓" : "On hold";
-  else if (label === "owner-approved") return zh ? "已标记批准，等待检查" : "Marked owner-approved, awaiting checks";
+  } else if (label === "do-not-merge/hold") return zh ? "⚠️ 已暂缓" : "⚠️ On hold";
+  else if (label === "owner-approved") return zh ? "✅ 已批准，等待检查" : "✅ Approved, awaiting checks";
 }
 
 export function prChange(payload, locale = "en") {
@@ -38,11 +38,7 @@ export function prChange(payload, locale = "en") {
   switch (payload.action) {
     case "closed": status = closedText({ ...pr, state: "closed" }, locale); break;
     case "reopened": status = zh ? "已重新打开，等待新检查" : "Reopened, wait for fresh checks"; break;
-    case "synchronize": {
-      const sha = pr.head?.sha?.slice(0, 7) || "";
-      status = zh ? "已更新到 " + sha + "，请看新提交" : "Updated to " + sha + ", review the new head";
-      break;
-    }
+    case "synchronize": status = zh ? "🔄 已更新，请查看新提交" : "🔄 Updated, review the new commit"; break;
     case "converted_to_draft": status = zh ? "草稿，无需操作" : "Draft, no action needed"; break;
     case "labeled":
     case "unlabeled": status = labelChange(payload.action, label, zh); break;

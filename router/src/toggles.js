@@ -1,3 +1,5 @@
+import { displayLine } from "./telegram_api.js";
+
 // One durable alarm shared by all successful, noted Builder ops requests.
 const WINDOW = 600_000;
 
@@ -23,13 +25,18 @@ export function toggleSummary(receipts, zh) {
   const actions = receipts.flatMap(r => r.actions);
   const disabled = actions.filter(([op]) => op === "disable").length;
   const enabled = actions.length - disabled;
-  const count = n => n + (n === 1 ? " workflow" : " workflows");
-  const parts = [
-    disabled && (zh ? "已停用 " + disabled + " 个工作流" : "Disabled " + count(disabled)),
-    enabled && (zh ? "已启用 " + enabled + " 个工作流" : "Enabled " + count(enabled)),
-  ].filter(Boolean);
-  const notes = [...new Set(receipts.map(r => r.note))].join(" · ").replace(/⚠️?/gu, "").slice(0, 600);
-  return "ℹ️ [AgentOps] " + parts.join(" · ") + " — " + notes + "\n" + receipts.map(r => r.ref).join(", ").slice(0, 1500);
+  const lines = [zh ? "🧹 工作流开关已更新" : "🧹 Workflow settings updated", ""];
+  if (disabled) lines.push(zh ? `已停用：${disabled} 个` : `Disabled: ${disabled}`);
+  if (enabled) lines.push(zh ? `已启用：${enabled} 个` : `Enabled: ${enabled}`);
+  const sharedNote = receipts.every(r => r.note === receipts[0].note);
+  const note = r => displayLine(r.note.replace(/⚠️?/gu, ""), 60);
+  for (const r of receipts.slice(0, 8)) {
+    const ref = r.ref.split("/").pop().replace("#", " #");
+    lines.push("· " + ref + (sharedNote ? "" : " " + note(r)));
+  }
+  if (receipts.length > 8) lines.push(zh ? `另 ${receipts.length - 8} 个` : `+${receipts.length - 8} more`);
+  if (sharedNote && receipts.length) lines.push((zh ? "原因：" : "Reason: ") + note(receipts[0]));
+  return lines.join("\n");
 }
 
 export async function queueToggle(storage, receipt, now) {

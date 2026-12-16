@@ -310,6 +310,34 @@ def open_upgrade_pr(
     return True, f"opened PR #{pr_data.get('number')} ({pr_data.get('html_url') or title})"
 
 
+def format_pin_alert(alerts: list[dict], locale: str = "") -> str:
+    zh = (locale or os.environ.get("AGENTOPS_TELEGRAM_LOCALE", "zh")).strip().lower().startswith("zh")
+    lines = [
+        "⚠️ PrGovernance 版本落后" if zh else "⚠️ PrGovernance out of date",
+        f"{len(alerts)} 个仓库尚未发起升级。" if zh else f"Repositories awaiting upgrades: {len(alerts)}.",
+        "",
+    ]
+    for item in alerts[:8]:
+        note = item["note"]
+        if note.startswith("throttled"):
+            limit = re.search(r"max_prs=(\d+)", note)
+            reason = "本轮已达上限" if zh else "Run limit reached"
+            if limit:
+                reason += f" ({limit[1]})"
+        elif note.startswith("read-only"):
+            reason = "仅检查，无写入权限" if zh else "Read-only check"
+        else:
+            status = re.search(r" returned (\d{3})$", note)
+            reason = "创建升级请求失败" if zh else "Upgrade PR failed"
+            if status:
+                reason += f" (HTTP {status[1]})"
+        lines.append(f"· {item['repo'].split('/')[-1]} {reason}")
+    if len(alerts) > 8:
+        lines.append(f"另 {len(alerts) - 8} 个" if zh else f"+{len(alerts) - 8} more")
+    lines.append("下一步：按同步日志中的推荐版本升级" if zh else "Next step: Upgrade to the version in the sync log")
+    return "\n".join(lines)
+
+
 def send_telegram_alert(token: str, chat_id: str, text: str) -> bool:
     if not token or not chat_id or not text:
         return False
@@ -443,10 +471,7 @@ def run_audit(
     if alert_repo and alert_token and not dry_run:
         sync_alert_issue(client_cls(alert_token), alert_repo, report["alerts"], recommended_sha, owner_login=owner_login)
     if report["alerts"] and telegram_token and telegram_chat_id and not dry_run:
-        lines = [f"[PrGovernance 版本落后] 推荐版本 `{short}`"]
-        for item in report["alerts"]:
-            lines.append(f"- {item['repo']}: {', '.join(p[:8] for p in item['pins'])} ({item['note']})")
-        send_telegram_alert(telegram_token, telegram_chat_id, "\n".join(lines))
+        send_telegram_alert(telegram_token, telegram_chat_id, format_pin_alert(report["alerts"]))
     return report
 
 

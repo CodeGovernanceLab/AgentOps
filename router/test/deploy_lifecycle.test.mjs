@@ -106,7 +106,9 @@ function checkCard(card, title) {
   assert.equal(card.message_id, 71);
   assert.equal(card.chat_id, "1");
   assert.equal(card.text.split("\n")[0], title + " · console");
-  assert.ok(card.text.split("\n").length + card.reply_markup.inline_keyboard.length <= 5);
+  assert.equal(card.text.split("\n")[2], "");
+  assert.ok(card.text.split("\n").filter(line => line.startsWith("· ")).length <= 8);
+  assert.equal(card.text.includes(" · abcdef0"), /确认批准|已批准/.test(title));
   const [entity] = card.entities;
   assert.equal(entity.type, "text_link");
   assert.equal(entity.url, url);
@@ -120,13 +122,13 @@ test("concurrent waiting deliveries and retries after eviction edit a single dur
   assert.equal(w.sendMessage.length, 1);
   const [card] = w.sendMessage;
   checkCard(card, "🚀 部署待批");
-  assert.equal(card.text, "🚀 部署待批 · console\n控制台部署 · abcdef0\n含 4 个 PR：#4 #3 #2 #1\n🔗 运行链接");
+  assert.equal(card.text, "🚀 部署待批 · console\n控制台部署\n\n关联：4 个 PR\n· console #4\n· console #3\n· console #2\n· console #1\n运行链接");
   assert.deepEqual(card.reply_markup.inline_keyboard[0].map(b => b.text), ["✅ 批准", "❌ 拒绝"]);
   w.env.APPROVAL_BATCH_STORE.evict();
   w.prs.push({ number: 5, merged_at: "today" });
   await w.wait();
   assert.equal(w.sendMessage.length, 1);
-  assert.match(w.last().text, /含 5 个 PR：#5/);
+  assert.match(w.last().text, /关联：5 个 PR\n· console #5/);
   for (const edit of w.editMessageText) checkCard(edit, "🚀 部署待批");
 });
 
@@ -135,8 +137,8 @@ test("all owner environments get independent cards scoped by repo and run", asyn
   w.pending.push(environment(9, "preview"));
   await Promise.all([w.wait(), w.wait()]);
   assert.equal(w.sendMessage.length, 2);
-  assert.match(w.sendMessage[0].text, /Console deploy · abcdef0/);
-  assert.match(w.sendMessage[1].text, /preview · abcdef0/);
+  assert.match(w.sendMessage[0].text, /Console deploy\n\nLinked PRs:/);
+  assert.match(w.sendMessage[1].text, /preview\n\nLinked PRs:/);
   await w.wait(runId + 1);
   await w.wait(runId, "acme/other");
   await w.wait(runId, "other/console");
@@ -209,7 +211,8 @@ test("failed job names are retained until the run finishes", async t => {
   await w.job("publish");
   checkCard(w.last(), "✅ 已批准，部署中");
   await w.done("failure");
-  checkCard(w.last(), "❌ 部署失败（publish）");
+  checkCard(w.last(), "❌ 部署失败");
+  assert.match(w.last().text, /失败步骤：publish/);
   await w.job("publish");
   assert.equal(w.editMessageText.length, 3);
   assert.deepEqual(w.last().reply_markup.inline_keyboard, []);
@@ -220,14 +223,16 @@ test("late failure job improves an incomplete result and retrying a run reuses i
   await w.wait();
   await w.done("failure");
   await w.job("publish");
-  checkCard(w.last(), "❌ 部署失败（publish）");
+  checkCard(w.last(), "❌ 部署失败");
+  assert.match(w.last().text, /失败步骤：publish/);
   w.run.run_attempt = 2;
   await w.wait();
   await w.done("failure", 1);
   checkCard(w.last(), "🚀 部署待批");
   w.jobs = [{ name: "build", conclusion: "success" }, { name: "release", conclusion: "failure" }];
   await w.done("failure", 2);
-  checkCard(w.last(), "❌ 部署失败（release）");
+  checkCard(w.last(), "❌ 部署失败");
+  assert.match(w.last().text, /失败步骤：release/);
   assert.equal(w.sendMessage.length, 1);
 });
 
@@ -268,9 +273,12 @@ test("noninteractive cards keep the run link through completion and never have a
 test("compact English and unknown environments use a bounded PR summary with no extra lines", () => {
   const info = {
     repo, runId, envId: 1, envName: "staging\npreview", headSha: sha,
-    mergedPrs: Array.from({ length: 7 }, (_, i) => ({ number: i + 1, title: "verbose title" })),
+    mergedPrs: Array.from({ length: 10 }, (_, i) => ({ number: i + 1, title: "verbose title" })),
   };
   const card = buildDeployApprovalCardPayload(info, "en");
-  assert.equal(card.text, "🚀 Deploy approval · console\nstaging preview · abcdef0\n7 PRs: #1 #2 #3 #4 #5 (+2)\n🔗 View run");
+  assert.deepEqual(card.text.split("\n"), [
+    "🚀 Deploy approval · console", "staging preview", "", "Linked PRs: 10",
+    ...Array.from({ length: 8 }, (_, i) => "· console #" + (i + 1)), "+2 more", "View run",
+  ]);
   assert.equal(card.entities[0].url, url);
 });

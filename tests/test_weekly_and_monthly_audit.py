@@ -65,13 +65,37 @@ class WeeklyReportTests(unittest.TestCase):
         self.assertIn("YELLOW auto-approved (2 vendors): 1", md)
         self.assertIn("deepseek, openai", md)
         tg = weekly.format_weekly_telegram(groups, days=7, locale="zh")
-        self.assertIn("GREEN 自动合入 1", tg)
-        self.assertIn("YELLOW 双审放行 1", tg)
+        self.assertEqual(tg.splitlines()[:7], [
+            "📊 合并周报", "过去 7 天共合并 3 个 PR。", "",
+            "自动合并：1 个", "双审放行：1 个", "人工批准：1 个", "· app #11 Bump requests",
+        ])
+        self.assertIn("· app #12 🟡 Pin PrGovernance", tg)
         self.assertIn("deepseek+openai", tg)
         self.assertEqual(weekly.format_weekly_markdown({"GREEN": [], "YELLOW_AUTO": [], "OWNER_APPROVED": []}), "")
 
+    def test_weekly_list_limit_is_shared_between_tiers(self):
+        items = [{"repo": "org/app", "number": i, "tier": "GREEN" if i < 6 else "YELLOW", "auto_approved": True,
+                  "title": "Update\nsettings abcdef12 https://example.org"} for i in range(10)]
+        for locale, more in [("zh", "另 2 个"), ("en", "+2 more")]:
+            text = weekly.format_weekly_telegram(weekly.group_entries(items), locale=locale)
+            self.assertEqual(text.count("\n· "), 8)
+            self.assertEqual(text.splitlines()[-1], more)
+            self.assertIn("· app #0 Update settings\n", text)
+            self.assertNotRegex(text, r"org/|abcdef12|https:")
+
 
 class MonthlyAuditTests(unittest.TestCase):
+    def test_telegram_shows_tier_and_findings_without_internal_tags(self):
+        items = [{"repo": "org/tools", "number": i, "tier": "YELLOW",
+                  "flags": ["rule-classifier: changes owner paths: policy.json", "review [blocker]: 缺少校验"]} for i in range(9)]
+        text = monthly.format_audit_telegram(items, "zh")
+        self.assertIn("\n· tools #0 原为中风险 · 修改了受保护文件 / 缺少校验\n", text)
+        self.assertEqual(text.count("\n· "), 8)
+        self.assertIn("\n另 1 个\n下一步：", text)
+        self.assertNotRegex(text, r"org/|\[|rule-classifier")
+        self.assertIn("\n+1 more\nNext step: ", monthly.format_audit_telegram(items, "en"))
+
+
     def test_stratified_deterministic_sampling_prioritizes_yellow(self):
         items = [
             {"repo": "acme/app", "number": i, "tier": "GREEN", "auto_approved": True, "merged_at": f"2026-12-{i:02d}T00:00:00Z"}

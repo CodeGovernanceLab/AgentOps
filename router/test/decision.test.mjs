@@ -51,7 +51,7 @@ test("telegramAlert: parses the card Autoland generates, honors login and owner 
   const m = telegramAlert("issue_comment", ev(), OWNERS, undefined, "", "zh");
   assert.match(m, /^🔴 RED · r #7/m);
   assert.match(m, /^最坏情况：错误的规则可能放行未经审批的改动/m);
-  assert.equal(m.split("\n").length, 6);
+  assert.equal(m.split("\n").length, 7);
   assert.equal(m.split("\n")[1], "x".repeat(67) + "...");
   assert.doesNotMatch(m, /📌 干了什么|⚠️ 最大风险|💡 建议|📎 体检|👉 操作：/);
   assert.match(
@@ -162,8 +162,8 @@ test("Telegram two-step approval: enforces secret, owner ID, HMAC, TTL, and head
   assert.equal(step1.status, 200);
   assert.deepEqual(ghCalls.map(c => c[0]), ["GET"]);
   const edit1 = tgCalls.find(([m]) => m === "editMessageText")[1];
-  assert.match(edit1.text, /二步确认 · 批准并合入 main/);
-  assert.match(edit1.text, /高风险提示/);
+  assert.match(edit1.text, /5 分钟内批准并自动合并/);
+  assert.match(edit1.text, /可能触发生产部署或修改治理核心） · aaaaaaa$/);
   const confirmData = edit1.reply_markup.inline_keyboard[0][0].callback_data;
   assert.ok((await verifyCallback(secret, confirmData, "o/r", 42, headSha, nowSec + 60)).ok);
   assert.equal((await verifyCallback(secret, confirmData, "o/r", 42, headSha, nowSec + 301)).error, "expired");
@@ -183,14 +183,14 @@ test("Telegram two-step approval: enforces secret, owner ID, HMAC, TTL, and head
   await handleTelegramWebhook(makeCbReq(confirmData, { text: edit1.text }), env, fakeFetch, nowSec + 10);
   assert.equal(ghCalls.length, 2, "must only GET PR and POST owner-approved label (no DELETE, no merge)");
   assert.deepEqual(ghCalls[1], ["POST", "/repos/o/r/issues/42/labels", { labels: ["owner-approved"] }]);
-  assert.match(tgCalls.find(([m]) => m === "editMessageText")[1].text, /已标记批准，等待检查 · aaaaaaa/);
+  assert.match(tgCalls.find(([m]) => m === "editMessageText")[1].text, /已批准，等待检查 · aaaaaaa$/);
 
   // Hold acts in one step.
   tgCalls.length = 0;
   ghCalls.length = 0;
   await handleTelegramWebhook(makeCbReq(kb.inline_keyboard[0][1].callback_data), env, fakeFetch, nowSec + 10);
   assert.deepEqual(ghCalls[1], ["POST", "/repos/o/r/issues/42/labels", { labels: ["do-not-merge/hold"] }]);
-  assert.match(tgCalls.find(([m]) => m === "editMessageText")[1].text, /已暂缓 · aaaaaaa/);
+  assert.match(tgCalls.find(([m]) => m === "editMessageText")[1].text, /已暂缓$/);
 
   // Close requires two steps and patches PR state=closed.
   const closeConfirm = await signCallback(secret, "C", "o/r", 42, headSha, nowSec + 60);
@@ -198,14 +198,14 @@ test("Telegram two-step approval: enforces secret, owner ID, HMAC, TTL, and head
   ghCalls.length = 0;
   await handleTelegramWebhook(makeCbReq(closeConfirm, { text: edit1.text }), env, fakeFetch, nowSec + 10);
   assert.deepEqual(ghCalls[1], ["PATCH", "/repos/o/r/pulls/42", { state: "closed" }]);
-  assert.match(tgCalls.find(([m]) => m === "editMessageText")[1].text, /已关闭（未合并） · aaaaaaa/);
+  assert.match(tgCalls.find(([m]) => m === "editMessageText")[1].text, /已关闭（未合并）$/);
 });
 
 test("status edits keep only the header and title above a blank line", () => {
   const heading = "🟡 YELLOW · app #7\nChange rules";
   const text = heading + "\n\nWhat changed: rules.\nWorst case: blocked.\nYour action: review.";
   assert.equal(withStatus(text, "On hold"), heading + "\n\nOn hold");
-  assert.equal(withStatus(text, "已暂缓", "abcdef1234"), heading + "\n\n已暂缓 · abcdef1");
+  assert.equal(withStatus(text, "已批准", "abcdef1234"), heading + "\n\n已批准 · abcdef1");
 });
 
 test("PR events localize the status in both languages", () => {
@@ -213,10 +213,10 @@ test("PR events localize the status in both languages", () => {
   for (const [action, name, zh, en] of [
     ["closed", "", "已关闭（未合并）", "Closed: without merging"],
     ["reopened", "", "已重新打开，等待新检查", "Reopened, wait for fresh checks"],
-    ["synchronize", "", "已更新到 abc1234，请看新提交", "Updated to abc1234, review the new head"],
+    ["synchronize", "", "🔄 已更新，请查看新提交", "🔄 Updated, review the new commit"],
     ["converted_to_draft", "", "草稿，无需操作", "Draft, no action needed"],
-    ["labeled", "do-not-merge/hold", "已暂缓", "On hold"],
-    ["labeled", "owner-approved", "已标记批准，等待检查", "Marked owner-approved, awaiting checks"],
+    ["labeled", "do-not-merge/hold", "⚠️ 已暂缓", "⚠️ On hold"],
+    ["labeled", "owner-approved", "✅ 已批准，等待检查", "✅ Approved, awaiting checks"],
     ["unlabeled", "owner-approved", "已打开，等待检查", "Open, awaiting checks"],
   ]) {
     const payload = { repository: repo, pull_request, action, label: { name } };
@@ -244,7 +244,7 @@ test("a Chinese callback edits the card in place when the PR was already merged"
   assert.deepEqual(methods, ["GET"]);
   assert.deepEqual(tgCalls.map(([name]) => name), ["answerCallbackQuery", "editMessageText"]);
   assert.equal(tgCalls[0][1].text, "✅ 已合并，无需操作");
-  assert.equal(tgCalls[1][1].text, "🔴 RED · r #42\nAdjust auth\n\n✅ 已合并，无需操作 · abc1234");
+  assert.equal(tgCalls[1][1].text, "🔴 RED · r #42\nAdjust auth\n\n✅ 已合并，无需操作");
   assert.deepEqual(tgCalls[1][1].reply_markup.inline_keyboard, []);
 });
 
