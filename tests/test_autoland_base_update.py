@@ -10,6 +10,8 @@ from test_autoland import (
 
 
 class BaseUpdateTests(unittest.TestCase):
+    base = "d" * 40
+    preview = "f" * 40
     update = ("PUT", f"/repos/{REPO}/pulls/1/update-branch", {"expected_head_sha": SHA})
     bot = {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}
     outdated = "Base branch advanced since this head was built; update the branch first"
@@ -30,14 +32,17 @@ class BaseUpdateTests(unittest.TestCase):
         ])
 
     def gate_run(self, *, owner=False, comments=(), extra=None, reasons=(), statuses=(), runs=(ok_run,)):
-        base = "d" * 40
-        pull = pr(base={"ref": "main", "sha": base}, labels=[{"name": "owner-approved"}] if owner else [])
+        pull = pr(base={"ref": "main", "sha": self.base}, merge_commit_sha=self.preview,
+                  labels=[{"name": "owner-approved"}] if owner else [])
         data = {
             f"/repos/{REPO}/issues/1/timeline": [
                 {"event": "committed", "sha": SHA},
                 {"event": "labeled", "label": {"name": "owner-approved"}, "actor": {"login": "boss"}},
             ],
-            f"/repos/{REPO}/compare/{base}...{SHA}": carry_diff(),
+            f"/repos/{REPO}/git/ref/heads/main": {"object": {"sha": self.base}},
+            f"/repos/{REPO}/git/commits/{self.preview}": {"parents": [{"sha": self.base}, {"sha": SHA}]},
+            f"/repos/{REPO}/compare/{self.base}...{SHA}": carry_diff(),
+            f"/repos/{REPO}/compare/{self.base}...{self.preview}": carry_diff(start=42),
             **(extra or {}),
         }
         policy = {"autoland": {"ai_review_wait_minutes": 0}}
@@ -65,6 +70,53 @@ class BaseUpdateTests(unittest.TestCase):
                     self.assertIn(al.normalized_patch_id(carry_diff()), comment["body"])
                 again, _ = self.gate_run(owner=owner, comments=[comment])
                 self.assertEqual(again.writes, [])
+
+    def test_owner_update_stops_before_context_drift_or_stale_preview(self):
+        # Only a nearby context line changed on base. The +/- lines still match.
+        drift = carry_diff().replace(" keep\n", " nearby\n", 1)
+        preview_diff = f"/repos/{REPO}/compare/{self.base}...{self.preview}"
+        preview_commit = f"/repos/{REPO}/git/commits/{self.preview}"
+        for extra in (
+            {preview_diff: drift},
+            {preview_diff: None},
+            {preview_commit: None},
+            {preview_commit: {"parents": [{"sha": self.base}, {"sha": "1" * 40}]}},
+            {f"/repos/{REPO}/git/ref/heads/main": {"object": {"sha": "2" * 40}}},
+        ):
+            with self.subTest(extra=extra):
+                fake, result = self.gate_run(owner=True, extra=extra)
+                self.assertIn("needs human", result)
+                self.assertNotIn(self.update, fake.writes)
+                body = self.state_comment(fake)["body"]
+                self.assertIn("update branch manually", body)
+                self.assertNotIn("owner_approved_carry", body)
+
+    def test_private_update_rechecks_actual_merge_after_matching_preview(self):
+        fake, _ = self.gate_run(owner=True, extra={("status", *self.update[:2]): 202})
+        self.assertIn(self.update, fake.writes)
+        comment = self.state_comment(fake)
+        coord = al.Coordinator({"AGENTOPS_OWNER_LOGIN": "boss"})
+        # The base can advance between preflight and the asynchronous update.
+        base, head = "b" * 40, "e" * 40
+        pull = pr(head={"sha": head}, base={"ref": "main", "sha": base})
+        fake.routes[f"/repos/{REPO}/compare/{base}...{SHA}"] = carry_diff()
+        fake.routes[f"/repos/{REPO}/issues/1/timeline"].append({"event": "committed", "sha": head})
+        fake.routes[f"/repos/{REPO}/commits/{head}"] = {
+            "parents": [{"sha": SHA}, {"sha": base}],
+            "committer": {"login": "web-flow"}, "commit": {"verification": {"verified": True}},
+        }
+        for diff, expected in (
+            (carry_diff(start=42), True),
+            (carry_diff(start=42).replace(" keep\n", " nearby\n", 1), False),
+            (carry_diff(start=42, body=("-old", "+edited")), False),
+        ):
+            with self.subTest(diff=diff):
+                _, state = coord.state(fake, REPO, 1, comments=[comment])
+                fake.routes[f"/repos/{REPO}/compare/{base}...{head}"] = diff
+                approved = coord.is_owner_approved(fake, REPO, 1, head, {"owner-approved"}, {},
+                                                   st=state, pr=pull)
+                self.assertEqual(approved, expected)
+                self.assertEqual("owner_approval_carried" in state, expected)
 
     def test_gate_update_refused_escalates_once_without_carry(self):
         for owner in (False, True):

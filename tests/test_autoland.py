@@ -1516,22 +1516,28 @@ class AutolandTests(unittest.TestCase):
              "actor": {"login": "boss", "type": "User"}},
         ]
         # Step 1: Verified owner-approved behind PR (no require_owner_approval_on_r2) auto-updates and saves carry state.
+        preview = "f" * 40
         behind_pr = pr(
+            merge_commit_sha=preview,
             mergeable_state="behind",
             changed_files=1,
             base={"ref": "main", "sha": base_sha, "repo": {"default_branch": "main"}},
             labels=[{"name": "owner-approved"}],
         )
+        before = {
+            f"/repos/{REPO}/issues/1/timeline": owner_timeline_before,
+            f"/repos/{REPO}/pulls/1/files": pr_files,
+            f"/repos/{REPO}/git/ref/heads/main": {"object": {"sha": base_sha}},
+            f"/repos/{REPO}/git/commits/{preview}": {"parents": [{"sha": base_sha}, {"sha": SHA}]},
+            compare(SHA): approved_diff,
+            compare(preview): merged_diff,
+        }
         r1 = routes(
             behind_pr,
             [ok_run],
             [ai_ok, risk_ok],
             policy={"autoland": {"merge_deploys": True}, "require_owner_approval_on_r2": False},
-            extra={
-                f"/repos/{REPO}/issues/1/timeline": owner_timeline_before,
-                f"/repos/{REPO}/pulls/1/files": pr_files,
-                compare(SHA): approved_diff,
-            },
+            extra=before,
         )
         _, fake1, res1 = run(r1)
         self.assertEqual(res1, "updated owner-approved branch with base")
@@ -1632,11 +1638,7 @@ class AutolandTests(unittest.TestCase):
             [ok_run],
             [ai_ok, risk_ok],
             policy={"autoland": {"merge_deploys": True}, "require_owner_approval_on_r2": True},
-            extra={
-                f"/repos/{REPO}/issues/1/timeline": owner_timeline_before,
-                f"/repos/{REPO}/pulls/1/files": pr_files,
-                compare(SHA): approved_diff,
-            },
+            extra=before,
         )
         _, fake_strict, res_strict = run(r_strict)
         self.assertEqual(res_strict, "updated owner-approved branch with base")
@@ -1648,11 +1650,7 @@ class AutolandTests(unittest.TestCase):
             [ok_run],
             [ai_ok, risk_unapproved],
             policy={"autoland": {"merge_deploys": True}, "require_owner_approval_on_r2": True},
-            extra={
-                f"/repos/{REPO}/issues/1/timeline": owner_timeline_before,
-                f"/repos/{REPO}/pulls/1/files": pr_files,
-                compare(SHA): approved_diff,
-            },
+            extra=before,
         )
         _, fake_unapproved, res_unapproved = run(r_unapproved)
         self.assertIn("needs human", res_unapproved)

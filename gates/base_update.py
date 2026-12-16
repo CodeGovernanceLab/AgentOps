@@ -1,6 +1,7 @@
 """Base-outdated detection and the single behind-base branch update path for Autoland."""
 
 import re
+from urllib.parse import quote
 
 GATE_OUTDATED = "Base branch advanced since this head was built; update the branch first"
 MANUAL = "branch is behind base while owner-approved; update branch manually to avoid silently invalidating approval"
@@ -58,6 +59,27 @@ def _can_carry(coord, gh, repo, n, pr, labels, st, pol, statuses, sha):
             and coord.is_owner_approved(gh, repo, n, sha, labels, statuses, st=st, pr=pr))
 
 
+def _carry_patch_id(coord, gh, repo, pr, sha):
+    """Require GitHub's test merge to preserve the approved diff before updating."""
+    base = pr["base"].get("sha") or ""
+    preview = pr.get("merge_commit_sha") or ""
+    if not re.fullmatch(r"[0-9a-f]{40}", preview):
+        return None
+    # The open PR's test merge has the opposite parent order to update-branch.
+    commit = gh.get(f"/repos/{repo}/git/commits/{preview}") or {}
+    if [p.get("sha") for p in commit.get("parents") or []] != [base, sha]:
+        return None
+    # Comparing base...head alone uses the old merge base and misses changes
+    # to hunk context that will appear in the updated branch's own diff.
+    approved = coord.pr_patch_id(gh, repo, base, sha)
+    if not approved or approved != coord.pr_patch_id(gh, repo, base, preview):
+        return None
+    # The PR snapshot and preview can both lag the branch update target.
+    ref = quote(pr["base"]["ref"], safe="/")
+    live = gh.get(f"/repos/{repo}/git/ref/heads/{ref}") or {}
+    return approved if (live.get("object") or {}).get("sha") == base else None
+
+
 def _record_update(coord, gh, repo, n, cid, st, pr, sha, patch_id):
     if not patch_id:
         coord.save_state(gh, repo, n, cid, st, f"updated branch `{sha[:7]}` with base")
@@ -83,7 +105,7 @@ def update_behind_branch(coord, gh, repo, n, pr, labels, cid, st, pol, runs, sta
         return coord.escalate(gh, repo, n, labels, cid, st, MANUAL, context=ctx)
     if coord._pr_touches_funds_path(gh, repo, n, pol, expected_count=pr.get("changed_files")):
         return coord._skip_funds_update_branch(gh, repo, n, pr, cid, st, sha)
-    patch_id = coord.pr_patch_id(gh, repo, pr["base"].get("sha") or "", sha) if approved else ""
+    patch_id = _carry_patch_id(coord, gh, repo, pr, sha) if approved else ""
     if approved and not patch_id:
         return coord.escalate(gh, repo, n, labels, cid, st, MANUAL, context=ctx)
     status, _ = coord.act(gh, "PUT", f"/repos/{repo}/pulls/{n}/update-branch", {"expected_head_sha": sha})
