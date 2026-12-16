@@ -17,7 +17,7 @@ import {
   resolveOwnerPat,
   tgApi,
 } from "./telegram.js";
-import { closedText, withStatus } from "./pr_state.js";
+import { closedText } from "./pr_state.js";
 
 const enc = new TextEncoder();
 const INITIAL_TTL_SEC = 72 * 3600;
@@ -207,11 +207,11 @@ async function latestDecisionMarker(fetchImpl, pat, item) {
 }
 
 // Returns {ok:true} or {ok:false, reason} with reason one of COPY.reasons keys.
-export async function validateReadyPr(fetchImpl, pat, item) {
+export async function validateReadyPr(fetchImpl, pat, item, locale = "en") {
   const live = await ghPat(fetchImpl, "GET", `/repos/${item.repo}/pulls/${item.pr}`, pat, undefined, "batch_pr_get");
   if (!live.ok || !live.data) return { ok: false, reason: "api_error" };
   if (live.data.state !== "open" || live.data.merged || live.data.merged_at) {
-    return { ok: false, reason: "closed", status: closedText(live.data) };
+    return { ok: false, reason: "closed", status: closedText(live.data, locale) };
   }
   if (live.data.draft) return { ok: false, reason: "hold" };
   if (String(live.data.head?.sha || "").toLowerCase() !== String(item.head).toLowerCase()) return { ok: false, reason: "head_changed" };
@@ -236,7 +236,7 @@ export function batchItem(card, nowSec) {
   const { repo, pr, head_sha: head } = card.meta;
   return {
     key: repo + "#" + pr, repo, pr, head, org: orgOf(repo),
-    summary: clip(card.summary || card.text.split("\n")[0], 110),
+    heading: card.heading, summary: clip(card.summary || card.text.split("\n")[0], 110),
     risk: clip(card.risk || "", 90), daily: !!card.daily, tier: card.tier, required: card.required || [],
     ts: nowSec, exp: nowSec + INITIAL_TTL_SEC,
   };
@@ -253,7 +253,7 @@ export function renderBatchText(batch, localeRaw, extra = []) {
   if (!act.length) return t.complete;
   if (batch.used) return extra.length ? extra.filter(Boolean).join("\n") : t.complete;
   const refs = batch.items.map(it => {
-    const ref = (it.tier === "YELLOW" ? "[YELLOW] " : "") + it.repo + "#" + it.pr;
+    const ref = (it.tier === "YELLOW" ? "[YELLOW] " : "") + it.repo.split("/").pop() + "#" + it.pr;
     if (it.skipped) return ref + " (" + shortSha(it.head) + ") " + (it.status || t.skippedMark);
     return ref + " · " + it.summary + " · " + shortSha(it.head);
   });
@@ -321,7 +321,9 @@ export async function maybeBatchCard(env, card, opts = {}) {
   if (!owners.includes(org)) return none;
   const pat = resolveOwnerPat(env, meta.repo);
   if (!pat) return none;
-  const first = await validateReadyPr(fetchImpl, pat, { repo: meta.repo, pr: meta.pr, head: meta.head_sha });
+  const locale = resolveLocale(opts.locale || env.TELEGRAM_LOCALE);
+  const first = await validateReadyPr(fetchImpl, pat, { repo: meta.repo, pr: meta.pr, head: meta.head_sha }, locale);
+  if (first.reason === "closed") return { handled: false, closed: true };
   if (!first.ok) return none; // not READY: today's single card behaviour
   const item = batchItem(card, nowSec);
   const added = await store.call("pool_add", { item, nowSec });
@@ -336,7 +338,7 @@ export async function maybeBatchCard(env, card, opts = {}) {
     if (other.key === item.key) continue;
     const otherPat = resolveOwnerPat(env, other.repo);
     if (!owners.includes(other.org) || !otherPat) continue;
-    const v = await validateReadyPr(fetchImpl, otherPat, other);
+    const v = await validateReadyPr(fetchImpl, otherPat, other, locale);
     if (v.ok) ready.push(other);
     else if (v.reason === "deploy") await revokeDeploy(env, store, other, fetchImpl, nowSec);
     else if (v.reason !== "api_error") stale.push(other.key);
@@ -347,7 +349,6 @@ export async function maybeBatchCard(env, card, opts = {}) {
   const token = String(env.TELEGRAM_BOT_TOKEN || "").trim();
   const chatId = String(env.TELEGRAM_CHAT_ID || "").trim();
   if (!token || !chatId) return { handled: false, afterSend };
-  const locale = resolveLocale(opts.locale || env.TELEGRAM_LOCALE);
 
   const active = (await store.call("batch_active", { nowSec })).batch;
   if (!active && ready.length < 2) return { handled: false, afterSend };
@@ -417,6 +418,23 @@ async function publishBatch(env, store, batch, locale, nowSec, fetchImpl) {
   }
 }
 
+async function showBatchConfirmation(batch, locale, secret, nowSec, edit) {
+  const n = activeItems(batch).length;
+  if (!n) return false;
+  const t = COPY[locale];
+  const { id, ver } = batch;
+  const confirmExp = nowSec + CONFIRM_TTL_SEC;
+  const lines = renderBatchText(batch, locale).split("\n").slice(0, 2);
+  lines.push(t.confirmHeader + " · " + t.confirmEffect(n));
+  await edit(lines.join("\n"), {
+    inline_keyboard: [[
+      { text: t.btnConfirm(n), callback_data: await signBatchCallback(secret, "A", id, ver, confirmExp) },
+      { text: t.btnCancel, callback_data: await signBatchCallback(secret, "x", id, ver, confirmExp) },
+    ]],
+  });
+  return true;
+}
+
 // ---- callbacks ----
 export async function handleBatchCallback({ cb, env, fetchImpl, nowSec, secret, locale, owners, answer, edit }) {
   const t = COPY[locale];
@@ -453,11 +471,7 @@ export async function handleBatchCallback({ cb, env, fetchImpl, nowSec, secret, 
   if (/^s[0-9]$/.test(op)) {
     const res = await store.call("batch_skip", { id, index: Number(op.slice(1)), ver, nowSec });
     if (!res.ok) return refuse(res);
-    const left = activeItems(res.batch).length;
-    await edit(
-      renderBatchText(res.batch, locale),
-      left ? await buildBatchKeyboard(res.batch, secret, locale, nowSec) : { inline_keyboard: [] },
-    );
+    await edit(renderBatchText(res.batch, locale), await buildBatchKeyboard(res.batch, secret, locale, nowSec));
     await answer(t.toastSkipped);
     return ok();
   }
@@ -466,18 +480,7 @@ export async function handleBatchCallback({ cb, env, fetchImpl, nowSec, secret, 
     const got = await store.call("batch_get", { id, nowSec });
     if (!got.ok) return refuse(got);
     if (got.batch.ver !== ver) return refuse({ ok: false, error: "stale_ver", batch: got.batch });
-    const n = activeItems(got.batch).length;
-    if (!n) return refuse({ ok: false, error: "not_found" });
-    const confirmExp = nowSec + CONFIRM_TTL_SEC;
-    await edit(
-      withStatus(renderBatchText(got.batch, locale), t.confirmHeader + " · " + t.confirmEffect(n)),
-      {
-        inline_keyboard: [[
-          { text: t.btnConfirm(n), callback_data: await signBatchCallback(secret, "A", id, ver, confirmExp) },
-          { text: t.btnCancel, callback_data: await signBatchCallback(secret, "x", id, ver, confirmExp) },
-        ]],
-      },
-    );
+    if (!await showBatchConfirmation(got.batch, locale, secret, nowSec, edit)) return refuse({ ok: false, error: "not_found" });
     await answer(t.toastStep2);
     return ok();
   }
@@ -490,7 +493,7 @@ export async function handleBatchCallback({ cb, env, fetchImpl, nowSec, secret, 
     const doneKeys = [];
     let approved = 0;
     for (const item of claim.items) {
-      const ref = `${item.repo}#${item.pr}`;
+      const ref = `${item.repo.split("/").pop()}#${item.pr}`;
       const sha = shortSha(item.head);
       doneKeys.push(item.key);
       const skip = (reason) => lines.push(t.skipped(ref, sha, t.reasons[reason] || reason));
@@ -498,7 +501,7 @@ export async function handleBatchCallback({ cb, env, fetchImpl, nowSec, secret, 
       const pat = resolveOwnerPat(env, item.repo);
       if (!pat) { skip("no_pat"); continue; }
       // Re-read the PR and validate immediately before this item's own write.
-      const v = await validateReadyPr(fetchImpl, pat, item);
+      const v = await validateReadyPr(fetchImpl, pat, item, locale);
       if (!v.ok) { skip(v.status || v.reason); continue; }
       const res = await addOwnerApprovedLabel(fetchImpl, pat, item.repo, item.pr);
       if (!res.ok) { skip("write_failed"); continue; }

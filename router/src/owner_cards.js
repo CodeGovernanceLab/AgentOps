@@ -1,7 +1,8 @@
 import { batchStoreClient } from "./batch_store.js";
 import { executeOwnerAction } from "./owner_actions.js";
 import { callbackMac } from "./signature.js";
-import { clip, constantTimeEqual, resolveLocale, tgApi } from "./telegram_api.js";
+import { prHeading } from "./pr_state.js";
+import { constantTimeEqual, resolveLocale, tgApi } from "./telegram_api.js";
 
 const COPY = {
   zh: {
@@ -24,12 +25,10 @@ const COPY = {
 };
 
 function text(card, t, result) {
-  const ref = card.repo + "#" + card.pr + " · " + card.head.slice(0, 8);
-  const title = clip(String(card.title || "").replace(/\s+/g, " ").trim(), 65);
   let action = card.changesWorkflow ? t.workflow : t[card.kind];
   if (card.stage === "confirm") action = card.kind === "renew" ? t.replace : t.confirm;
-  const risk = card.deploy ? t.deploy : "";
-  return [ref, title, risk, result || action].filter(Boolean).join("\n");
+  const risk = card.deploy && !result ? t.deploy + "\n" : "";
+  return prHeading(card) + "\n\n" + risk + (result || action) + " · " + card.head.slice(0, 8);
 }
 
 async function signed(secret, op, { id, ver }) {
