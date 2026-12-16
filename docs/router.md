@@ -243,7 +243,13 @@ eight items to `/daily` on that origin. The router checks a purpose-specific HMA
 using the shared bot token, a five-minute timestamp, the chat and allowed owners.
 The endpoint can only send cards. Two or more eligible items share the existing
 batch approval flow. A single eligible item gets its own card. If interactive delivery
-is unavailable, the digest sends review links directly to the configured chat.
+is unavailable, the digest sends linked PR numbers and short titles directly to the chat.
+
+The Coordinator gets one summary grouped by reason, with the oldest PR in each
+group and a link to the full list in the Actions run summary when available.
+After delivery, one Coordinator state comment stores the set hash and send time.
+An unchanged set of PRs and reasons stays quiet for seven days. CI timeouts
+still appear only once per head.
 
 Successful Builder ops requests with a note are grouped by the same Durable Object
 in fixed ten-minute UTC windows. The router reads the signed Coordinator result
