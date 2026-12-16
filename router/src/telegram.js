@@ -1,7 +1,7 @@
 // Telegram i18n formatting, signed callback tokens, and two-step owner approval handler.
 
 import { closedText, prHeading, withStatus } from "./pr_state.js";
-import { handleBatchCallback } from "./batch.js";
+import { handleBatchCallback, updatePrCards } from "./batch.js";
 import { handleDeployCallback } from "./deploy_events.js";
 import { addOwnerApprovedLabel, callbackMethods, clip, displayLine, constantTimeEqual, ghPat, resolveLocale, resolveOwnerPat } from "./telegram_api.js";
 export * from "./telegram_api.js";
@@ -498,7 +498,7 @@ async function validatePr(ctx) {
     return new Response("ok\n", { status: 200 });
   }
 
-  return applyPrAction({ ...ctx, pat });
+  return applyPrAction({ ...ctx, pat, liveHead });
 }
 
 async function applyPrAction(ctx) {
@@ -542,20 +542,27 @@ async function applyPrAction(ctx) {
     return new Response("ok\n", { status: 200 });
   }
 
-  return writePrAction(ctx, shortSha);
+  return writePrAction(ctx);
 }
 
-async function writePrAction(ctx, shortSha) {
+async function writePrAction(ctx) {
   const { verified, target: { repo, pr }, fetchImpl, pat, answer, edit, t, baseText } = ctx;
+  const finish = async (status, label) => {
+    const change = { key: repo + "#" + pr, head: ctx.liveHead, action: label ? "labeled" : "closed", label, status };
+    await updatePrCards(ctx.env, change, ctx.locale, fetchImpl, ctx.nowSec, ctx.cb.message.message_id)
+      .catch(() => console.warn("Single PR card sync failed"));
+    const head = label === "owner-approved" ? ctx.liveHead : undefined;
+    await edit(withStatus(baseText, status, head), { inline_keyboard: [] }).catch(() => console.warn("PR card edit failed"));
+    await answer(t.toastDone);
+    return new Response("ok\n", { status: 200 });
+  };
   if (verified.op === "h") {
     const res = await ghPat(fetchImpl, "POST", `/repos/${repo}/issues/${pr}/labels`, pat, { labels: ["do-not-merge/hold"] }, "pr_add_hold_label");
     if (!res.ok) {
       await answer(`GitHub API error (${res.status})`, true);
       return new Response("ok\n", { status: 200 });
     }
-    await edit(withStatus(baseText, t.doneHeld), { inline_keyboard: [] });
-    await answer(t.toastDone);
-    return new Response("ok\n", { status: 200 });
+    return finish(t.doneHeld, "do-not-merge/hold");
   }
 
   // Approve ONLY adds `owner-approved` and NEVER merges or removes labels.
@@ -565,9 +572,7 @@ async function writePrAction(ctx, shortSha) {
       await answer(`GitHub API error (${addRes.status})`, true);
       return new Response("ok\n", { status: 200 });
     }
-    await edit(withStatus(baseText, t.doneApproved, shortSha), { inline_keyboard: [] });
-    await answer(t.toastDone);
-    return new Response("ok\n", { status: 200 });
+    return finish(t.doneApproved, "owner-approved");
   }
 
   if (verified.op === "C") {
@@ -576,9 +581,7 @@ async function writePrAction(ctx, shortSha) {
       await answer(`GitHub API error (${closeRes.status})`, true);
       return new Response("ok\n", { status: 200 });
     }
-    await edit(withStatus(baseText, t.doneClosed), { inline_keyboard: [] });
-    await answer(t.toastDone);
-    return new Response("ok\n", { status: 200 });
+    return finish(t.doneClosed);
   }
 
   return new Response("ok\n", { status: 200 });

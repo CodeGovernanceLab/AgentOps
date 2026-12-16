@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import worker, { buildDecisionCardPayload, handleTelegramWebhook } from "../src/index.js";
 import { BatchStoreCore } from "../src/batch_store.js";
+import { remember, updateNotifications } from "../src/notifications.js";
+import { reserveDelivery } from "../src/owner_cards.js";
 import {
   buildBatchKeyboard,
   evaluateLiveCi,
@@ -191,7 +193,23 @@ test("batch happy path: second READY card forms ONE batch card; two-step confirm
   assert.equal(world.writes.length, 0, "step one writes nothing");
   const confirm = findBtn(lastEdit(step2.calls).reply_markup, /Confirm approve 2/);
 
+  const second = cardFor("acme/app", 2, sha("b"));
+  await remember(env, second, 56);
+  for (const [kind, messageId] of [["decision", 56], ["review", 57], ["update", 58]]) {
+    const d = await reserveDelivery(env, { kind, repo: second.repo, pr: 2, head: sha("b"), title: "PR 2" });
+    await d.finish("sent", messageId);
+  }
   const done = await tap(env, world, confirm.callback_data);
+  const edits = done.calls.filter(([m]) => m === "editMessageText").map(([, data]) => data);
+  assert.deepEqual(edits.map(e => e.message_id), [55, 56, 57, 58, 101]);
+  for (const e of edits.slice(0, -1)) {
+    assert.match(e.text, /^.*app #(\d)\nPR \1\n\n✅ Approved in batch, awaiting checks$/);
+    assert.deepEqual(e.reply_markup.inline_keyboard, []);
+  }
+  const count = world.tg.length;
+  await updateNotifications("pull_request", { action: "labeled", label: { name: "owner-approved" },
+    repository: { full_name: second.repo }, pull_request: { number: 2, head: { sha: sha("b") } } }, env, world.fetchImpl);
+  assert.equal(world.tg.length, count);
   assert.deepEqual(world.writes.map((w) => [w.repo, w.pr, w.labels]), [
     ["acme/app", 1, ["owner-approved"]],
     ["acme/app", 2, ["owner-approved"]],
@@ -222,6 +240,7 @@ test("stale head, hold, closed and non-green items are skipped and reported; the
   world.prs.get("acme/app#4").ci = "red";
   const done = await tap(env, world, confirm.callback_data);
   assert.equal(world.writes.length, 0);
+  assert.deepEqual(done.calls.filter(([m]) => m === "editMessageText").map(([, e]) => e.message_id), [101]);
   const text = lastEdit(done.calls).text;
   assert.match(text, /app #1 Skipped: head changed/);
   assert.match(text, /app #2 Skipped: on hold/);
@@ -545,7 +564,6 @@ test("signed daily digest batches current RED and escalated YELLOW only, with ma
 
 test("a signed close updates both the original single card and the batch, invalidating the old version", async () => {
   const { world, env } = await setupTwo();
-  const { remember } = await import("../src/notifications.js");
   await remember(env, cardFor("acme/app", 1, sha("a")), 55);
   const btn = findBtn(batchMessage(world).reply_markup, /Approve all 2/);
   const body = JSON.stringify({ action: "closed", repository: { full_name: "acme/app" },

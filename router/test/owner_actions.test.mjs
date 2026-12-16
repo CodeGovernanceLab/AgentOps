@@ -346,8 +346,11 @@ test("B: a different green check fingerprint replaces the waiting card exactly o
   w.check.id++;
   await Promise.all([w.emit(), w.emit()]);
   assert.equal(w.sendMessage.length, 2);
+  assert.equal(w.last().message_id, w.sendMessage[0].message_id);
+  assert.match(w.last().text, /Change rules for this project\n\n🔄 状态已变，请查看最新卡片$/);
+  assert.deepEqual(buttons(w.last()), []);
   await tap(w, w.sendMessage[0]);
-  assert.equal(w.editMessageText.length, 0);
+  assert.equal(w.editMessageText.length, 1);
   await tap(w, w.sendMessage[1]);
   card(w.last(), "✅ 确认");
 });

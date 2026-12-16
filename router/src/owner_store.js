@@ -41,7 +41,7 @@ async function reserve(storage, { item, now, chat }) {
   await storage.put(key, record);
   await storage.put(pointer(id), key);
   if (old) await storage.delete(pointer(old.id));
-  return { ok: true, record };
+  return { ok: true, record, replaced: pendingMessage(old) };
 }
 
 async function release(storage, key, card, reviewed) {
@@ -91,12 +91,19 @@ function transition(card, op, now) {
   return op === "A" ? { ...next, stage: "used" } : null;
 }
 
+function pendingMessage(card) {
+  if (!card?.messageId || card.stage === "used") return;
+  return { chat_id: card.chat, message_id: card.messageId, text: card.heading || prHeading(card), head: card.head };
+}
+
 function invalidated(card, change) {
   if (!card) return false;
   if (card.stage === "used") return change.action === "closed";
   if (change.action === "synchronize") return card.head !== change.head;
   if (change.head !== card.head && change.action !== "closed") return false;
-  if (change.action === "labeled" && change.label === "owner-approved") return card.kind === "decision";
+  if (change.action === "labeled" && change.label === "owner-approved") {
+    return change.batchApproved || card.kind === "decision";
+  }
   return true;
 }
 
@@ -110,8 +117,7 @@ export async function invalidateOwnerCards(storage, change, cards) {
     if (!invalidated(card, change)) continue;
     await storage.delete(key);
     await storage.delete(pointer(card.id));
-    if (card.stage !== "used" && card.kind !== "decision" && card.messageId) {
-      cards.push({ chat_id: card.chat, message_id: card.messageId, text: prHeading(card), head: card.head });
-    }
+    const message = pendingMessage(card);
+    if (message) cards.push(message);
   }
 }

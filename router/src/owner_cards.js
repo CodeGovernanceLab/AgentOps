@@ -1,7 +1,7 @@
 import { batchStoreClient } from "./batch_store.js";
 import { executeOwnerAction } from "./owner_actions.js";
 import { callbackMac } from "./signature.js";
-import { prHeading } from "./pr_state.js";
+import { prHeading, withStatus } from "./pr_state.js";
 import { constantTimeEqual, resolveLocale, tgApi } from "./telegram_api.js";
 
 const COPY = {
@@ -62,19 +62,28 @@ async function keyboard(card, t, secret) {
   return { inline_keyboard: [[action, diff]] };
 }
 
-export async function reserveDelivery(env, item) {
+export async function reserveDelivery(env, item, fetchImpl = fetch) {
   const store = batchStoreClient(env);
   if (!store) return null;
   const now = Math.floor(Date.now() / 1000);
   const args = { op: "reserve", item, now, chat: String(env.TELEGRAM_CHAT_ID) };
-  const { record } = await store.call("owner", args);
+  const { record, replaced } = await store.call("owner", args);
   if (!record) return null;
+  if (replaced && env.TELEGRAM_CHAT_ID && String(replaced.chat_id) === args.chat) {
+    const status = resolveLocale(env.TELEGRAM_LOCALE) === "zh" ? "🔄 状态已变，请查看最新卡片" : "🔄 Status changed. Check the latest card.";
+    await tgApi(fetchImpl, env.TELEGRAM_BOT_TOKEN, "editMessageText", {
+      chat_id: args.chat, message_id: replaced.message_id, text: withStatus(replaced.text, status),
+      disable_web_page_preview: true, reply_markup: { inline_keyboard: [] },
+    }).catch(() => console.warn("Replaced Owner card edit failed"));
+  }
   const finish = (op, messageId) => store.call("owner", { op, messageId, id: record.id, ver: record.ver });
   return { record, finish };
 }
 
-export function reserveDecision(env, meta) {
-  return reserveDelivery(env, { kind: "decision", repo: meta.repo, pr: meta.pr, head: meta.head_sha, deploy: meta.deploy });
+export function reserveDecision(env, meta, heading, fetchImpl) {
+  return reserveDelivery(env, {
+    kind: "decision", repo: meta.repo, pr: meta.pr, head: meta.head_sha, deploy: meta.deploy, heading,
+  }, fetchImpl);
 }
 
 export async function sendReserved(deliveries, send) {
@@ -92,7 +101,7 @@ export async function sendReserved(deliveries, send) {
 }
 
 export async function publishOwnerCard(env, item, fetchImpl) {
-  const delivery = await reserveDelivery(env, item);
+  const delivery = await reserveDelivery(env, item, fetchImpl);
   if (!delivery) return false;
   const { record } = delivery;
   const t = COPY[resolveLocale(env.TELEGRAM_LOCALE)];
@@ -115,7 +124,7 @@ async function applyCallback(ctx, record, t, store) {
     await store.call("owner", { op: "release", id: record.id, ver: record.ver, reviewed: result.reviewed });
   }
   const buttons = result.updateOnGitHub ? [[githubUpdateButton(record, t)]] : [];
-  await edit(text(record, t, result), { inline_keyboard: buttons });
+  await edit(text(record, t, result), { inline_keyboard: buttons }).catch(() => console.warn("Owner card edit failed"));
   await answer(result.text);
 }
 

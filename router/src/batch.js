@@ -18,7 +18,7 @@ import {
   resolveOwnerPat,
   tgApi,
 } from "./telegram.js";
-import { closedText } from "./pr_state.js";
+import { closedText, withStatus } from "./pr_state.js";
 
 const enc = new TextEncoder();
 const INITIAL_TTL_SEC = 72 * 3600;
@@ -50,6 +50,7 @@ const COPY = {
     resultHeader: (n, total) => `${n ? "✅" : "⚠️"} Batch result · ${n} of ${total} approved`,
     resultStatus: n => n ? "Status: Approved PRs merge after checks pass" : "Status: No PRs approved",
     approved: (ref, sha) => `· ${ref} Approved · ${sha}`,
+    batchApproved: "✅ Approved in batch, awaiting checks",
     skipped: (ref, why) => `· ${ref} Skipped: ${why}`,
     reasons: {
       deploy: "deploy-marked PR (single card only)",
@@ -87,6 +88,7 @@ const COPY = {
     resultHeader: (n, total) => `${n ? "✅" : "⚠️"} 批量审批 · 已批准 ${n}/${total} 项`,
     resultStatus: n => n ? "状态：已批准项待检查通过后自动合并" : "状态：本次未批准任何 PR",
     approved: (ref, sha) => `· ${ref} 已批准 · ${sha}`,
+    batchApproved: "✅ 已在批量中批准，等待检查",
     skipped: (ref, why) => `· ${ref} 已跳过：${why}`,
     reasons: {
       deploy: "涉及部署，请单独审批",
@@ -292,6 +294,32 @@ export async function buildBatchKeyboard(batch, secret, localeRaw, nowSec) {
   return { inline_keyboard: rows };
 }
 
+// Callbacks and webhooks share the same serialized transition. The callback
+// edits its own message separately, even when tracking is unavailable.
+export async function updatePrCards(env, change, locale, fetchImpl, nowSec = Math.floor(Date.now() / 1000), sourceId) {
+  const store = batchStoreClient(env);
+  if (!store) return;
+  const { cards, batches } = await store.call("pr_change", { ...change, nowSec });
+  const chat = String(env.TELEGRAM_CHAT_ID || "").trim();
+  const seen = new Set([String(sourceId)]);
+  const edit = async (msg, text, reply_markup = { inline_keyboard: [] }) => {
+    if (!chat || String(msg.chat_id) !== chat || seen.has(String(msg.message_id))) return;
+    seen.add(String(msg.message_id));
+    await tgApi(fetchImpl, env.TELEGRAM_BOT_TOKEN, "editMessageText", {
+      chat_id: chat, message_id: msg.message_id, text, reply_markup, disable_web_page_preview: true,
+    }).catch(() => console.warn("PR card edit failed"));
+  };
+  const approved = change.action === "labeled" && change.label === OWNER_LABEL && !change.batchApproved;
+  for (const card of cards) {
+    await edit(card, withStatus(card.text, change.status, approved ? change.head || card.head : undefined));
+  }
+  for (const b of batches) {
+    const kb = !b.used && !b.expired && env.TELEGRAM_WEBHOOK_SECRET
+      ? await buildBatchKeyboard(b, env.TELEGRAM_WEBHOOK_SECRET, locale, nowSec) : undefined;
+    await edit(b, renderBatchText(b, locale), kb);
+  }
+}
+
 // Remove a deploy-marked PR from the pool and the active batch, and refresh the batch card.
 async function revokeDeploy(env, store, ref, fetchImpl, nowSec) {
   const key = ref.key || `${ref.repo}#${ref.pr}`;
@@ -299,18 +327,19 @@ async function revokeDeploy(env, store, ref, fetchImpl, nowSec) {
   const batch = res.batch;
   const token = String(env.TELEGRAM_BOT_TOKEN || "").trim();
   const secret = String(env.TELEGRAM_WEBHOOK_SECRET || "").trim();
-  if (!res.changed || !batch?.message_id || !token || !secret) return;
+  const chat = String(env.TELEGRAM_CHAT_ID || "").trim();
+  if (!res.changed || !batch?.message_id || !token || !secret || !chat || String(batch.chat_id) !== chat) return;
   const locale = resolveLocale(env.TELEGRAM_LOCALE);
   const left = activeItems(batch).length;
   try {
     await tgApi(fetchImpl, token, "editMessageText", {
-      chat_id: batch.chat_id || String(env.TELEGRAM_CHAT_ID || ""),
+      chat_id: chat,
       message_id: batch.message_id,
       text: renderBatchText(batch, locale),
       disable_web_page_preview: true,
       reply_markup: left ? await buildBatchKeyboard(batch, secret, locale, nowSec) : { inline_keyboard: [] },
     });
-  } catch { /* best effort; stale buttons are rejected by the version check */ }
+  } catch { console.warn("Batch refresh failed"); }
 }
 
 // ---- forming / updating the batch when a READY card arrives ----
@@ -381,12 +410,12 @@ export async function maybeBatchCard(env, card, opts = {}) {
   // Remove single-card buttons only once the replacement has been delivered.
   for (const it of batch.items) {
     const old = added.items.find((x) => x.key === it.key);
-    if (old?.single_msg) {
+    if (old?.single_msg && String(old.single_chat) === chatId) {
       try {
         await tgApi(fetchImpl, token, "editMessageReplyMarkup", {
-          chat_id: old.single_chat || chatId, message_id: old.single_msg, reply_markup: { inline_keyboard: [] },
+          chat_id: chatId, message_id: old.single_msg, reply_markup: { inline_keyboard: [] },
         });
-      } catch { /* best effort */ }
+      } catch { console.warn("PR card edit failed"); }
     }
   }
   return { handled: true, batch };
@@ -405,13 +434,13 @@ async function publishBatch(env, store, batch, locale, nowSec, fetchImpl) {
   const text = renderBatchText(batch, locale);
   const markup = await buildBatchKeyboard(batch, secret, locale, nowSec);
   let edited = false;
-  if (batch.message_id) {
+  if (chatId && batch.message_id && String(batch.chat_id) === String(chatId)) {
     try {
       await tgApi(fetchImpl, token, "editMessageText", {
-        chat_id: batch.chat_id || chatId, message_id: batch.message_id, text, disable_web_page_preview: true, reply_markup: markup,
+        chat_id: chatId, message_id: batch.message_id, text, disable_web_page_preview: true, reply_markup: markup,
       });
       edited = true;
-    } catch { edited = false; }
+    } catch { console.warn("Batch refresh failed"); }
   }
   if (!edited && !batch.used && activeItems(batch).length) {
     const sent = await tgApi(fetchImpl, token, "sendMessage", { chat_id: chatId, text, disable_web_page_preview: true, reply_markup: markup });
@@ -491,17 +520,14 @@ export async function handleBatchCallback({ cb, env, fetchImpl, nowSec, secret, 
     await answer(t.toastStep2);
     return ok();
   }
-
   if (op === "A") {
     // Atomic one-shot claim: a replay or a concurrent double confirm gets used/stale and writes nothing.
     const claim = await store.call("batch_claim", { id, ver, nowSec });
     if (!claim.ok) return refuse(claim);
     const lines = [];
-    const doneKeys = [];
     let approved = 0;
     for (const item of claim.items) {
       const ref = `${item.repo.split("/").pop()} #${item.pr}`;
-      doneKeys.push(item.key);
       const skip = (reason) => lines.push(t.skipped(ref, t.reasons[reason] || reason));
       if (!owners.includes(orgOf(item.repo))) { skip("org_not_allowed"); continue; }
       const pat = resolveOwnerPat(env, item.repo);
@@ -513,13 +539,16 @@ export async function handleBatchCallback({ cb, env, fetchImpl, nowSec, secret, 
       if (!res.ok) { skip("write_failed"); continue; }
       approved += 1;
       lines.push(t.approved(ref, shortSha(item.head)));
+      const change = { key: item.key, head: item.head, action: "labeled", label: OWNER_LABEL,
+        batchApproved: true, status: t.batchApproved };
+      await updatePrCards(env, change, locale, fetchImpl, nowSec, cb.message.message_id)
+        .catch(() => console.warn("Batch approval card sync failed"));
     }
-    await store.call("pool_remove", { keys: doneKeys });
+    await store.call("pool_remove", { keys: claim.items.map(i => i.key), heads: claim.items.map(i => i.head) });
     lines.push(t.resultStatus(approved));
     const base = renderBatchText(claim.batch, locale, [t.resultHeader(approved, claim.items.length), "", ...lines]);
-    await edit(base, { inline_keyboard: [] });
+    await edit(base, { inline_keyboard: [] }).catch(() => console.warn("Batch result edit failed"));
     await answer(approved ? t.toastDone : t.allSkipped, !approved);
-    return ok();
   }
   return ok();
 }
