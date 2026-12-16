@@ -7,7 +7,7 @@ several roles; its local config lists them.
 
 | Identity | Kind | Who uses it | Can | Cannot |
 | --- | --- | --- | --- | --- |
-| Builder App | GitHub App, 1-hour tokens | supervised workstation coding agents via `AgentOpsBroker` (Claude, dsh, Codex, Antigravity, ...) | push branches, open and update pull requests, comment | merge to the default branch, dispatch workflows, change settings or secrets |
+| Builder App | GitHub App, 1-hour tokens | supervised workstation coding agents via `AgentOpsBroker` (Claude Code, Codex, Antigravity, ...) | push branches, open and update pull requests, comment | merge to the default branch, dispatch workflows, change settings or secrets |
 | Autofix App (`agentops-autofix`) | GitHub App, 1-hour tokens | hosted `Builder autofix` workflow (`builder` environment) only | push fix commits to existing PR branches, read PRs, post/delete claim comments (`Contents: write`, `Issues: write`, `Pull requests: write`) | modify `.github/workflows/`, merge to default branch, dispatch workflows, change settings or secrets; never treated as supervised push proof on funds-path code |
 | Coordinator App | GitHub App, 1-hour tokens | the coordinator only | everything Builder can, plus add `agent-approved` and merge when checks are green | dispatch workflows, change settings, secrets, environments, or branch rules |
 | Owner | personal account | the owner | `owner-approved`, settings, secrets, IAM, deploys, money and trading switches | — |
@@ -68,9 +68,8 @@ why, and continue with the rest of the work.
 - Agents' private memory is a cache, not the source of truth: durable rules
   belong in this repository or in the organization `.github` repositories.
 
-## Executors
+## Credential-free hosts and central AI gateway
 
-Executors hold no GitHub or cloud credentials. `agentops-executor run` stages
-the worktree, sends the task through the gate, and applies the returned diff;
-the dispatching developer host then pushes and opens the pull request with the Builder identity, naming the executor in the commit
-author and in `## AI assistance`.
+- Development workstations hold no personal GitHub credentials and no Builder App private key; agents connect through `AgentOpsBroker` (local Unix socket proxy or revocable device token) to request short-lived, single-repository tokens.
+- Downstream workflow AI calls route through the central AI gateway (`CodeGovernanceLab/AiTaskService`, OIDC `refs/heads/main`) by scenario rather than storing vendor API keys in individual repositories.
+- Legacy remote executor tooling (`dsh` / `agentops-executor`) is retired.

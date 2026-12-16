@@ -8,6 +8,12 @@ MARKER_RE = re.compile(
     r"<!--\s*(ai-review-receipt:v1|codex-review-receipt:v1|codex-review-state:v1)\s+(\{.*?\})\s*-->",
     re.S,
 )
+CODEX_BADGE_RE = re.compile(r"!\[(P[0-3])\s+Badge\]", re.I)
+
+
+def extract_codex_badge_severities(body: str) -> list[str]:
+    """Extract normalized P0-P3 severities from Codex inline review badge markdown."""
+    return [m.group(1).upper() for m in CODEX_BADGE_RE.finditer(body or "")]
 
 
 def _normalize_codex_state(code_review: dict) -> dict | None:
