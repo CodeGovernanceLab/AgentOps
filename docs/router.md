@@ -62,7 +62,8 @@ agentops-router Cron Trigger (every 30 minutes)
 ## Behaviour
 
 - The router verifies the signature, maps the event to a pull request number or
-  head sha, and dispatches. It never merges and holds no merge logic.
+  head SHA, and dispatches. Only a confirmed Owner review and merge card can
+  request a merge directly from the router.
 - Default-branch check suites without a pull request are ignored, so Autoland's
   own runs do not trigger more runs.
 - Autoland runs evaluate once and exit; concurrent events for the same pull
@@ -99,11 +100,16 @@ in Telegram without opening GitHub:
    - `TELEGRAM_WEBHOOK_SECRET`: random secret token sent by Telegram in
      `X-Telegram-Bot-Api-Secret-Token` and used to HMAC-sign inline button payloads
    - `OWNER_APPROVAL_PAT_<ORG>` (or `OWNER_APPROVAL_PATS` JSON map): each governed GitHub org uses
-     its own org-isolated fine-grained personal access token (selected repositories only; no
-     `Contents: write`, no `Workflows`, no `Administration`; singular `OWNER_APPROVAL_PAT` is legacy
-     fallback only):
+     its own fine-grained personal access token scoped to selected repositories.
+     The singular `OWNER_APPROVAL_PAT` is a legacy fallback. Keep ruleset bypass and
+     administration privileges disabled.
      - Minimum permissions for **PR approvals** (`Approve & Merge`, `Hold`, `Close PR`):
        `Pull requests: Read and write`, `Issues: Read and write`, `Metadata: Read-only`.
+     - Owner cards also read checks, commit statuses, repository contents and branch
+       rules. Use read access for these lookups. Updating a branch and submitting a
+       review use pull request write access. The [squash merge endpoint](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
+       additionally requires `Contents: write` on the target repository. GitHub can
+       still refuse a workflow change or enforce further branch rules.
      - Additional minimum permissions for **GitHub Environment deploy approvals**
        (`POST /repos/{owner}/{repo}/actions/runs/{run_id}/pending_deployments`):
        `Actions: Read-only`, `Deployments: Read and write`.
@@ -122,6 +128,13 @@ in Telegram without opening GitHub:
      The store tracks Telegram message IDs. PR webhooks update single cards and batch
      entries when the head changes or a PR is held, marked approved, merged, closed,
      reopened or converted to draft. The first tap and confirmation both check live state.
+   - GitHub Environment approvals use one Telegram message per repository, run and
+     environment. The existing `APPROVAL_BATCH_STORE` binding serializes delivery and
+     reviews in a separate object per run. Repeated waiting events refresh the message.
+     Approval clears the buttons. A completed workflow run sets the final result, and
+     failed job events supply the job name. A rerun reuses the message.
+     If Telegram loses the acknowledgement for a send, the router keeps the reservation
+     to prevent duplicate cards. Review that deployment directly on GitHub.
 5. **Batch approval card** (automatic once the Durable Object binding exists):
    - `wrangler.toml` binds the `ApprovalBatchStore` Durable Object as `APPROVAL_BATCH_STORE`
      (SQLite-backed, migration `v1`; created by the next deploy, no secret needed). Without the
@@ -170,12 +183,42 @@ Security guarantees:
 - Batch approvals re-read and validate every PR immediately before its own write; a batch can be
   used once and expires after 72 hours.
 
+## Owner actions after a decision
+
+The router checks signed PR, check suite, commit status and Coordinator comment
+events, including edits to `agentops-state`. The state fields `_head` and `ai_head`
+track evaluation. Neither proves that Telegram delivered a decision. A head change
+invalidates the old buttons. When checks finish, a PR that still needs approval
+gets a fresh decision even if Autoland posts no new decision comment. Immediate
+delivery and the daily digest share a Durable Object reservation per PR and head.
+
+- **Update branch** appears when the PR branch is behind its base and the only failing checks
+  report `base-outdated`. One tap checks the PR and Owner evidence again and
+  submits `expected_head_sha`. Autoland retains responsibility for same-diff carry.
+- **Renew approval** is a separate two-step action for a stale Owner label.
+  The confirmation explicitly replaces the previous label event. The router
+  rechecks the head and hold between removal and reapplication. If interrupted
+  after removal, the PR can remain unapproved. Ordinary and batch approvals
+  continue to add the label only.
+- **Review & merge** appears for a newly added governance policy or a blocked
+  bot PR under an approving review rule. Confirm within five minutes. The router
+  verifies the Owner label against the timeline, trusted clearing status or
+  Coordinator carry record and requires green CI including approval gates.
+  It submits an approving review pinned to the full head, then rechecks the
+  PR, base, approval and checks before requesting squash with the same SHA.
+  A refusal ends the action and appears on the card. There is no admin retry.
+
+These actions use the same Telegram secret, Owner user ID, chat and organization
+allowlist as decisions. The signed button identifies a versioned record in
+`APPROVAL_BATCH_STORE`. The record stores the full head and Telegram message ID.
+The first valid tap claims a write once, including concurrent redeliveries.
+
 ## Daily delivery
 
 The scheduled digest verifies non-urgent RED and escalated YELLOW decisions against
 the live head, CI, policy, branch checks and Owner evidence. Pending CI timeouts and
-stalled fixes go in a separate Coordinator message. A stale label requires the Owner
-to renew approval on GitHub because adding an existing label creates no new event.
+stalled fixes go in a separate Coordinator message. A stale label gets a separate renewal
+card because adding an existing label creates no new event.
 
 Both environments must use the same Telegram bot and chat. The digest discovers the
 registered HTTPS `/telegram` webhook through `getWebhookInfo` and sends groups of up to

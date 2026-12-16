@@ -1,16 +1,16 @@
 // Telegram i18n formatting, signed callback tokens, and two-step owner approval handler.
-// Pure WebCrypto + fetch; zero external dependencies and no KV storage required.
 
 import { closedText, withStatus } from "./pr_state.js";
 import { handleBatchCallback } from "./batch.js";
-
-const API = "https://api.github.com";
-const TELEGRAM_API = "https://api.telegram.org";
-const UA = "agentops-router";
+import { handleDeployCallback } from "./deploy_events.js";
+import { addOwnerApprovedLabel, callbackMethods, clip, constantTimeEqual, ghPat, resolveLocale, resolveOwnerPat } from "./telegram_api.js";
+export * from "./telegram_api.js";
+export { buildDeployApprovalCardPayload, buildDeployInitialKeyboard, signDeployCallback, verifyDeployCallback } from "./deploy_card.js";
+import { handleOwnerCallback } from "./owner_cards.js";
+import { hex, callbackMac } from "./signature.js";
 const enc = new TextEncoder();
 
 const DEFAULT_COORDINATOR_LOGIN = "cgl-agent-coordinator[bot]";
-const FIELD_MAX = 260;
 const INITIAL_TTL_SEC = 72 * 3600;
 const CONFIRM_TTL_SEC = 5 * 60;
 
@@ -70,32 +70,6 @@ const COPY = {
     toastStep2: "Please review the summary and click Confirm within 5 minutes.",
     toastCancelled: "Cancelled.",
     toastDone: "Done.",
-    depTitle: "Deploy approval needed",
-    depRepo: "Repo",
-    depWorkflow: "Workflow",
-    depEnv: "Environment",
-    depCommit: "Commit",
-    depPrs: "Merged PRs",
-    depNoPrs: "none linked",
-    depActor: "Triggered by",
-    depNext: "Next step: Approve or Reject below (2-step) or open the workflow run on GitHub",
-    btnApproveDeploy: "✅ Approve deploy",
-    btnRejectDeploy: "❌ Reject",
-    btnOpenRun: "🔗 View Run",
-    btnConfirmApproveDeploy: (shortSha) => `✅ Confirm Approve Deploy (${shortSha})`,
-    btnConfirmRejectDeploy: (shortSha) => `❌ Confirm Reject Deploy (${shortSha})`,
-    confirmDeployApproveHeader: "⚠️ TWO-STEP CONFIRMATION · APPROVE DEPLOY",
-    confirmDeployRejectHeader: "⚠️ TWO-STEP CONFIRMATION · REJECT DEPLOY",
-    confirmDeployApproveEffect: (repo, envName, runId, shortSha) =>
-      `Confirming will APPROVE environment \`${envName}\` on ${repo} (run #${runId}, commit ${shortSha}). Valid for 5 minutes.`,
-    confirmDeployRejectEffect: (repo, envName, runId, shortSha) =>
-      `Confirming will REJECT environment \`${envName}\` on ${repo} (run #${runId}, commit ${shortSha}). Valid for 5 minutes.`,
-    doneDeployApproved: (repo, envName, runId, shortSha) =>
-      `✅ Approved deploy for \`${envName}\` on ${repo} (run #${runId}, ${shortSha}).`,
-    doneDeployRejected: (repo, envName, runId, shortSha) =>
-      `❌ Rejected deploy for \`${envName}\` on ${repo} (run #${runId}, ${shortSha}).`,
-    errDeployNotWaiting: (status) => `No action taken: deployment is no longer waiting (${status}).`,
-    errDeployPerm: (status) => `GitHub API error (${status}). Ensure the org PAT has Deployments: Read and write + Actions: Read-only.`,
   },
   zh: {
     tierRedBadge: "🔴 [RED]",
@@ -130,53 +104,8 @@ const COPY = {
     toastStep2: "请核对影响范围，5 分钟内点击确认生效。",
     toastCancelled: "已取消。",
     toastDone: "已完成。",
-    depTitle: "部署环境待你批准",
-    depRepo: "仓库",
-    depWorkflow: "Workflow",
-    depEnv: "目标环境",
-    depCommit: "提交",
-    depPrs: "包含已合入 PR",
-    depNoPrs: "无关联 PR",
-    depActor: "触发人",
-    depNext: "操作：点下方按钮（二步确认）或在 GitHub 打开本次运行审批",
-    btnApproveDeploy: "✅ 批准部署",
-    btnRejectDeploy: "❌ 拒绝部署",
-    btnOpenRun: "🔗 看运行",
-    btnConfirmApproveDeploy: (shortSha) => `✅ 确认批准部署 (${shortSha})`,
-    btnConfirmRejectDeploy: (shortSha) => `❌ 确认拒绝部署 (${shortSha})`,
-    confirmDeployApproveHeader: "⚠️ 二步确认 · 批准生产环境部署",
-    confirmDeployRejectHeader: "⚠️ 二步确认 · 拒绝本次部署",
-    confirmDeployApproveEffect: (repo, envName, runId, shortSha) =>
-      `确认后将批准 ${repo} 的环境 \`${envName}\`（运行 #${runId}，提交 ${shortSha}）（5 分钟内有效）。`,
-    confirmDeployRejectEffect: (repo, envName, runId, shortSha) =>
-      `确认后将拒绝 ${repo} 的环境 \`${envName}\`（运行 #${runId}，提交 ${shortSha}）（5 分钟内有效）。`,
-    doneDeployApproved: (repo, envName, runId, shortSha) =>
-      `✅ 已批准部署：${repo} 环境 \`${envName}\`（运行 #${runId}，${shortSha}）。`,
-    doneDeployRejected: (repo, envName, runId, shortSha) =>
-      `❌ 已拒绝部署：${repo} 环境 \`${envName}\`（运行 #${runId}，${shortSha}）。`,
-    errDeployNotWaiting: (status) => `未执行：该部署已不再等待审批（当前状态：${status}）。`,
-    errDeployPerm: (status) => `GitHub API 返回 ${status}，请确认该组织 PAT 已开启 Deployments: Read and write 与 Actions: Read-only 权限。`,
   },
 };
-
-export function resolveLocale(raw) {
-  return String(raw || "en").trim().toLowerCase().startsWith("zh") ? "zh" : "en";
-}
-
-function hex(buf) {
-  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-export function constantTimeEqual(a, b) {
-  if (typeof a !== "string" || typeof b !== "string" || !a || a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diff === 0;
-}
-
-export function clip(text, max = FIELD_MAX) {
-  return text.length > max ? text.slice(0, max - 3) + "..." : text;
-}
 
 function pick(table, text, locale, fallback) {
   for (const [re, entry] of table) if (re.test(text)) return entry[locale] || entry.en;
@@ -220,9 +149,7 @@ export function parseDecisionMeta(body) {
 
 export async function signCallback(secret, op, repo, pr, headSha, expSec) {
   const head12 = String(headSha || "").slice(0, 12).toLowerCase();
-  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const msg = `a2|${op}|${repo}|${pr}|${head12}|${expSec}`;
-  const mac = hex(await crypto.subtle.sign("HMAC", key, enc.encode(msg))).slice(0, 16);
+  const mac = await callbackMac(secret, `a2|${op}|${repo}|${pr}|${head12}|${expSec}`);
   return `a2:${op}:${Number(expSec).toString(36)}:${head12}:${mac}`;
 }
 
@@ -240,6 +167,10 @@ export async function verifyCallback(secret, token, repo, pr, headSha, nowSec = 
     if (nowSec > expSec) return { ok: false, error: "expired", op };
     return { ok: true, op, expSec, headRef: head12 };
   }
+  return verifyLegacyCallback(secret, parts, repo, pr, headSha, nowSec);
+}
+
+async function verifyLegacyCallback(secret, parts, repo, pr, headSha, nowSec) {
   if (parts[0] === "a1" && parts.length === 4 && /^[0-9a-f]{40}$/.test(String(headSha || ""))) {
     const [, op, exp36, mac] = parts;
     if (!/^[aAcChx]$/.test(op) || !/^[0-9a-z]+$/.test(exp36) || !/^[0-9a-f]{16}$/.test(mac)) {
@@ -254,122 +185,6 @@ export async function verifyCallback(secret, token, repo, pr, headSha, nowSec = 
     return { ok: true, op, expSec, headRef: headSha };
   }
   return { ok: false, error: "bad_token" };
-}
-
-export async function signDeployCallback(secret, op, repo, runId, envId, headSha, expSec) {
-  const head12 = String(headSha || "").slice(0, 12).toLowerCase();
-  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const msg = `d1|${op}|${repo}|${Number(runId)}|${Number(envId)}|${head12}|${Number(expSec)}`;
-  const mac = hex(await crypto.subtle.sign("HMAC", key, enc.encode(msg))).slice(0, 16);
-  return `d1:${op}:${Number(expSec).toString(36)}:${Number(envId).toString(36)}:${head12}:${mac}`;
-}
-
-export async function verifyDeployCallback(secret, token, repo, runId, nowSec = Math.floor(Date.now() / 1000)) {
-  const parts = String(token || "").split(":");
-  if (parts[0] !== "d1" || parts.length !== 6) return { ok: false, error: "bad_token" };
-  const [, op, exp36, env36, head12, mac] = parts;
-  if (
-    !/^[arARx]$/.test(op)
-    || !/^[0-9a-z]+$/.test(exp36)
-    || !/^[0-9a-z]+$/.test(env36)
-    || !/^[0-9a-f]{12}$/.test(head12)
-    || !/^[0-9a-f]{16}$/.test(mac)
-  ) {
-    return { ok: false, error: "bad_token" };
-  }
-  const expSec = parseInt(exp36, 36);
-  const envId = parseInt(env36, 36);
-  if (!Number.isSafeInteger(expSec) || !Number.isSafeInteger(envId) || envId < 1) {
-    return { ok: false, error: "bad_token" };
-  }
-  const expected = await signDeployCallback(secret, op, repo, runId, envId, head12, expSec);
-  if (!constantTimeEqual(token, expected)) return { ok: false, error: "bad_token" };
-  if (nowSec > expSec) return { ok: false, error: "expired", op };
-  return { ok: true, op, expSec, envId, headRef: head12 };
-}
-
-export function buildDeployApprovalCardPayload(info, localeRaw = "en", interactive = false) {
-  if (!info || !info.repo || !Number.isSafeInteger(Number(info.runId)) || !Number.isSafeInteger(Number(info.envId))) {
-    return null;
-  }
-  const headSha = String(info.headSha || "").trim().toLowerCase();
-  if (!/^[0-9a-f]{40}$/.test(headSha)) return null;
-  const locale = resolveLocale(localeRaw);
-  const t = COPY[locale];
-  const repo = String(info.repo);
-  const shortRepo = repo.split("/").pop() || repo;
-  const runId = Number(info.runId);
-  const envId = Number(info.envId);
-  const envName = String(info.envName || "protected");
-  const workflowName = String(info.workflowName || "Workflow");
-  const triggeredBy = String(info.triggeredBy || "unknown");
-  const shortSha = headSha.slice(0, 7);
-  const commitSubject = clip(String(info.commitSubject || "").split(/\r?\n/)[0].trim(), 90);
-  const commitLine = commitSubject ? `${shortSha} (${commitSubject})` : shortSha;
-  const prs = Array.isArray(info.mergedPrs) ? info.mergedPrs : [];
-  const prSummary = prs.length
-    ? prs.slice(0, 5).map((p) => (p.title ? `#${p.number} ${clip(String(p.title).trim(), 55)}` : `#${p.number}`)).join("; ")
-      + (prs.length > 5 ? ` (+${prs.length - 5})` : "")
-    : t.depNoPrs;
-  const runUrl = String(info.runUrl || `https://github.com/${repo}/actions/runs/${runId}`);
-  const lines = [
-    `🚀 [DEPLOY] ${t.depTitle} · ${shortRepo} #${runId}`,
-    `${t.depRepo}: ${repo}`,
-    `${t.depWorkflow}: ${clip(workflowName, 100)}`,
-    `${t.depEnv}: ${clip(envName, 80)}`,
-    `${t.depCommit}: ${commitLine}`,
-    `${t.depPrs}: ${clip(prSummary, 220)}`,
-    `${t.depActor}: ${clip(triggeredBy, 60)}`,
-  ];
-  if (!interactive) lines.push(`👉 ${t.depNext}`);
-  lines.push(`🔗 ${runUrl}`);
-  return {
-    text: lines.join("\n"),
-    kind: "deploy",
-    repo,
-    runId,
-    envId,
-    envName,
-    headSha,
-    url: runUrl,
-    locale,
-  };
-}
-
-export async function buildDeployInitialKeyboard(payload, secret, nowSec = Math.floor(Date.now() / 1000)) {
-  if (!payload || payload.kind !== "deploy" || !secret) return undefined;
-  const t = COPY[payload.locale || "en"];
-  const exp = nowSec + INITIAL_TTL_SEC;
-  const row1 = [
-    {
-      text: t.btnApproveDeploy,
-      callback_data: await signDeployCallback(secret, "a", payload.repo, payload.runId, payload.envId, payload.headSha, exp),
-    },
-    {
-      text: t.btnRejectDeploy,
-      callback_data: await signDeployCallback(secret, "r", payload.repo, payload.runId, payload.envId, payload.headSha, exp),
-    },
-  ];
-  const rows = [row1];
-  if (payload.url) rows.push([{ text: t.btnOpenRun, url: payload.url }]);
-  return { inline_keyboard: rows };
-}
-
-function parseDeployMessageTarget(text) {
-  const raw = String(text || "");
-  const m = raw.match(/https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/actions\/runs\/(\d+)/);
-  if (!m) return null;
-  const repo = m[1];
-  const runId = Number(m[2]);
-  if (!repo || !Number.isSafeInteger(runId) || runId < 1) return null;
-  const envMatch = raw.match(/^(?:Environment|目标环境):\s*(.+)$/m);
-  return {
-    kind: "deploy",
-    repo,
-    runId,
-    envName: envMatch ? envMatch[1].trim() : "environment",
-    url: `https://github.com/${repo}/actions/runs/${runId}`,
-  };
 }
 
 function cleanBriefPart(text) {
@@ -422,18 +237,29 @@ function worstCase(reason, locale, deploy) {
   return pick(REASON_MAP, reason, locale, sentence(reason) || (zh ? "影响尚未确定" : "Impact is uncertain"));
 }
 
-export function decisionCard({ meta, tier, repo, pr, url, title, reason, brief, review, manual, canApprove, isPr, locale, interactive }) {
+function decisionSummary(brief, title, review, reason, locale, deploy) {
   const zh = locale === "zh";
-  const badge = tier === "YELLOW" ? COPY[locale].tierYellowBadge : COPY[locale].tierRedBadge;
   const parts = String(brief || "").split(/[;；]+/);
   const summary = sentence(parts[0]) || sentence(title) || (zh ? "请查看代码差异" : "See the PR diff");
   const caution = extractAiDiffCaution(parts[2], review);
-  const risk = sentence(caution || parts[1]) || worstCase(reason, locale, meta?.deploy);
-  const buttons = interactive && meta && isPr;
+  const risk = sentence(caution || parts[1]) || worstCase(reason, locale, deploy);
+  return { summary, risk };
+}
+
+function decisionAction(zh, manual, canApprove, buttons) {
   let next = zh ? "请在 GitHub 查看阻塞原因" : "Review blockers on GitHub";
   if (manual) next = zh ? "请在 GitHub 手工合并" : "You must merge manually on GitHub";
   else if (canApprove && buttons) next = zh ? "请核对差异后选择批准、暂缓或关闭" : "Review the diff and approve, hold or close";
   else if (canApprove) next = zh ? "请核对后在 GitHub 添加 owner-approved" : "Review and add owner-approved on GitHub";
+  return next;
+}
+
+export function decisionCard({ meta, tier, repo, pr, url, title, reason, brief, review, manual, canApprove, isPr, locale, interactive }) {
+  const zh = locale === "zh";
+  const badge = tier === "YELLOW" ? COPY[locale].tierYellowBadge : COPY[locale].tierRedBadge;
+  const { summary, risk } = decisionSummary(brief, title, review, reason, locale, meta?.deploy);
+  const buttons = interactive && meta && isPr;
+  const next = decisionAction(zh, manual, canApprove, buttons);
   const ref = badge + " · " + repo + "#" + pr;
   const lines = zh ? [
     ref + " · 改了什么：" + summary + "。",
@@ -449,6 +275,21 @@ export function decisionCard({ meta, tier, repo, pr, url, title, reason, brief, 
   return { text: lines.join("\n"), summary, risk, meta, tier, url, canApprove, isPr, locale };
 }
 
+function immediateTier(body, meta) {
+  const rawTierField = cardField(body, "Notification tier");
+  const tier = rawTierField ? normalizeTier(rawTierField.split(/\s+/)[0]) : (meta?.tier ? normalizeTier(meta.tier) : "RED");
+  // Strict Owner rule: immediate Telegram cards are ONLY for RED-immediate with green CI.
+  // GREEN goes to weekly report only; YELLOW escalations and non-urgent RED batch into the ONE daily digest.
+  if (tier !== "RED") return null;
+  if (meta?.urgency === "daily_digest") return null;
+  if (meta?.ci_passed === false) return null;
+  const ciChecksField = cardField(body, "CI checks");
+  if (ciChecksField && (/\b[1-9]\d*\s*failed\b/i.test(ciChecksField) || /\b(?:pending|waiting)\b/i.test(ciChecksField))) {
+    return null;
+  }
+  return tier;
+}
+
 export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGIN, localeRaw = "en", interactive = false) {
   const c = p.comment;
   const issue = p.issue;
@@ -461,20 +302,16 @@ export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINAT
   const locale = resolveLocale(localeRaw);
   const reason = head[1];
   if (/^(no progress|waiting on CI)\b/i.test(reason)) return null;
+  return decisionPayload(p, body, locale, reason, interactive);
+}
+
+function decisionPayload(p, body, locale, reason, interactive) {
+  const issue = p.issue;
   const action = cardField(body, "Action / rollback");
   const repo = p.repository.full_name;
   const meta = parseDecisionMeta(body);
-  const rawTierField = cardField(body, "Notification tier");
-  const tier = rawTierField ? normalizeTier(rawTierField.split(/\s+/)[0]) : (meta?.tier ? normalizeTier(meta.tier) : "RED");
-  // Strict Owner rule: immediate Telegram cards are ONLY for RED-immediate with green CI.
-  // GREEN goes to weekly report only; YELLOW escalations and non-urgent RED batch into the ONE daily digest.
-  if (tier !== "RED") return null;
-  if (meta?.urgency === "daily_digest") return null;
-  if (meta?.ci_passed === false) return null;
-  const ciChecksField = cardField(body, "CI checks");
-  if (ciChecksField && (/\b[1-9]\d*\s*failed\b/i.test(ciChecksField) || /\b(?:pending|waiting)\b/i.test(ciChecksField))) {
-    return null;
-  }
+  const tier = immediateTier(body, meta);
+  if (!tier) return null;
   const canApprove = /Add `owner-approved`/i.test(action);
   const indepBrief = cardField(body, "Independent diff brief");
   const authorNote = cardField(body, "Author note") || cardField(body, "Decision summary");
@@ -556,138 +393,6 @@ function stripConfirmBanner(text) {
   return m ? raw.slice(0, m.index) : raw;
 }
 
-export async function tgApi(fetchImpl, token, method, body) {
-  const res = await fetchImpl(`${TELEGRAM_API}/bot${token}/${method}`, {
-    method: "POST",
-    headers: { "content-type": "application/json", "user-agent": UA },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) throw new Error(`Telegram ${method}: ${res.status}`);
-  return res.json();
-}
-
-export function resolveOwnerPat(env, repo) {
-  const owner = String(repo || "").split("/")[0].trim().toLowerCase();
-  if (owner) {
-    const envKey = `OWNER_APPROVAL_PAT_${owner.replace(/[^a-z0-9]/g, "_").toUpperCase()}`;
-    const direct = String(env?.[envKey] || "").trim();
-    if (direct) return direct;
-  }
-  const rawMap = String(env?.OWNER_APPROVAL_PATS || "").trim();
-  if (owner && rawMap) {
-    try {
-      const parsed = JSON.parse(rawMap);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        for (const [k, v] of Object.entries(parsed)) {
-          if (k.trim().toLowerCase() === owner && typeof v === "string" && v.trim()) {
-            return v.trim();
-          }
-        }
-      }
-    } catch {
-      console.error(`OWNER_APPROVAL_PATS JSON parse failed while resolving org=${owner}`);
-    }
-  }
-  return String(env?.OWNER_APPROVAL_PAT || "").trim();
-}
-
-const PAT_EXPIRY_WARN_DAYS = 7;
-
-export function evaluatePatExpiries(rawExpiries, nowMs = Date.now(), warnDays = PAT_EXPIRY_WARN_DAYS) {
-  const raw = String(rawExpiries || "").trim();
-  if (!raw) return [];
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return [{ org: "OWNER_APPROVAL_PAT_EXPIRIES", expiresAt: "invalid-json", daysLeft: -1, expired: true }];
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
-  const alerts = [];
-  for (const [org, dateStr] of Object.entries(parsed)) {
-    const cleanOrg = String(org || "").trim();
-    const cleanDate = String(dateStr || "").trim();
-    if (!cleanOrg || !cleanDate) continue;
-    const iso = /^\d{4}-\d{2}-\d{2}$/.test(cleanDate) ? `${cleanDate}T00:00:00Z` : cleanDate;
-    const expMs = Date.parse(iso);
-    if (!Number.isFinite(expMs)) {
-      alerts.push({ org: cleanOrg, expiresAt: cleanDate, daysLeft: -1, expired: true });
-      continue;
-    }
-    const daysLeft = Math.ceil((expMs - nowMs) / (24 * 3600 * 1000));
-    if (daysLeft <= warnDays) {
-      alerts.push({ org: cleanOrg, expiresAt: cleanDate.slice(0, 10), daysLeft, expired: daysLeft <= 0 });
-    }
-  }
-  alerts.sort((a, b) => a.daysLeft - b.daysLeft || a.org.localeCompare(b.org));
-  return alerts;
-}
-
-export function formatPatExpiryReminder(alerts, localeRaw = "en") {
-  if (!Array.isArray(alerts) || !alerts.length) return "";
-  const zh = resolveLocale(localeRaw) === "zh";
-  const header = zh
-    ? "🔑 [提醒] Telegram 一键审批 PAT 即将到期"
-    : "🔑 [Reminder] Telegram owner-approval PAT expiring soon";
-  const lines = [header, ""];
-  for (const item of alerts) {
-    if (zh) {
-      lines.push(
-        item.expired
-          ? `- ${item.org}: 已过期或日期无效（${item.expiresAt}），请立即在 GitHub 续签并用 wrangler secret put 更新`
-          : `- ${item.org}: 剩余 ${item.daysLeft} 天到期（${item.expiresAt}），请提前续签并用 wrangler secret put OWNER_APPROVAL_PAT_${item.org.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()} 更新`,
-      );
-    } else {
-      lines.push(
-        item.expired
-          ? `- ${item.org}: EXPIRED/invalid (${item.expiresAt}); rotate fine-grained PAT and run wrangler secret put`
-          : `- ${item.org}: expires in ${item.daysLeft} day(s) (${item.expiresAt}); rotate and run wrangler secret put OWNER_APPROVAL_PAT_${item.org.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`,
-      );
-    }
-  }
-  return lines.join("\n");
-}
-
-export async function ghPat(fetchImpl, method, path, pat, body, op = "") {
-  const opName = String(op || `${method}_github`).trim();
-  let res;
-  try {
-    res = await fetchImpl(API + path, {
-      method,
-      headers: {
-        authorization: `Bearer ${pat}`,
-        accept: "application/vnd.github+json",
-        "user-agent": UA,
-        "x-github-api-version": "2022-11-28",
-        ...(body ? { "content-type": "application/json" } : {}),
-      },
-      body: body ? JSON.stringify(body) : undefined,
-    });
-  } catch {
-    console.error(`ghPat op=${opName} status=0 msg=request failed`);
-    return { status: 0, ok: false, data: null };
-  }
-  let text = "";
-  try {
-    text = await res.text();
-  } catch {
-    console.error(`ghPat op=${opName} status=${res.status || 0} msg=response read failed`);
-    return { status: res.status || 0, ok: false, data: null };
-  }
-  let json = null;
-  try { json = text ? JSON.parse(text) : null; } catch { json = null; }
-  if (!res.ok) {
-    console.error(`ghPat op=${opName} status=${res.status} msg=github api error`);
-  }
-  return { status: res.status, ok: res.ok, data: json };
-}
-
-// The single code path that records an Owner approval: ONLY adds `owner-approved`, never merges or removes labels.
-// Used by the single-PR card and by every item of a batch approval.
-export function addOwnerApprovedLabel(fetchImpl, pat, repo, pr) {
-  return ghPat(fetchImpl, "POST", `/repos/${repo}/issues/${pr}/labels`, pat, { labels: ["owner-approved"] }, "pr_add_owner_approved_label");
-}
-
 export async function handleTelegramWebhook(request, env, fetchImpl = fetch, nowSec = Math.floor(Date.now() / 1000)) {
   const secret = String(env.TELEGRAM_WEBHOOK_SECRET || "").trim();
   const headerSecret = request.headers.get("x-telegram-bot-api-secret-token") || "";
@@ -699,35 +404,31 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
   const cb = update?.callback_query;
   if (!cb || !cb.id || !cb.message) return new Response("ok\n", { status: 200 });
 
-  const locale = resolveLocale(env.TELEGRAM_LOCALE);
-  const t = COPY[locale];
-  const token = String(env.TELEGRAM_BOT_TOKEN || "").trim();
+  return routeCallback({ cb, env, fetchImpl, nowSec, secret });
+}
+
+function ownerMatches(env, cb, chatId) {
   const allowedChat = String(env.TELEGRAM_CHAT_ID || "").trim();
   const allowedUser = String(env.TELEGRAM_OWNER_USER_ID || "").trim();
   const fromId = String(cb.from?.id ?? "");
-  const chatId = String(cb.message.chat?.id ?? "");
-  const msgId = cb.message.message_id;
+  return allowedUser && allowedChat && fromId === allowedUser && chatId === allowedChat;
+}
 
-  const answer = (text, showAlert = false) =>
-    token ? tgApi(fetchImpl, token, "answerCallbackQuery", { callback_query_id: cb.id, text: clip(text, 190), show_alert: showAlert }) : Promise.resolve();
-  const edit = (text, replyMarkup) =>
-    token
-      ? tgApi(fetchImpl, token, "editMessageText", {
-        chat_id: chatId,
-        message_id: msgId,
-        text,
-        disable_web_page_preview: true,
-        ...(replyMarkup !== undefined ? { reply_markup: replyMarkup } : {}),
-      })
-      : Promise.resolve();
-
-  if (!allowedUser || !allowedChat || fromId !== allowedUser || chatId !== allowedChat) {
+async function routeCallback({ cb, env, fetchImpl, nowSec, secret }) {
+  const locale = resolveLocale(env.TELEGRAM_LOCALE);
+  const t = COPY[locale];
+  const { chatId, answer, edit } = callbackMethods(cb, env, fetchImpl);
+  if (!ownerMatches(env, cb, chatId)) {
     await answer(t.errUnauthorized, true);
     return new Response("forbidden\n", { status: 403 });
   }
 
   const baseText = stripConfirmBanner(cb.message.text || "");
   const owners = String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((o) => o.toLowerCase());
+
+  if (String(cb.data || "").startsWith("p1:")) {
+    return handleOwnerCallback({ cb, env, fetchImpl, nowSec, secret, locale, owners, answer, edit, t, chatId });
+  }
 
   // Branch 0: batch approval card callback (`b1:...`); state lives server-side, see batch.js.
   if (String(cb.data || "").startsWith("b1:")) {
@@ -736,135 +437,13 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
 
   // Branch 1: GitHub Environment deployment approval callback (`d1:...`).
   if (String(cb.data || "").startsWith("d1:")) {
-    const depTarget = parseDeployMessageTarget(baseText);
-    if (!depTarget) {
-      await answer(t.errBadToken, true);
-      return new Response("ok\n", { status: 200 });
-    }
-    if (!owners.includes(depTarget.repo.split("/")[0].toLowerCase())) {
-      await answer(t.errUnauthorized, true);
-      return new Response("forbidden\n", { status: 403 });
-    }
-    const verified = await verifyDeployCallback(secret, cb.data, depTarget.repo, depTarget.runId, nowSec);
-    if (!verified.ok) {
-      await answer(verified.error === "expired" ? t.errExpired : t.errBadToken, true);
-      return new Response("ok\n", { status: 200 });
-    }
-    const { repo, runId, envName, url } = depTarget;
-    const { envId, headRef } = verified;
-    const shortSha = headRef.slice(0, 7);
-
-    // Step 1 -> Step 2 confirmation (5-minute expiry, bound to repo + runId + envId + head12).
-    if (verified.op === "a" || verified.op === "r") {
-      const isApprove = verified.op === "a";
-      const confirmExp = nowSec + CONFIRM_TTL_SEC;
-      const confirmOp = isApprove ? "A" : "R";
-      const confirmLines = [
-        baseText,
-        "",
-        isApprove ? t.confirmDeployApproveHeader : t.confirmDeployRejectHeader,
-        isApprove
-          ? t.confirmDeployApproveEffect(repo, envName, runId, shortSha)
-          : t.confirmDeployRejectEffect(repo, envName, runId, shortSha),
-      ];
-      const kb = {
-        inline_keyboard: [
-          [
-            {
-              text: isApprove ? t.btnConfirmApproveDeploy(shortSha) : t.btnConfirmRejectDeploy(shortSha),
-              callback_data: await signDeployCallback(secret, confirmOp, repo, runId, envId, headRef, confirmExp),
-            },
-            {
-              text: t.btnCancel,
-              callback_data: await signDeployCallback(secret, "x", repo, runId, envId, headRef, confirmExp),
-            },
-          ],
-          ...(url ? [[{ text: t.btnOpenRun, url }]] : []),
-        ],
-      };
-      await edit(confirmLines.join("\n"), kb);
-      await answer(t.toastStep2);
-      return new Response("ok\n", { status: 200 });
-    }
-
-    // Cancel confirmation -> restore initial card and buttons.
-    if (verified.op === "x") {
-      const kb = await buildDeployInitialKeyboard(
-        { kind: "deploy", repo, runId, envId, envName, headSha: headRef, url, locale },
-        secret,
-        nowSec,
-      );
-      await edit(baseText, kb);
-      await answer(t.toastCancelled);
-      return new Response("ok\n", { status: 200 });
-    }
-
-    // Step 2 confirmed Approve (`A`) or Reject (`R`).
-    const pat = resolveOwnerPat(env, repo);
-    if (!pat) {
-      const ownerKey = String(repo || "").split("/")[0].replace(/[^A-Za-z0-9]/g, "_").toUpperCase();
-      console.error(`telegram deploy approve missing PAT for org=${ownerKey || "UNKNOWN"}`);
-      await answer(`${t.errNoPat} (OWNER_APPROVAL_PAT_${ownerKey || "ORG"})`, true);
-      return new Response("ok\n", { status: 200 });
-    }
-
-    const liveRun = await ghPat(fetchImpl, "GET", `/repos/${repo}/actions/runs/${runId}`, pat, undefined, "deploy_get_run");
-    if (!liveRun.ok || !liveRun.data) {
-      await answer(liveRun.status === 403 || liveRun.status === 404 ? t.errDeployPerm(liveRun.status) : `GitHub API error (${liveRun.status})`, true);
-      return new Response("ok\n", { status: 200 });
-    }
-    const runStatus = String(liveRun.data.status || "").toLowerCase();
-    const runConclusion = String(liveRun.data.conclusion || "").toLowerCase();
-    if (runStatus === "completed" || runStatus === "cancelled" || runConclusion === "cancelled") {
-      const stateLabel = runConclusion || runStatus || "completed";
-      await edit(`${baseText}\n\n${t.errDeployNotWaiting(stateLabel)}`, { inline_keyboard: [] });
-      await answer(t.errDeployNotWaiting(stateLabel), true);
-      return new Response("ok\n", { status: 200 });
-    }
-    const liveHead = String(liveRun.data.head_sha || "").toLowerCase();
-    if (!liveHead || !liveHead.startsWith(headRef.toLowerCase())) {
-      const errText = t.errHeadChanged(liveHead.slice(0, 7) || "unknown");
-      await edit(`${baseText}\n\n⚠️ ${errText}`, { inline_keyboard: [] });
-      await answer(errText, true);
-      return new Response("ok\n", { status: 200 });
-    }
-
-    const livePending = await ghPat(fetchImpl, "GET", `/repos/${repo}/actions/runs/${runId}/pending_deployments`, pat, undefined, "deploy_get_pending_deployments");
-    if (!livePending.ok || !Array.isArray(livePending.data)) {
-      await answer(livePending.status === 403 || livePending.status === 404 ? t.errDeployPerm(livePending.status) : `GitHub API error (${livePending.status})`, true);
-      return new Response("ok\n", { status: 200 });
-    }
-    const stillPending = livePending.data.some((d) => Number(d?.environment?.id) === envId);
-    if (!stillPending) {
-      await edit(`${baseText}\n\n${t.errDeployNotWaiting("already reviewed")}`, { inline_keyboard: [] });
-      await answer(t.errDeployNotWaiting("already reviewed"), true);
-      return new Response("ok\n", { status: 200 });
-    }
-
-    const state = verified.op === "A" ? "approved" : "rejected";
-    const comment = verified.op === "A"
-      ? `Approved via Telegram by Owner (head ${shortSha})`
-      : `Rejected via Telegram by Owner (head ${shortSha})`;
-    const reviewRes = await ghPat(
-      fetchImpl,
-      "POST",
-      `/repos/${repo}/actions/runs/${runId}/pending_deployments`,
-      pat,
-      { environment_ids: [envId], state, comment },
-      "deploy_review_pending_deployments",
-    );
-    if (!reviewRes.ok) {
-      await answer(reviewRes.status === 403 || reviewRes.status === 404 ? t.errDeployPerm(reviewRes.status) : `GitHub API error (${reviewRes.status})`, true);
-      return new Response("ok\n", { status: 200 });
-    }
-    const doneText = verified.op === "A"
-      ? t.doneDeployApproved(repo, envName, runId, shortSha)
-      : t.doneDeployRejected(repo, envName, runId, shortSha);
-    await edit(`${baseText}\n\n${doneText}`, { inline_keyboard: [] });
-    await answer(t.toastDone);
-    return new Response("ok\n", { status: 200 });
+    return handleDeployCallback({ cb, env, fetchImpl, nowSec, secret, locale, owners, answer, t });
   }
+  return handlePrCallback({ cb, env, fetchImpl, nowSec, secret, locale, owners, answer, edit, t, baseText });
+}
 
+async function handlePrCallback(ctx) {
+  const { cb, nowSec, secret, owners, answer, t, baseText } = ctx;
   const target = parseMessageTarget(baseText);
   if (!target) {
     await answer(t.errBadToken, true);
@@ -881,15 +460,16 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
     return new Response("ok\n", { status: 200 });
   }
 
-  const { repo, pr, url, deploy } = target;
   const headRef = verified.headRef || target.headSha;
   if (!headRef) {
     await answer(t.errBadToken, true);
     return new Response("ok\n", { status: 200 });
   }
-  const shortSha = headRef.slice(0, 7);
-  const ref = `${repo}#${pr}`;
+  return validatePr({ ...ctx, target, verified, headRef });
+}
 
+async function validatePr(ctx) {
+  const { target: { repo, pr }, headRef, env, fetchImpl, answer, edit, t, baseText } = ctx;
   // Even the first tap can arrive after a merge or close.
   const pat = resolveOwnerPat(env, repo);
   if (!pat) {
@@ -922,6 +502,15 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
     await answer(errText, true);
     return new Response("ok\n", { status: 200 });
   }
+
+  return applyPrAction({ ...ctx, pat });
+}
+
+async function applyPrAction(ctx) {
+  const { verified, target, headRef, nowSec, secret, locale, answer, edit, t, baseText } = ctx;
+  const { repo, pr, url, deploy } = target;
+  const shortSha = headRef.slice(0, 7);
+  const ref = `${repo}#${pr}`;
 
   // Step 1 -> Step 2 confirmation view (原地刷新，5 分钟过期，强绑定 head_sha).
   if (verified.op === "a" || verified.op === "c") {
@@ -963,6 +552,11 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
     return new Response("ok\n", { status: 200 });
   }
 
+  return writePrAction(ctx, ref, shortSha);
+}
+
+async function writePrAction(ctx, ref, shortSha) {
+  const { verified, target: { repo, pr }, fetchImpl, pat, answer, edit, t, baseText } = ctx;
   if (verified.op === "h") {
     const res = await ghPat(fetchImpl, "POST", `/repos/${repo}/issues/${pr}/labels`, pat, { labels: ["do-not-merge/hold"] }, "pr_add_hold_label");
     if (!res.ok) {

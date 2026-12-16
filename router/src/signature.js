@@ -13,3 +13,8 @@ export async function verifySignature(secret, body, header) {
   for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ header.charCodeAt(i);
   return diff === 0;
 }
+
+export async function callbackMac(secret, message) {
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return hex(await crypto.subtle.sign("HMAC", key, enc.encode(message))).slice(0, 16);
+}

@@ -3,6 +3,8 @@ import { batchItem, buildBatchKeyboard, dailyBatch, renderBatchText, validateRea
 import { buildInitialKeyboard, decisionCard, resolveLocale, resolveOwnerPat, tgApi } from "./telegram.js";
 import { verifySignature } from "./signature.js";
 import { prChange, withStatus } from "./pr_state.js";
+import { inspectOwnerPr, ownerApi } from "./owner_evidence.js";
+import { publishOwnerCard, reserveDecision, sendReserved } from "./owner_cards.js";
 import { toggleReceipt, toggleSummary } from "./toggles.js";
 
 function allowed(env, repo) {
@@ -37,6 +39,10 @@ export async function updateNotifications(event, payload, env, fetchImpl = fetch
   }
   const change = event === "pull_request" && prChange(payload);
   if (!store || !change) return;
+  return updatePrCards(env, store, change, locale, fetchImpl);
+}
+
+async function updatePrCards(env, store, change, locale, fetchImpl) {
   const nowSec = Math.floor(Date.now() / 1000);
   const { cards, batches } = await store.call("pr_change", { ...change, nowSec });
   const edit = async (msg, text, reply_markup = { inline_keyboard: [] }) => {
@@ -62,14 +68,24 @@ async function inspectDaily(env, item, locale, fetchImpl) {
   const live = await validateReadyPr(fetchImpl, pat, { repo, pr, head: head_sha, required, stale, daily: true });
   if (live.reason === "api_error") return null;
   if (!live.ok && live.reason !== "deploy") return { skip: true };
+  if (stale) return dailyRenewal(env, item, fetchImpl);
   const deploy = item.deploy || live.reason === "deploy";
   const card = decisionCard({
     meta: { repo, pr, head_sha, deploy }, tier, repo, pr, title, reason, locale,
-    url: "https://github.com/" + repo + "/pull/" + pr, canApprove: !stale, isPr: true, interactive: !stale,
+    url: "https://github.com/" + repo + "/pull/" + pr, canApprove: true, isPr: true, interactive: true,
   });
-  if (stale) card.text = withStatus(card.text, (locale === "zh"
-    ? "旧批准已失效，请在 GitHub 重新批准 " : "Renew the stale approval on GitHub ") + card.url);
-  return { card: { ...card, required, daily: true }, single: deploy || stale };
+  const delivery = await reserveDecision(env, card.meta);
+  if (!delivery) return { skip: true };
+  return { card: { ...card, required, daily: true }, single: deploy, delivery };
+}
+
+async function dailyRenewal(env, item, fetchImpl) {
+  const { repo, number: pr, head_sha: head } = item;
+  const api = ownerApi(env, repo, fetchImpl);
+  const live = await inspectOwnerPr(env, api, { repo, pr, head });
+  if (live?.kind !== "renew") return null;
+  await publishOwnerCard(env, live, fetchImpl);
+  return { skip: true };
 }
 
 // Same bot and chat as the scheduled digest. This endpoint only sends cards.
@@ -86,28 +102,37 @@ export async function daily(request, env, fetchImpl = fetch) {
   const store = batchStoreClient(env);
   const handled = [];
   if (!store || !env.TELEGRAM_OWNER_USER_ID || !env.TELEGRAM_WEBHOOK_SECRET) return Response.json({ handled });
+  return sendDaily(env, store, items, now, fetchImpl);
+}
+
+async function sendDaily(env, store, items, now, fetchImpl) {
+  const chat = env.TELEGRAM_CHAT_ID;
+  const handled = [];
   const locale = resolveLocale(env.TELEGRAM_LOCALE);
   const { skipped } = await store.call("daily_skips", { items });
   const batch = [], singles = [];
   for (const [index, item] of items.entries()) {
     if (skipped.includes(index)) { handled.push(index); continue; }
-    const entry = await inspectDaily(env, item, locale, fetchImpl);
+    const entry = await inspectDaily(env, item, locale, fetchImpl).catch(() => null);
     if (!entry) continue;
     if (entry.skip) handled.push(index);
-    else (entry.single ? singles : batch).push({ index, card: entry.card });
+    else (entry.single ? singles : batch).push({ index, ...entry });
   }
   if (batch.length >= 2) {
-    await dailyBatch(env, store, batch.map(e => batchItem(e.card, now)), locale, now, fetchImpl);
-    handled.push(...batch.map(e => e.index));
-  } else singles.push(...batch);
-  for (const { index, card } of singles) {
     try {
-      const sent = await tgApi(fetchImpl, env.TELEGRAM_BOT_TOKEN, "sendMessage", {
+      await sendReserved(batch.map(e => e.delivery), () =>
+        dailyBatch(env, store, batch.map(e => batchItem(e.card, now)), locale, now, fetchImpl));
+      handled.push(...batch.map(e => e.index));
+    } catch { console.warn("Daily batch delivery incomplete"); }
+  } else singles.push(...batch);
+  for (const { index, card, delivery } of singles) {
+    try {
+      const id = await sendReserved([delivery], async () => tgApi(fetchImpl, env.TELEGRAM_BOT_TOKEN, "sendMessage", {
         chat_id: chat, text: card.text, disable_web_page_preview: true,
         reply_markup: card.canApprove ? await buildInitialKeyboard(card, env.TELEGRAM_WEBHOOK_SECRET, now) : undefined,
-      });
+      }));
       handled.push(index);
-      await remember(env, card, sent.result?.message_id);
+      await remember(env, card, id);
     } catch { console.warn("Daily card delivery incomplete"); }
   }
   return Response.json({ handled });

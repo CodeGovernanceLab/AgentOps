@@ -1,0 +1,528 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
+import worker, { ApprovalBatchStore, handleTelegramWebhook } from "../src/index.js";
+
+const repo = "acme/service";
+const head = "a".repeat(40);
+const old = "a".repeat(39) + "b";
+const base = "c".repeat(40);
+const owner = { type: "User", login: "owner" };
+const bot = { type: "Bot", login: "coord[bot]" };
+const approval = { id: 33, event: "labeled", actor: owner, label: { name: "owner-approved" } };
+const commit = sha => ({ event: "committed", sha });
+const state = data => ({ user: bot, body: "<!-- agentops-state " + JSON.stringify(data) + " -->" });
+const buttons = msg => msg.reply_markup.inline_keyboard.flat();
+const failure = context => ({ context, state: "failure", description: "R1: base-outdated" });
+
+function namespace(env) {
+  const data = new Map();
+  const storage = {
+    get: async key => structuredClone(data.get(key)),
+    put: async (key, item) => data.set(key, structuredClone(item)),
+    delete: async key => data.delete(key),
+    list: async ({ prefix }) => new Map([...data].filter(([k]) => k.startsWith(prefix))),
+  };
+  const store = new ApprovalBatchStore({ storage }, env);
+  return { idFromName: n => n, get: () => ({ fetch: (url, init) => store.fetch(new Request(url, init)) }) };
+}
+
+function github(env, event, payload) {
+  const body = JSON.stringify({ repository: { full_name: repo }, ...payload });
+  const sig = createHmac("sha256", env.WEBHOOK_SECRET).update(body).digest("hex");
+  return worker.fetch(new Request("https://router.example/", {
+    method: "POST", body, headers: { "x-github-event": event, "x-hub-signature-256": "sha256=" + sig },
+  }), env);
+}
+
+function tap(w, msg, { user = 2, chat = 1, delay = 0, data = buttons(msg)[0].callback_data } = {}) {
+  return handleTelegramWebhook(new Request("https://router.example/telegram", {
+    method: "POST", headers: { "x-telegram-bot-api-secret-token": w.env.TELEGRAM_WEBHOOK_SECRET },
+    body: JSON.stringify({ callback_query: {
+      id: "cb", from: { id: user }, data, message: { ...msg, chat: { id: chat } },
+    } }),
+  }), w.env, fetch, Math.floor(Date.now() / 1000) + delay);
+}
+
+function reads(w, path) {
+  if (path === "pulls/7" && w.afterReviewStates?.length) w.pr.mergeable_state = w.afterReviewStates.shift();
+  const routes = {
+    "pulls/7": w.pr, "issues/7/comments": w.comments, "issues/7/timeline": w.timeline, "pulls/7/files": w.files,
+    "pulls/8": { ...w.pr, number: 8 }, "issues/8/comments": w.comments,
+    "branches/main": { commit: { sha: base }, protection: { required_status_checks: { contexts: ["ci"] } } },
+    "rules/branches/main": w.rules,
+    ["commits/" + head + "/check-runs"]: { total_count: w.total, check_runs: [w.check] },
+    ["commits/" + head + "/status"]: { statuses: w.statuses },
+    ["commits/" + head + "/statuses"]: w.statuses, ["commits/" + head + "/pulls"]: [w.pr],
+    ["compare/" + base + "..." + head]: { behind_by: w.behind },
+  };
+  if (!Object.hasOwn(routes, path)) throw Error("Unexpected path");
+  return Response.json(routes[path]);
+}
+
+async function writes(w, path, init) {
+  w.writes.push([init.method, path, init.body && JSON.parse(init.body)]);
+  if (path === "pulls/7/reviews") {
+    if (w.refuseReview) return Response.json({ message: "Review rejected" }, { status: 422 });
+    await w.afterReview();
+    return Response.json({ state: "APPROVED", commit_id: head, user: owner }, { status: 201 });
+  }
+  if (path === "pulls/7/merge") {
+    if (w.refusal) return Response.json(w.refusal, { status: w.code });
+    return Response.json({ merged: true });
+  }
+  if (path === "issues/7/labels/owner-approved") w.pr.labels = [];
+  return Response.json({}, { status: 202 });
+}
+
+function network(w) {
+  return async (url, init) => {
+    const { pathname, hostname } = new URL(url);
+    if (hostname === "api.telegram.org") {
+      const method = pathname.split("/").at(-1);
+      const body = JSON.parse(init.body);
+      if (method === "sendMessage") body.message_id = w.sendMessage.length + 40;
+      w[method].push(body);
+      if (method === "sendMessage" && w.sendResponse) return w.sendResponse();
+      return Response.json({ ok: true, result: { message_id: body.message_id } });
+    }
+    if (init.headers.authorization !== "Bearer org-test") throw Error("Wrong PAT");
+    const path = pathname.slice(("/repos/" + repo + "/").length);
+    return init.method === "GET" ? reads(w, path) : writes(w, path, init);
+  };
+}
+
+function fixture(t) {
+  const env = {
+    ALLOWED_OWNERS: "acme", OWNER_LOGIN: "owner", COORDINATOR_LOGIN: "coord", OWNER_APPROVAL_PAT_ACME: "org-test",
+    TELEGRAM_CHAT_ID: "1", TELEGRAM_OWNER_USER_ID: "2", TELEGRAM_LOCALE: "zh",
+    TELEGRAM_WEBHOOK_SECRET: "telegram", TELEGRAM_BOT_TOKEN: "bot", WEBHOOK_SECRET: "github",
+  };
+  env.APPROVAL_BATCH_STORE = namespace(env);
+  const w = {
+    env, sendMessage: [], editMessageText: [], answerCallbackQuery: [], writes: [], files: [], total: 1,
+    timeline: [commit(head), approval], comments: [state({ _head: head, required_checks: ["ci"] })],
+    status: () => github(env, "status", { sha: head, context: "risk-gate", state: "failure", description: "needs owner-approved" }),
+    emit: () => github(env, "issue_comment", {
+      action: "edited", issue: { number: 7, pull_request: {}, labels: w.pr.labels }, comment: w.comments[0],
+    }),
+    pr: {
+      number: 7, title: "Change rules\nfor this project", user: { type: "Bot" }, state: "open",
+      head: { sha: head }, base: { ref: "main", sha: base }, labels: [approval.label], mergeable_state: "blocked",
+    },
+    rules: [{ type: "pull_request", parameters: { require_extra_approval_for_unattributed_changes: true } }],
+    check: { id: 12, name: "ci", status: "completed", conclusion: "success" }, statuses: [],
+    afterReview: () => { w.pr.mergeable_state = "clean"; }, last: () => w.editMessageText.at(-1),
+  };
+  t.mock.method(globalThis, "fetch", network(w));
+  return w;
+}
+
+function card(msg, title) {
+  assert.equal(buttons(msg)[0].text, title);
+  assert.ok(msg.text.split("\n").length + msg.reply_markup.inline_keyboard.length <= 5);
+  assert.ok(buttons(msg)[0].callback_data.length <= 64);
+}
+
+test("A: one signed update for an outdated base with an old approval, including concurrent callbacks", async t => {
+  const w = fixture(t);
+  w.timeline = [commit(old), approval, commit(head)];
+  w.statuses = [failure("risk-gate"), failure("ai-review")];
+  w.behind = 3;
+  await Promise.all([w.emit(), w.emit(), w.status()]);
+  assert.equal(w.sendMessage.length, 1);
+  const msg = w.sendMessage[0];
+  card(msg, "🔄 更新分支");
+  await tap(w, msg, { user: 3 });
+  await tap(w, msg, { chat: 3 });
+  await tap(w, msg, { data: buttons(msg)[0].callback_data.replace(":u:", ":A:") });
+  await tap(w, { ...msg, message_id: 100 });
+  assert.deepEqual(w.writes, []);
+  await Promise.all([tap(w, msg), tap(w, msg)]);
+  assert.deepEqual(w.writes, [["PUT", "pulls/7/update-branch", { expected_head_sha: head }]]);
+  assert.match(w.last().text, /已请求更新/);
+  assert.deepEqual(buttons(w.last()), []);
+});
+
+test("A: no unrelated failures and recheck behind, hold, open and full head before updating", async t => {
+  const w = fixture(t);
+  w.pr.mergeable_state = "behind";
+  w.statuses = [failure("ai-review")];
+  w.check.conclusion = "failure";
+  await w.emit();
+  assert.equal(w.sendMessage.length, 0);
+  w.check.conclusion = "success";
+  await w.emit();
+  w.pr.mergeable_state = "clean";
+  await tap(w, w.sendMessage[0]);
+  assert.deepEqual(w.writes, []);
+  assert.match(w.last().text, /已停止/);
+});
+
+test("B: ruleset approval requires confirmation then pinned APPROVE and squash once", async t => {
+  const w = fixture(t);
+  await w.emit();
+  const msg = w.sendMessage[0];
+  card(msg, "✅ 审核并合并");
+  await tap(w, msg);
+  const confirm = w.last();
+  card(confirm, "✅ 确认");
+  assert.match(confirm.text, /5 分钟/);
+  assert.deepEqual(w.writes, []);
+  await Promise.all([tap(w, confirm), tap(w, confirm)]);
+  assert.deepEqual(w.writes, [
+    ["POST", "pulls/7/reviews", { event: "APPROVE", commit_id: head }],
+    ["PUT", "pulls/7/merge", { sha: head, merge_method: "squash" }],
+  ]);
+  assert.match(w.last().text, /已审核并合并/);
+  assert.deepEqual(buttons(w.last()), []);
+});
+
+test("B: new governance policy uses manual flow without an extra review rule, cancel and expiry revoke confirms", async t => {
+  const w = fixture(t);
+  w.env.TELEGRAM_LOCALE = "en";
+  w.rules = [];
+  w.pr.mergeable_state = "clean";
+  await w.emit();
+  assert.equal(w.sendMessage.length, 0);
+  w.files = [{ filename: ".github/governance/policy.json", status: "added" }];
+  await w.emit();
+  card(w.sendMessage[0], "✅ Review & merge");
+  await tap(w, w.sendMessage[0]);
+  const first = w.last();
+  await tap(w, first, { data: buttons(first)[1].callback_data });
+  await tap(w, first);
+  await tap(w, w.last());
+  await tap(w, w.last(), { delay: 301 });
+  assert.deepEqual(w.writes, []);
+  card(w.last(), "✅ Review & merge");
+});
+
+const changes = {
+  "full head": w => { w.pr.head.sha = old; },
+  "base": w => { w.pr.base.sha = old; },
+  "closed": w => { w.pr.state = "closed"; },
+  "on hold": w => { w.pr.labels.push({ name: "do-not-merge/hold" }); },
+  "approval gone": w => { w.pr.labels = []; },
+  "approval on previous head": w => { w.timeline = [commit(old), approval, commit(head)]; },
+  "wrong actor": w => { w.timeline[1] = { ...approval, actor: bot }; },
+  "red CI": w => { w.check.conclusion = "failure"; },
+  "failed gate": w => { w.statuses = [{ context: "risk-gate", state: "failure" }]; },
+  "truncated results": w => { w.total = 2; },
+  "missing required check": w => { w.rules.push({ type: "required_status_checks",
+    parameters: { required_status_checks: [{ context: "lint" }] } }); },
+};
+
+for (const [name, change] of Object.entries(changes)) {
+  test("B: stop before review on " + name, async t => {
+    const w = fixture(t);
+    await w.emit();
+    await tap(w, w.sendMessage[0]);
+    change(w);
+    await tap(w, w.last());
+    assert.deepEqual(w.writes, []);
+    assert.match(w.last().text, /已停止/);
+  });
+}
+
+test("B: CI changing between review and merge stops the merge", async t => {
+  const w = fixture(t);
+  w.afterReview = () => changes["red CI"](w);
+  await w.emit();
+  await tap(w, w.sendMessage[0]);
+  await tap(w, w.last());
+  assert.equal(w.writes.length, 1);
+  assert.match(w.last().text, /已审核.*未合并/);
+});
+
+async function confirmReview(w) {
+  await w.emit();
+  await tap(w, w.sendMessage.at(-1));
+  const confirm = w.last();
+  await tap(w, confirm);
+  return confirm;
+}
+
+for (const state of ["clean", "unstable", "has_hooks"]) {
+  test("B: permitted post-review state " + state + " only sends a pinned squash", async t => {
+    const w = fixture(t);
+    w.afterReview = () => { w.pr.mergeable_state = state; };
+    await confirmReview(w);
+    assert.deepEqual(w.writes.slice(1), [["PUT", "pulls/7/merge", { sha: head, merge_method: "squash" }]]);
+  });
+}
+
+for (const state of ["blocked", "behind", "dirty", "unknown", "unexpected", undefined]) {
+  test("B: post-review state " + state + " stops before merge and explains why", async t => {
+    const w = fixture(t);
+    w.afterReview = () => { w.pr.mergeable_state = state; };
+    await confirmReview(w);
+    assert.deepEqual(w.writes.map(write => write[1]), ["pulls/7/reviews"]);
+    assert.match(w.last().text, /已审核.*未合并/);
+    assert.ok(w.last().text.endsWith(state ?? "unknown"));
+    assert.deepEqual(buttons(w.last()), []);
+  });
+}
+
+test("B: GitHub can block the final PR read after a clean inspection", async t => {
+  const w = fixture(t);
+  w.env.TELEGRAM_LOCALE = "en";
+  w.afterReview = () => { w.afterReviewStates = ["clean", "blocked"]; };
+  await confirmReview(w);
+  assert.equal(w.writes.length, 1);
+  assert.match(w.last().text, /Merge stopped.*blocked/);
+});
+
+test("B: pr-review-signal rerun stops merge and a clean PR gets one fresh two-step card", async t => {
+  const w = fixture(t);
+  w.afterReview = () => {
+    w.pr.mergeable_state = "clean";
+    w.statuses = [{ id: 41, context: "risk-gate", state: "pending" }];
+  };
+  const stale = await confirmReview(w);
+  assert.match(w.last().text, /未合并/);
+  await w.emit();
+  assert.equal(w.sendMessage.length, 1);
+  w.statuses = [{ id: 42, context: "risk-gate", state: "success" }];
+  await Promise.all([w.emit(), w.emit()]);
+  assert.equal(w.sendMessage.length, 2);
+  card(w.sendMessage[1], "✅ 审核并合并");
+  await tap(w, stale);
+  await tap(w, w.sendMessage[1]);
+  card(w.last(), "✅ 确认");
+  assert.equal(w.writes.length, 1);
+  w.afterReview = () => {};
+  await tap(w, w.last());
+  assert.equal(w.writes.at(-1)[1], "pulls/7/merge");
+  await w.emit();
+  assert.equal(w.sendMessage.length, 2);
+});
+
+test("B: stopped action releases the same head and fingerprint, without replaying the confirm", async t => {
+  const w = fixture(t);
+  await w.emit();
+  await tap(w, w.sendMessage[0]);
+  const confirm = w.last();
+  w.pr.labels.push({ name: "changed" });
+  await tap(w, confirm);
+  assert.match(w.last().text, /已停止/);
+  w.pr.labels.pop();
+  await Promise.all([w.emit(), w.emit()]);
+  assert.equal(w.sendMessage.length, 2);
+  await tap(w, confirm);
+  assert.deepEqual(w.writes, []);
+});
+
+test("B: a different green check fingerprint replaces the waiting card exactly once", async t => {
+  const w = fixture(t);
+  await w.emit();
+  w.check.id++;
+  await Promise.all([w.emit(), w.emit()]);
+  assert.equal(w.sendMessage.length, 2);
+  await tap(w, w.sendMessage[0]);
+  assert.equal(w.editMessageText.length, 0);
+  await tap(w, w.sendMessage[1]);
+  card(w.last(), "✅ 确认");
+});
+
+test("B: a green policy check rerun after review requires a fresh card on the same full head", async t => {
+  const w = fixture(t);
+  w.pr.mergeable_state = "clean";
+  w.rules = [];
+  w.files = [{ filename: "governance/policy.json", status: "added" }];
+  w.afterReview = () => { w.check.id++; };
+  const stale = await confirmReview(w);
+  assert.match(w.last().text, /状态有变.*未合并/);
+  await Promise.all([w.emit(), w.emit()]);
+  assert.equal(w.sendMessage.length, 2);
+  await tap(w, stale);
+  assert.deepEqual(w.writes.map(write => write[1]), ["pulls/7/reviews"]);
+});
+
+test("B: an old action finishing late cannot release the replacement card", async t => {
+  const w = fixture(t);
+  w.afterReview = async () => {
+    w.check.id++;
+    await w.emit();
+  };
+  await confirmReview(w);
+  assert.equal(w.sendMessage.length, 2);
+  await w.emit();
+  assert.equal(w.sendMessage.length, 2);
+  await tap(w, w.sendMessage[1]);
+  card(w.last(), "✅ 确认");
+});
+
+for (const code of [405, 200, 422]) {
+  test("B: GitHub refusal is displayed verbatim, no fallback or replay " + code, async t => {
+    const w = fixture(t);
+    w.refuseReview = code === 422;
+    w.refusal = { message: "Required reviews not met.", merged: false };
+    w.code = code;
+    await w.emit();
+    await tap(w, w.sendMessage[0]);
+    const confirm = w.last();
+    await tap(w, confirm);
+    await tap(w, confirm);
+    assert.equal(w.writes.length, w.refuseReview ? 1 : 2);
+    assert.ok(w.last().text.endsWith(w.refuseReview ? "Review rejected" : w.refusal.message));
+    await Promise.all([w.emit(), w.emit()]);
+    assert.equal(w.sendMessage.length, 2);
+  });
+}
+
+function changed(w) {
+  w.timeline = [commit(old), approval, commit(head)];
+  w.comments = [state({ _head: head, ai_head: head, escalated_head: old, card_urgency: "daily_digest", tier: "RED" })];
+  w.statuses = [{ context: "risk-gate", state: "failure", description: "R3: needs owner-approved" }];
+}
+
+test("C: edited state and CI redeliveries re-card a stale label once, renewal needs a new Owner event", async t => {
+  const w = fixture(t);
+  changed(w);
+  w.check.status = "in_progress";
+  await w.emit();
+  assert.equal(w.sendMessage.length, 0);
+  w.check.status = "completed";
+  await Promise.all([w.emit(), w.status(), w.emit()]);
+  assert.equal(w.sendMessage.length, 1);
+  card(w.sendMessage[0], "✅ 重新批准");
+  await tap(w, w.sendMessage[0]);
+  assert.deepEqual(w.writes, []);
+  await tap(w, w.last());
+  assert.deepEqual(w.writes, [
+    ["DELETE", "issues/7/labels/owner-approved", undefined],
+    ["POST", "issues/7/labels", { labels: ["owner-approved"] }],
+  ]);
+});
+
+test("C: same-diff carry is not renewed, untrusted state events are ignored", async t => {
+  const w = fixture(t);
+  changed(w);
+  w.comments = [state({ _head: head, owner_approval_carried: {
+    result: "carried", old_head: old, new_head: head, patch_id: "d".repeat(64),
+  } })];
+  await w.emit();
+  changed(w);
+  w.comments[0].user = owner;
+  await w.emit();
+  assert.equal(w.sendMessage.length, 0);
+});
+
+test("C: no label, old escalation, new head gets one decision across state, status and decision events", async t => {
+  const w = fixture(t);
+  changed(w);
+  w.pr.labels = [{ name: "needs-human" }];
+  await Promise.all([w.emit(), w.status()]);
+  const comment = { user: bot, body: [
+    "@owner needs a human: changes governance code.",
+    "- **Action / rollback**: Add `owner-approved` to approve.",
+    '<!-- agentops-decision ' + JSON.stringify({ repo, pr: 7, head_sha: head, tier: "RED" }) + ' -->',
+  ].join("\n") };
+  await github(w.env, "issue_comment", { action: "created", issue: { number: 7, pull_request: {} }, comment });
+  assert.equal(w.sendMessage.length, 1);
+  assert.ok(buttons(w.sendMessage[0])[0].callback_data.startsWith("a2:a:"));
+});
+
+test("C: synchronize survives pending CI even when the state only records _head and ai_head", async t => {
+  const w = fixture(t);
+  changed(w);
+  w.comments = [state({ _head: head, ai_head: head })];
+  w.pr.labels = [{ name: "needs-human" }];
+  w.check.status = "in_progress";
+  await github(w.env, "pull_request", { action: "synchronize", before: old, pull_request: w.pr });
+  assert.equal(w.sendMessage.length, 0);
+  w.check.status = "completed";
+  await w.status();
+  await w.emit();
+  assert.equal(w.sendMessage.length, 1);
+  assert.ok(buttons(w.sendMessage[0])[0].callback_data.startsWith("a2:a:"));
+});
+
+function digest(w, stale, count = 1) {
+  const items = Array.from({ length: count }, (_, i) =>
+    ({ repo, number: 7 + i, head_sha: head, tier: "RED", title: "Update", required: ["ci"], stale }));
+  const body = JSON.stringify({ ts: Math.floor(Date.now() / 1000), chat: w.env.TELEGRAM_CHAT_ID, items });
+  const sig = createHmac("sha256", w.env.TELEGRAM_BOT_TOKEN).update("agentops-daily\n" + body).digest("hex");
+  return worker.fetch(new Request("https://router.example/daily", {
+    method: "POST", body, headers: { "x-agentops-digest": "sha256=" + sig },
+  }), w.env);
+}
+
+for (const stale of [false, true]) {
+  test("C: daily delivery and the state fallback share a head reservation, stale=" + stale, async t => {
+    const w = fixture(t);
+    changed(w);
+    w.pr.labels = [{ name: "needs-human" }, ...(stale ? [approval.label] : [])];
+    const [res] = await Promise.all([digest(w, stale), w.status(), w.emit()]);
+    assert.deepEqual((await res.json()).handled, [0]);
+    assert.equal(w.sendMessage.length, 1);
+    assert.ok(buttons(w.sendMessage[0])[0].callback_data.startsWith(stale ? "p1:a:" : "a2:a:"));
+    assert.deepEqual(w.writes, []);
+  });
+}
+
+function deliveryFixture(t, route) {
+  const w = fixture(t);
+  if (route === "owner") return { w, deliver: w.emit };
+  w.pr.labels = [{ name: "needs-human" }];
+  if (route === "decision") {
+    changed(w);
+    return { w, deliver: w.emit };
+  }
+  const count = route === "batch" ? 2 : 1;
+  const deliver = async () => (await (await digest(w, false, count)).json()).handled;
+  return { w, deliver };
+}
+
+for (const route of ["owner", "decision", "single", "batch"]) {
+  const daily = route === "single" || route === "batch";
+  test(route + ": explicit rejection releases every reservation immediately", async t => {
+    const { w, deliver } = deliveryFixture(t, route);
+    w.sendResponse = () => Response.json({ ok: false }, { status: 400 });
+    const failed = await deliver();
+    if (daily) assert.deepEqual(failed, []);
+    w.sendResponse = null;
+    const sent = await deliver();
+    if (daily) assert.deepEqual(sent, route === "batch" ? [0, 1] : [0]);
+    await deliver();
+    assert.equal(w.sendMessage.length, 2);
+  });
+
+  for (const failure of ["timeout", "missing message id"]) {
+    test(route + ": retry at exactly ten minutes after " + failure, async t => {
+      const { w, deliver } = deliveryFixture(t, route);
+      let now = Date.now();
+      t.mock.method(Date, "now", () => now);
+      w.sendResponse = () => {
+        if (failure === "timeout") throw Error("timeout");
+        return Response.json({ ok: true, result: {} });
+      };
+      const failed = await deliver();
+      if (daily) assert.deepEqual(failed, []);
+      w.sendResponse = null;
+      now += 599000;
+      await deliver();
+      assert.equal(w.sendMessage.length, 1);
+      now += 1000;
+      const sent = await deliver();
+      if (daily) assert.deepEqual(sent, route === "batch" ? [0, 1] : [0]);
+      now += 600000;
+      await deliver();
+      assert.equal(w.sendMessage.length, 2);
+    });
+  }
+}
+
+for (const key of ["full head", "closed", "on hold", "red CI", "approval gone"]) {
+  test("A: update blocked on " + key, async t => {
+    const w = fixture(t);
+    w.pr.mergeable_state = "behind";
+    w.statuses = [failure("risk-gate")];
+    await w.emit();
+    changes[key](w);
+    await tap(w, w.sendMessage[0]);
+    assert.deepEqual(w.writes, []);
+    assert.match(w.last().text, /已停止/);
+  });
+}

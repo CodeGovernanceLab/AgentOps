@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import {
   buildDeployInitialKeyboard,
   handleTelegramWebhook,
-  resetRuntimeAlertState,
   resolveDeploymentApprovalAlert,
   signDeployCallback,
   verifyDeployCallback,
@@ -68,8 +67,7 @@ function makeFakeGhFetch(routes) {
   };
 }
 
-test("resolveDeploymentApprovalAlert sends ONE card with repo, workflow, env, commit, merged PRs, and actor, and dedupes", async () => {
-  resetRuntimeAlertState();
+test("deployment lookup returns a compact localized card with a clickable run link", async () => {
   const fakeFetch = makeFakeGhFetch({
     [`GET /repos/${REPO}/actions/runs/${RUN_ID}`]: {
       id: RUN_ID,
@@ -104,19 +102,19 @@ test("resolveDeploymentApprovalAlert sends ONE card with repo, workflow, env, co
   });
 
   const env = makeEnv();
-  const card = await resolveDeploymentApprovalAlert(env, waitingPayload(), fakeFetch, "zh", true, 1_750_000_000_000);
+  const card = await resolveDeploymentApprovalAlert(env, waitingPayload(), fakeFetch, "zh");
   assert.ok(card);
   assert.equal(card.kind, "deploy");
   assert.equal(card.runId, RUN_ID);
   assert.equal(card.envId, ENV_ID);
-  assert.match(card.text, /QuantStrategyLab\/QuantRuntimeSettings/);
-  assert.match(card.text, /Deploy Strategy Switch Console/);
-  assert.match(card.text, /runtime-strategy-switch-deploy-approval/);
-  assert.match(card.text, /768b6be/);
-  assert.match(card.text, /#1437/);
-  assert.match(card.text, /#1430/);
-  assert.match(card.text, /cgl-agent-coordinator\[bot\]/);
-  assert.match(card.text, new RegExp(`https://github\\.com/${REPO}/actions/runs/${RUN_ID}`));
+  assert.equal(card.text, [
+    "🚀 部署待批 · QuantRuntimeSettings",
+    "控制台部署 · 768b6be",
+    "含 2 个 PR：#1437 #1430",
+    "🔗 运行链接",
+  ].join("\n"));
+  assert.equal(card.entities[0].url, `https://github.com/${REPO}/actions/runs/${RUN_ID}`);
+  assert.equal(card.text.slice(card.entities[0].offset), "运行链接");
 
   // Buttons fit within Telegram's 64-byte callback_data limit.
   const kb = await buildDeployInitialKeyboard(card, env.TELEGRAM_WEBHOOK_SECRET, 1_750_000_000);
@@ -124,17 +122,13 @@ test("resolveDeploymentApprovalAlert sends ONE card with repo, workflow, env, co
   for (const btn of kb.inline_keyboard[0]) {
     assert.ok(btn.callback_data.length <= 64, `callback_data too long: ${btn.callback_data.length}`);
   }
-
-  // Duplicate waiting webhook for the same run + env sends NO second card.
-  const dup = await resolveDeploymentApprovalAlert(env, waitingPayload(), fakeFetch, "zh", true, 1_750_000_010_000);
-  assert.equal(dup, null);
+  assert.deepEqual(kb.inline_keyboard.map(row => row.map(b => b.text)), [["✅ 批准", "❌ 拒绝"]]);
 });
 
 test("resolveDeploymentApprovalAlert suppresses cancelled, already approved, non-owner-reviewer, and non-allowed-org runs", async () => {
   const env = makeEnv();
 
   // 1) Cancelled run -> no card.
-  resetRuntimeAlertState();
   const cancelledFetch = makeFakeGhFetch({
     [`GET /repos/${REPO}/actions/runs/${RUN_ID}`]: { id: RUN_ID, status: "completed", conclusion: "cancelled", head_sha: HEAD_SHA },
     [`GET /repos/${REPO}/actions/runs/${RUN_ID}/pending_deployments`]: [
@@ -144,7 +138,6 @@ test("resolveDeploymentApprovalAlert suppresses cancelled, already approved, non
   assert.equal(await resolveDeploymentApprovalAlert(env, waitingPayload(), cancelledFetch, "en", true), null);
 
   // 2) Already approved (empty pending_deployments) -> no card.
-  resetRuntimeAlertState();
   const approvedFetch = makeFakeGhFetch({
     [`GET /repos/${REPO}/actions/runs/${RUN_ID}`]: { id: RUN_ID, status: "in_progress", conclusion: null, head_sha: HEAD_SHA },
     [`GET /repos/${REPO}/actions/runs/${RUN_ID}/pending_deployments`]: [],
@@ -152,7 +145,6 @@ test("resolveDeploymentApprovalAlert suppresses cancelled, already approved, non
   assert.equal(await resolveDeploymentApprovalAlert(env, waitingPayload(), approvedFetch, "en", true), null);
 
   // 3) Owner is NOT a required reviewer -> no card.
-  resetRuntimeAlertState();
   const otherReviewerFetch = makeFakeGhFetch({
     [`GET /repos/${REPO}/actions/runs/${RUN_ID}`]: { id: RUN_ID, status: "waiting", conclusion: null, head_sha: HEAD_SHA },
     [`GET /repos/${REPO}/actions/runs/${RUN_ID}/pending_deployments`]: [
@@ -162,13 +154,11 @@ test("resolveDeploymentApprovalAlert suppresses cancelled, already approved, non
   assert.equal(await resolveDeploymentApprovalAlert(env, waitingPayload(), otherReviewerFetch, "en", true), null);
 
   // 4) Repo org not in ALLOWED_OWNERS -> no card.
-  resetRuntimeAlertState();
   const alien = waitingPayload({ repository: { full_name: "OtherOrg/OtherRepo", default_branch: "main" } });
   assert.equal(await resolveDeploymentApprovalAlert(env, alien, otherReviewerFetch, "en", true), null);
 });
 
-test("Telegram deploy approval enforces two-step confirm, Owner-only check, expiry, head/run binding, and calls pending_deployments", async () => {
-  resetRuntimeAlertState();
+async function legacyCallbackFixture() {
   const secret = "wh-sec-deploy";
   const nowSec = 1_750_000_000;
   const env = makeEnv({ TELEGRAM_WEBHOOK_SECRET: secret, TELEGRAM_LOCALE: "en" });
@@ -197,8 +187,8 @@ test("Telegram deploy approval enforces two-step confirm, Owner-only check, expi
   assert.equal((await verifyDeployCallback(secret, approveStep1.slice(0, -1) + (approveStep1.endsWith("0") ? "1" : "0"), REPO, RUN_ID, nowSec)).ok, false);
 
   const calls = [];
-  let liveRunState = { id: RUN_ID, status: "waiting", conclusion: null, head_sha: HEAD_SHA };
-  let livePending = [{ environment: { id: ENV_ID, name: ENV_NAME } }];
+  const liveRunState = { id: RUN_ID, status: "waiting", conclusion: null, head_sha: HEAD_SHA };
+  const livePending = [{ environment: { id: ENV_ID, name: ENV_NAME } }];
   const fakeFetch = async (url, init = {}) => {
     const method = (init.method || "GET").toUpperCase();
     const parsedBody = init.body ? JSON.parse(init.body) : null;
@@ -223,10 +213,14 @@ test("Telegram deploy approval enforces two-step confirm, Owner-only check, expi
       method: "POST",
       headers: { "content-type": "application/json", "x-telegram-bot-api-secret-token": secret },
       body: JSON.stringify({
-        callback_query: { id: "cb-dep", from: { id: userId }, data, message: { message_id: 9, chat: { id: 1001 }, text } },
+        callback_query: { id: "cb-dep", from: { id: userId }, data, message: { message_id: 9, chat: { id: 1001 }, ...(typeof text === "string" ? { text } : text) } },
       }),
     });
+  return { approveStep1, rejectStep1, calls, makeCbReq, env, fakeFetch, nowSec, cardText, livePending, liveRunState };
+}
 
+test("signed legacy buttons enforce Owner identity, two-step confirmation, TTL and org-specific reviews", async () => {
+  const { approveStep1, rejectStep1, calls, makeCbReq, env, fakeFetch, nowSec, cardText } = await legacyCallbackFixture();
   // 1) Non-owner is blocked (403) with zero GitHub calls.
   const denied = await handleTelegramWebhook(makeCbReq(approveStep1, cardText, 9999), env, fakeFetch, nowSec);
   assert.equal(denied.status, 403);
@@ -235,69 +229,72 @@ test("Telegram deploy approval enforces two-step confirm, Owner-only check, expi
   // 2) Step 1 Approve -> shows 2-step confirmation, zero GitHub writes.
   calls.length = 0;
   await handleTelegramWebhook(makeCbReq(approveStep1, cardText), env, fakeFetch, nowSec);
-  assert.equal(calls.filter((c) => c.url.includes("api.github.com")).length, 0);
+  assert.equal(calls.filter(c => c.url.includes("api.github.com") && c.method === "POST").length, 0);
   const step1Edit = calls.find((c) => c.url.endsWith("/editMessageText")).body;
-  assert.match(step1Edit.text, /TWO-STEP CONFIRMATION · APPROVE DEPLOY/);
+  assert.match(step1Edit.text, /Approve deployment/);
   const confirmApproveData = step1Edit.reply_markup.inline_keyboard[0][0].callback_data;
   const cancelData = step1Edit.reply_markup.inline_keyboard[0][1].callback_data;
 
   // 3) Cancel restores initial card + buttons.
   calls.length = 0;
-  await handleTelegramWebhook(makeCbReq(cancelData, step1Edit.text), env, fakeFetch, nowSec + 10);
+  await handleTelegramWebhook(makeCbReq(cancelData, step1Edit), env, fakeFetch, nowSec + 10);
   const restored = calls.find((c) => c.url.endsWith("/editMessageText")).body;
-  assert.equal(restored.text, cardText);
+  assert.match(restored.text, /🚀 Deploy approval/);
   assert.equal(restored.reply_markup.inline_keyboard[0].length, 2);
 
   // 4) Expired confirmation (> 5 min) -> rejected, zero GitHub calls.
   calls.length = 0;
-  await handleTelegramWebhook(makeCbReq(confirmApproveData, step1Edit.text), env, fakeFetch, nowSec + 301);
+  await handleTelegramWebhook(makeCbReq(confirmApproveData, step1Edit), env, fakeFetch, nowSec + 301);
   assert.equal(calls.filter((c) => c.url.includes("api.github.com")).length, 0);
   assert.match(calls.find((c) => c.url.endsWith("/answerCallbackQuery")).body.text, /expired/i);
 
   // 5) Step 2 Confirm Approve -> calls POST /pending_deployments with per-org PAT and state=approved.
   calls.length = 0;
-  await handleTelegramWebhook(makeCbReq(confirmApproveData, step1Edit.text), env, fakeFetch, nowSec + 30);
+  await handleTelegramWebhook(makeCbReq(confirmApproveData, step1Edit), env, fakeFetch, nowSec + 30);
   const postApprove = calls.find((c) => c.method === "POST" && c.url.endsWith(`/actions/runs/${RUN_ID}/pending_deployments`));
   assert.ok(postApprove);
   assert.equal(postApprove.auth, "Bearer qsl-pat-secret");
   assert.deepEqual(postApprove.body.environment_ids, [ENV_ID]);
   assert.equal(postApprove.body.state, "approved");
+  assert.match(calls.find(c => c.url.endsWith("/editMessageText")).body.text, /Approved, deploying/);
 
   // 6) Reject flow -> Step 1 then Step 2 calls POST /pending_deployments with state=rejected.
   calls.length = 0;
   await handleTelegramWebhook(makeCbReq(rejectStep1, cardText), env, fakeFetch, nowSec);
   const rejectEdit = calls.find((c) => c.url.endsWith("/editMessageText")).body;
-  assert.match(rejectEdit.text, /TWO-STEP CONFIRMATION · REJECT DEPLOY/);
+  assert.match(rejectEdit.text, /Reject deployment/);
   const confirmRejectData = rejectEdit.reply_markup.inline_keyboard[0][0].callback_data;
 
   calls.length = 0;
-  await handleTelegramWebhook(makeCbReq(confirmRejectData, rejectEdit.text), env, fakeFetch, nowSec + 20);
+  await handleTelegramWebhook(makeCbReq(confirmRejectData, rejectEdit), env, fakeFetch, nowSec + 20);
   const postReject = calls.find((c) => c.method === "POST" && c.url.endsWith(`/actions/runs/${RUN_ID}/pending_deployments`));
   assert.ok(postReject);
   assert.deepEqual(postReject.body.environment_ids, [ENV_ID]);
   assert.equal(postReject.body.state, "rejected");
 
-  // 7) Already approved / cancelled before Step 2 -> refuses and makes zero POST calls.
-  livePending = [];
-  calls.length = 0;
-  await handleTelegramWebhook(makeCbReq(confirmApproveData, step1Edit.text), env, fakeFetch, nowSec + 25);
-  assert.equal(calls.filter((c) => c.method === "POST" && c.url.includes("api.github.com")).length, 0);
-  assert.match(calls.find((c) => c.url.endsWith("/editMessageText")).body.text, /no longer waiting/i);
+});
 
-  // 8) Head SHA mismatch before Step 2 -> refuses and makes zero POST calls.
-  livePending = [{ environment: { id: ENV_ID, name: ENV_NAME } }];
-  liveRunState = { id: RUN_ID, status: "waiting", conclusion: null, head_sha: "f".repeat(40) };
-  calls.length = 0;
-  await handleTelegramWebhook(makeCbReq(confirmApproveData, step1Edit.text), env, fakeFetch, nowSec + 25);
-  assert.equal(calls.filter((c) => c.method === "POST" && c.url.includes("api.github.com")).length, 0);
-  assert.match(calls.find((c) => c.url.endsWith("/editMessageText")).body.text, /head changed/i);
-
-  // 9) Run cancelled before Step 2 -> refuses and makes zero POST calls.
-  liveRunState = { id: RUN_ID, status: "completed", conclusion: "cancelled", head_sha: HEAD_SHA };
-  calls.length = 0;
-  await handleTelegramWebhook(makeCbReq(confirmApproveData, step1Edit.text), env, fakeFetch, nowSec + 25);
-  assert.equal(calls.filter((c) => c.method === "POST" && c.url.includes("api.github.com")).length, 0);
-  assert.match(calls.find((c) => c.url.endsWith("/editMessageText")).body.text, /no longer waiting/i);
+test("stale confirmations only toast, including review elsewhere, changed SHA and cancellation", async () => {
+  const { approveStep1, calls, makeCbReq, env, fakeFetch, nowSec, cardText, livePending, liveRunState } = await legacyCallbackFixture();
+  await handleTelegramWebhook(makeCbReq(approveStep1, cardText), env, fakeFetch, nowSec);
+  const step1Edit = calls.find(c => c.url.endsWith("/editMessageText")).body;
+  const confirm = step1Edit.reply_markup.inline_keyboard[0][0].callback_data;
+  async function staleToast(expected) {
+    calls.length = 0;
+    await handleTelegramWebhook(makeCbReq(confirm, step1Edit), env, fakeFetch, nowSec + 25);
+    const writes = calls.filter(c => c.method === "POST");
+    assert.equal(writes.length, 1);
+    assert.ok(writes[0].url.endsWith("/answerCallbackQuery"));
+    assert.equal(writes[0].body.show_alert, false);
+    assert.match(writes[0].body.text, expected);
+  }
+  const pending = livePending.pop();
+  await staleToast(/no longer waiting/i);
+  livePending.push(pending);
+  liveRunState.head_sha = "f".repeat(40);
+  await staleToast(/head changed/i);
+  Object.assign(liveRunState, { status: "completed", conclusion: "cancelled", head_sha: HEAD_SHA });
+  await staleToast(/no longer waiting/i);
 });
 
 test("ghPat catches network/read errors and logs only operation name, status, and fixed message (never exception text)", async () => {
