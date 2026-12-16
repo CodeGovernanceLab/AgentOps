@@ -62,6 +62,7 @@ function reads(w, path) {
 
 async function writes(w, path, init) {
   w.writes.push([init.method, path, init.body && JSON.parse(init.body)]);
+  if (path === "pulls/7/update-branch" && w.refusal) return Response.json(w.refusal, { status: w.code });
   if (path === "pulls/7/reviews") {
     if (w.refuseReview) return Response.json({ message: "Review rejected" }, { status: 422 });
     await w.afterReview();
@@ -143,6 +144,28 @@ test("A: one signed update for an outdated base with an old approval, including 
   assert.match(w.last().text, /已请求更新/);
   assert.deepEqual(buttons(w.last()), []);
 });
+
+for (const [code, message, locale, result, link] of [
+  [422, "user doesn't have permission to update head repository", "zh",
+    "❌ 无权自动更新，请在 GitHub 点 Update branch", "在 GitHub 更新分支"],
+  [403, "Forbidden", "en", "❌ Cannot update automatically. Use Update branch on GitHub.", "Update on GitHub"],
+  [422, "Head changed", "zh", "❌ Head changed"],
+]) {
+  test("A: update refusal " + code + " " + message, async t => {
+    const w = fixture(t);
+    w.env.TELEGRAM_LOCALE = locale;
+    w.pr.mergeable_state = "behind";
+    w.statuses = [failure("risk-gate")];
+    w.code = code;
+    w.refusal = { message };
+    await w.emit();
+    await tap(w, w.sendMessage[0]);
+    assert.deepEqual(w.writes, [["PUT", "pulls/7/update-branch", { expected_head_sha: head }]]);
+    assert.equal(w.last().text.split("\n").at(-1), result);
+    assert.equal(w.answerCallbackQuery.at(-1).text, result);
+    assert.deepEqual(buttons(w.last()), link ? [{ text: link, url: `https://github.com/${repo}/pull/7` }] : []);
+  });
+}
 
 test("A: no unrelated failures and recheck behind, hold, open and full head before updating", async t => {
   const w = fixture(t);

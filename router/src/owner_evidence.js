@@ -126,6 +126,16 @@ async function behind(api, pr, tip) {
   return Number.isSafeInteger(diff.behind_by) && diff.behind_by > 0;
 }
 
+async function changesWorkflow(api, number) {
+  const dir = ".github/workflows/";
+  try {
+    const files = await api.pages("pulls/" + number + "/files");
+    return files.some(f => f.filename.startsWith(dir) || f.previous_filename?.startsWith(dir));
+  } catch {
+    return true;
+  }
+}
+
 async function manualReason(api, pr, item, ci, state) {
   if ((pr.mergeable_state === "blocked" || item.retryReview) && pr.user?.type === "Bot" && ci.review) return "review";
   const reason = state.escalated_head === item.head ? state.escalated : "";
@@ -172,6 +182,7 @@ export async function inspectOwnerPr(env, api, target, reviewed = false) {
     ? approval(env, item, ev.state, ci, await api.pages(issue + "/timeline")) : null;
   const kind = await actionFor(api, pr, { ...item, kind: target.kind }, ev, ci, labels, approved, reviewed);
   if (!kind) return null;
+  if (kind === "update") item.changesWorkflow = await changesWorkflow(api, item.pr);
   return {
     ...item, kind, title: pr.title, base: pr.base.sha, ref: pr.base.ref,
     tip: kind === "update" ? ci.tip : undefined,
