@@ -69,7 +69,7 @@ for (const [name, files, locale, action, link, diff] of [
     assert.equal(w.telegram.length, 1);
     const msg = w.telegram[0];
     const url = `https://github.com/${w.repo}/pull/1107`;
-    assert.equal(msg.text.split("\n").at(-1), action);
+    assert.equal(msg.text.split("\n").at(-1), action + " · " + w.data.pull.head.sha.slice(0, 8));
     assert.deepEqual(msg.reply_markup.inline_keyboard.flat(), [{ text: link, url }, { text: diff, url: url + "/files" }]);
     assert.deepEqual(w.writes, []);
   });

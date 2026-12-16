@@ -27,7 +27,7 @@ function makeCommentPayload(body, number = 55) {
   };
 }
 
-test("RED card displays [RED] tier badge and plain-language money/trading/loosening reasons", () => {
+test("RED card separates badge, PR title and facts in both locales and keeps the full diff URL", async () => {
   const body = [
     "@boss needs a human: diff touches live switch, trading limit, or risk tier in `src/app.py`.",
     "",
@@ -47,15 +47,26 @@ test("RED card displays [RED] tier badge and plain-language money/trading/loosen
   assert.equal(zh.canApprove, true);
   const zhLines = zh.text.split("\n");
   assert.deepEqual(zhLines, [
-    "🔴 [RED] · acme/app#55 · 改了什么：放开了实盘开关。",
+    "🔴 RED · app #55",
+    "Governance or trading update",
+    "",
+    "改了什么：放开了实盘开关。",
     "最坏情况：可能导致真实下单。",
     "请你决定：请核对差异后选择批准、暂缓或关闭。",
   ]);
   assert.doesNotMatch(zh.text, /📌 干了什么|⚠️ 最大风险|💡 建议|📎 体检|AI提醒/);
 
   const en = buildDecisionCardPayload(makeCommentPayload(body), "cgl-agent-coordinator", "en", true);
-  assert.match(en.text, /^🔴 \[RED\] · acme\/app#55/);
-  assert.match(en.text, /Worst case: 可能导致真实下单/);
+  assert.deepEqual(en.text.split("\n"), [
+    "🔴 RED · app #55",
+    "Governance or trading update",
+    "",
+    "What changed: 放开了实盘开关.",
+    "Worst case: 可能导致真实下单.",
+    "Your action: Review the diff and approve, hold or close.",
+  ]);
+  const kb = await buildInitialKeyboard(en, "test");
+  assert.equal(kb.inline_keyboard[1][0].url, "https://github.com/acme/app/pull/55/files");
 });
 
 test("Escalated YELLOW cards are suppressed from immediate Telegram push (batched into daily digest)", () => {
@@ -98,7 +109,7 @@ test("GREEN card is suppressed and missing/uncertain tier defaults to RED", () =
   ].join("\n");
   const fallback = buildDecisionCardPayload(makeCommentPayload(unknownBody, 58), "cgl-agent-coordinator", "en", false);
   assert.equal(fallback.tier, "RED");
-  assert.match(fallback.text, /^🔴 \[RED\] · acme\/app#58/);
+  assert.match(fallback.text, /^🔴 RED · app #58/);
   assert.match(fallback.text, /Classification uncertain \(defaulted to RED\)/);
 });
 
@@ -131,23 +142,23 @@ test("Two-step confirmation Cancel strips confirmation banner cleanly in both lo
     tgCalls.push([url.split("/").pop(), JSON.parse(init.body)]);
     return new Response(JSON.stringify({ ok: true }), { status: 200 });
   };
-  const cbReq = (data, text) =>
+  const cbReq = (data, text, reply_markup) =>
     new Request("https://router.example/telegram", {
       method: "POST",
       headers: { "content-type": "application/json", "x-telegram-bot-api-secret-token": secret },
       body: JSON.stringify({
-        callback_query: { id: "cb", from: { id: 2002 }, data, message: { message_id: 7, chat: { id: 1001 }, text } },
+        callback_query: { id: "cb", from: { id: 2002 }, data, message: { message_id: 7, chat: { id: 1001 }, text, reply_markup } },
       }),
     });
 
-  await handleTelegramWebhook(cbReq(kb.inline_keyboard[0][0].callback_data, card.text), env, fakeFetch, nowSec);
+  await handleTelegramWebhook(cbReq(kb.inline_keyboard[0][0].callback_data, card.text, kb), env, fakeFetch, nowSec);
   const step1 = tgCalls.find(([m]) => m === "editMessageText")[1];
-  assert.equal(step1.text.split("\n").length, 3);
+  assert.ok(step1.text.startsWith(card.text + "\n\n⚠️"));
   assert.match(step1.text, /⚠️ 二步确认/);
   const cancelData = step1.reply_markup.inline_keyboard[0][1].callback_data;
 
   tgCalls.length = 0;
-  await handleTelegramWebhook(cbReq(cancelData, step1.text), env, fakeFetch, nowSec + 5);
+  await handleTelegramWebhook(cbReq(cancelData, step1.text, step1.reply_markup), env, fakeFetch, nowSec + 5);
   const restored = tgCalls.find(([m]) => m === "editMessageText")[1];
   assert.equal(restored.text, card.text);
 });
@@ -224,14 +235,14 @@ test("Chinese RED card shows AI caution in the risk line ONLY for concrete diff 
     `<!-- agentops-decision {"ci_passed":true,"deploy":true,"head_sha":"${HEAD_SHA}","pr":64,"repo":"acme/app","tier":"RED","urgency":"immediate"} -->`,
   ].join("\n"), 64), "cgl-agent-coordinator", "zh", true);
 
-  // 1) Generic hold/CI/risk-gate comment in part 3 -> suppressed; stays strictly 3 lines.
+  // 1) Generic hold/CI/risk-gate comment in part 3 -> suppressed; keeps three facts.
   const ciNoise = makeZhCard("新增部署审批环境；仅影响发布流程，可一键回滚；建议先暂缓，等 risk-gate 和 CI 全绿");
-  assert.equal(ciNoise.text.split("\n").length, 3);
+  assert.equal(ciNoise.text.split("\n").length, 6);
   assert.doesNotMatch(ciNoise.text, /AI提醒/);
 
   // 2) Pending / approval-gate mention even with explicit prefix -> suppressed.
   const gateNoise = makeZhCard("新增部署审批环境；影响发布流程，可一键回滚；问题：仍在等待 owner-approved 审批门禁");
-  assert.equal(gateNoise.text.split("\n").length, 3);
+  assert.equal(gateNoise.text.split("\n").length, 6);
   assert.doesNotMatch(gateNoise.text, /AI提醒/);
 
   // 3) Concrete diff defect -> shown in the risk line.

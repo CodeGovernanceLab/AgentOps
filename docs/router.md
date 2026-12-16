@@ -131,9 +131,13 @@ in Telegram without opening GitHub:
      runs deterministic rule re-audit plus `AGENTOPS_BRIEF_*` under `QuantAIService`'s
      `union_of_blockers_no_majority_override` contract.
 4. **Telegram card tiers**:
-   - Every Owner Decision Card carries its tier (`🔴 [RED]` or `🟡 [YELLOW]`); missing or
+   - Every Owner Decision Card carries its tier (`🔴 RED` or `🟡 YELLOW`). Missing or
      unrecognized tiers default to `RED`. `GREEN` cards are never sent (weekly report only).
-   - PR cards use three lines for the change, the worst case and the requested action.
+   - Single PR cards start with the short repository name, PR number and title.
+     Decision cards put the change, worst case and action on separate lines. Links
+     retain the full repository path. Status edits keep the header and title and
+     show the localized status with a short SHA. A PR already known to be merged
+     or closed gets no new card.
      The store tracks Telegram message IDs. PR webhooks update single cards and batch
      entries when the head changes or a PR is held, marked approved, merged, closed,
      reopened or converted to draft. The first tap and confirmation both check live state.

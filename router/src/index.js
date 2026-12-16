@@ -3,6 +3,8 @@
 // Manual merges require a signed two-step Owner action. It verifies the webhook signature, maps the event to (repo, PR number
 // or head sha), and sends repository_dispatch events to the AgentOps repository.
 
+import { ownerApi } from "./owner_evidence.js";
+import { closedText } from "./pr_state.js";
 import { routeOwnerEvents } from "./owner_events.js";
 import { cardReceipt } from "./telegram_api.js";
 import { daily, remember, updateNotifications } from "./notifications.js";
@@ -399,6 +401,10 @@ async function deliverAlerts(event, payload, env) {
   });
   if (handled !== null) return handled;
   if (!card) return false;
+  if (card.isPr) {
+    const live = card.live || await ownerApi(env, card.repo, fetch)?.get("pulls/" + card.pr).catch(() => null);
+    if (closedText(live || payload.issue) || (!live && payload.issue.pull_request.merged_at)) return false;
+  }
   return deliverDecision(env, card, locale, interactive);
 }
 
@@ -409,6 +415,7 @@ async function deliverDecision(env, card, locale, interactive) {
     replyMarkup = await buildInitialKeyboard(card, env.TELEGRAM_WEBHOOK_SECRET);
     try {
       const batch = await maybeBatchCard(env, card, { locale });
+      if (batch?.closed) return false;
       if (batch?.handled && batch.batch.items.some(it =>
         it.repo === card.meta.repo && it.pr === card.meta.pr && it.head === card.meta.head_sha)) return true;
       afterSend = batch?.afterSend;
