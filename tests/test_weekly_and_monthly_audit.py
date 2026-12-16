@@ -79,7 +79,7 @@ class WeeklyReportTests(unittest.TestCase):
         for locale, more in [("zh", "另 2 个"), ("en", "+2 more")]:
             text = weekly.format_weekly_telegram(weekly.group_entries(items), locale=locale)
             self.assertEqual(text.count("\n· "), 8)
-            self.assertEqual(text.splitlines()[-2], more)
+            self.assertEqual(text.splitlines()[-1], more)
             self.assertIn("· app #0 Update settings\n", text)
             self.assertNotRegex(text, r"org/|abcdef12|https:")
 
