@@ -45,6 +45,7 @@ function tap(w, msg, { user = 2, chat = 1, delay = 0, data = buttons(msg)[0].cal
 }
 
 function reads(w, path) {
+  if (path === "pulls/7") w.prReads = (w.prReads || 0) + 1;
   if (path === "pulls/7" && w.afterReviewStates?.length) w.pr.mergeable_state = w.afterReviewStates.shift();
   const routes = {
     "pulls/7": w.pr, "issues/7/comments": w.comments, "issues/7/timeline": w.timeline, "pulls/7/files": w.files,
@@ -134,6 +135,8 @@ test("A: one signed update for an outdated base with an old approval, including 
   assert.equal(w.sendMessage.length, 1);
   const msg = w.sendMessage[0];
   card(msg, "🔄 更新分支");
+  assert.equal(msg.text, "🔄 service #7\nChange rules for this project\n\n基线已更新，需同步分支 · aaaaaaaa");
+  assert.equal(buttons(msg)[1].url, "https://github.com/acme/service/pull/7/files");
   await tap(w, msg, { user: 3 });
   await tap(w, msg, { chat: 3 });
   await tap(w, msg, { data: buttons(msg)[0].callback_data.replace(":u:", ":A:") });
@@ -161,7 +164,7 @@ for (const [code, message, locale, result, link] of [
     await w.emit();
     await tap(w, w.sendMessage[0]);
     assert.deepEqual(w.writes, [["PUT", "pulls/7/update-branch", { expected_head_sha: head }]]);
-    assert.equal(w.last().text.split("\n").at(-1), result);
+    assert.equal(w.last().text.split("\n").at(-1), result + " · aaaaaaaa");
     assert.equal(w.answerCallbackQuery.at(-1).text, result);
     assert.deepEqual(buttons(w.last()), link ? [{ text: link, url: `https://github.com/${repo}/pull/7` }] : []);
   });
@@ -282,7 +285,7 @@ for (const state of ["blocked", "behind", "dirty", "unknown", "unexpected", unde
     await confirmReview(w);
     assert.deepEqual(w.writes.map(write => write[1]), ["pulls/7/reviews"]);
     assert.match(w.last().text, /已审核.*未合并/);
-    assert.ok(w.last().text.endsWith(state ?? "unknown"));
+    assert.ok(w.last().text.endsWith((state ?? "unknown") + " · aaaaaaaa"));
     assert.deepEqual(buttons(w.last()), []);
   });
 }
@@ -388,7 +391,7 @@ for (const code of [405, 200, 422]) {
     await tap(w, confirm);
     await tap(w, confirm);
     assert.equal(w.writes.length, w.refuseReview ? 1 : 2);
-    assert.ok(w.last().text.endsWith(w.refuseReview ? "Review rejected" : w.refusal.message));
+    assert.ok(w.last().text.endsWith((w.refuseReview ? "Review rejected" : w.refusal.message) + " · aaaaaaaa"));
     await Promise.all([w.emit(), w.emit()]);
     assert.equal(w.sendMessage.length, 2);
   });
@@ -547,5 +550,45 @@ for (const key of ["full head", "closed", "on hold", "red CI", "approval gone"])
     await tap(w, w.sendMessage[0]);
     assert.deepEqual(w.writes, []);
     assert.match(w.last().text, /已停止/);
+  });
+}
+
+test("a merge edits the existing Owner card in Chinese without sending a new card", async t => {
+  const w = fixture(t);
+  w.pr.mergeable_state = "behind";
+  w.statuses = [failure("risk-gate")];
+  await w.emit();
+  Object.assign(w.pr, { state: "closed", merged: true });
+  await github(w.env, "pull_request", { action: "closed", pull_request: w.pr });
+  assert.equal(w.sendMessage.length, 1);
+  assert.equal(w.last().message_id, w.sendMessage[0].message_id);
+  assert.equal(w.last().text, "🔄 service #7\nChange rules for this project\n\n✅ 已合并，无需操作 · aaaaaaa");
+  assert.deepEqual(buttons(w.last()), []);
+});
+
+for (const store of [true, false]) {
+  test("a late decision skips merged and closed PRs with one live read, store=" + store, async t => {
+    const w = fixture(t);
+    if (!store) delete w.env.APPROVAL_BATCH_STORE;
+    const comment = { user: bot, body: [
+      "@owner needs a human: changes governance code.",
+      '<!-- agentops-decision ' + JSON.stringify({ repo, pr: 7, head_sha: head }) + ' -->',
+    ].join("\n") };
+    const emit = () => github(w.env, "issue_comment", {
+      action: "created", issue: { number: 7, title: "Update", state: "open", pull_request: {} }, comment,
+    });
+    w.pr.merged = true;
+    await emit();
+    w.pr.merged = false;
+    w.pr.state = "closed";
+    await emit();
+    assert.equal(w.prReads, 2);
+    assert.equal(w.sendMessage.length, 0);
+    w.pr.state = "open";
+    w.pr.labels = [];
+    await emit();
+    assert.equal(w.sendMessage.length, 1);
+    assert.equal(w.prReads, 3);
+    assert.deepEqual(w.writes, []);
   });
 }

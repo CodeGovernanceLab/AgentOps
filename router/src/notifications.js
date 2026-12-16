@@ -15,8 +15,7 @@ function allowed(env, repo) {
 export async function remember(env, card, id) {
   const store = batchStoreClient(env);
   if (!store || !id || !card?.isPr) return;
-  const key = card.meta ? card.meta.repo + "#" + card.meta.pr : card.text.match(/· ([\w.-]+\/[\w.-]+#\d+)/)?.[1];
-  if (!key) return;
+  const key = card.repo + "#" + card.pr;
   await store.call("remember", { key, card: {
     key, head: card.meta?.head_sha, text: card.text, chat_id: env.TELEGRAM_CHAT_ID, message_id: id,
   } });
@@ -37,7 +36,7 @@ export async function updateNotifications(event, payload, env, fetchImpl = fetch
       chat_id: env.TELEGRAM_CHAT_ID, text: toggleSummary([receipt], locale === "zh"),
     });
   }
-  const change = event === "pull_request" && prChange(payload);
+  const change = event === "pull_request" && prChange(payload, locale);
   if (!store || !change) return;
   return updatePrCards(env, store, change, locale, fetchImpl);
 }
@@ -51,7 +50,10 @@ async function updatePrCards(env, store, change, locale, fetchImpl) {
       chat_id: msg.chat_id, message_id: msg.message_id, text, reply_markup, disable_web_page_preview: true,
     }).catch(() => console.warn("PR card edit failed"));
   };
-  for (const card of cards) await edit(card, withStatus(card.text, change.status));
+  for (const card of cards) {
+    const head = change.action === "synchronize" ? undefined : change.head || card.head;
+    await edit(card, withStatus(card.text, change.status, head));
+  }
   for (const b of batches) {
     const kb = !b.used && !b.expired && env.TELEGRAM_WEBHOOK_SECRET
       ? await buildBatchKeyboard(b, env.TELEGRAM_WEBHOOK_SECRET, locale, nowSec) : undefined;
@@ -65,7 +67,7 @@ async function inspectDaily(env, item, locale, fetchImpl) {
     || !["RED", "YELLOW"].includes(tier) || !Array.isArray(required)) return null;
   const pat = resolveOwnerPat(env, repo);
   if (!pat) return null;
-  const live = await validateReadyPr(fetchImpl, pat, { repo, pr, head: head_sha, required, stale, daily: true });
+  const live = await validateReadyPr(fetchImpl, pat, { repo, pr, head: head_sha, required, stale, daily: true }, locale);
   if (live.reason === "api_error") return null;
   if (!live.ok && live.reason !== "deploy") return { skip: true };
   if (stale) return dailyRenewal(env, item, fetchImpl);

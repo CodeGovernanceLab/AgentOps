@@ -1,6 +1,6 @@
 // Telegram i18n formatting, signed callback tokens, and two-step owner approval handler.
 
-import { closedText, withStatus } from "./pr_state.js";
+import { closedText, prHeading, withStatus } from "./pr_state.js";
 import { handleBatchCallback } from "./batch.js";
 import { handleDeployCallback } from "./deploy_events.js";
 import { addOwnerApprovedLabel, callbackMethods, clip, constantTimeEqual, ghPat, resolveLocale, resolveOwnerPat } from "./telegram_api.js";
@@ -38,8 +38,6 @@ const REASON_MAP = [
 
 const COPY = {
   en: {
-    tierRedBadge: "🔴 [RED]",
-    tierYellowBadge: "🟡 [YELLOW]",
     wfTitle: "Production runtime failure",
     wfRecoveryTitle: "Runtime recovered",
     wfLine: (name, ev, branch) => `Workflow: ${name} (event: ${ev}, branch: ${branch})`,
@@ -58,9 +56,9 @@ const COPY = {
     confirmDeployWarn: "🚨 WARNING: Merging this PR may trigger a deployment or touch core governance.",
     confirmApproveEffect: (ref, shortSha) => `Confirming will add \`owner-approved\` to ${ref} at head ${shortSha} for Autoland (valid for 5 minutes).`,
     confirmCloseEffect: (ref, shortSha) => `Confirming will close ${ref} (head ${shortSha}) without merging (valid for 5 minutes).`,
-    doneApproved: (ref, shortSha) => `✅ Approved ${ref} (${shortSha}). Added owner-approved; Autoland will merge automatically.`,
-    doneHeld: (ref) => `⏸ Placed ${ref} on hold (do-not-merge/hold). Autoland will not merge it.`,
-    doneClosed: (ref, shortSha) => `❌ Closed ${ref} (${shortSha}).`,
+    doneApproved: "✅ Marked owner-approved, awaiting checks",
+    doneHeld: "⏸ On hold",
+    doneClosed: "❌ Closed without merging",
     errExpired: "Button expired. Open the PR on GitHub or wait for the next escalation.",
     errHeadChanged: (cur) => `Blocked: PR head changed to ${cur}. Inspect the new commit before approving.`,
     errNotOpen: (state) => `No action taken: PR is already ${state}.`,
@@ -72,8 +70,6 @@ const COPY = {
     toastDone: "Done.",
   },
   zh: {
-    tierRedBadge: "🔴 [RED]",
-    tierYellowBadge: "🟡 [YELLOW]",
     wfTitle: "生产运行告警",
     wfRecoveryTitle: "运行已恢复",
     wfLine: (name, ev, branch) => `Workflow: ${name}（触发: ${ev}，分支: ${branch}）`,
@@ -92,9 +88,9 @@ const COPY = {
     confirmDeployWarn: "🚨 高风险提示：合并该 PR 可能触发生产部署或修改治理核心。",
     confirmApproveEffect: (ref, shortSha) => `确认后将给 ${ref}（精确提交 ${shortSha}）打上 owner-approved，Autoland 随后自动合并（5 分钟内有效）。`,
     confirmCloseEffect: (ref, shortSha) => `确认后将直接关闭 ${ref}（提交 ${shortSha}），不会合入代码（5 分钟内有效）。`,
-    doneApproved: (ref, shortSha) => `✅ 已批准 ${ref}（${shortSha}），已打上 owner-approved，Autoland 将自动合并。`,
-    doneHeld: (ref) => `⏸ 已暂缓 ${ref}（已加 do-not-merge/hold），Autoland 不会自动合并。`,
-    doneClosed: (ref, shortSha) => `❌ 已关闭 ${ref}（${shortSha}）。`,
+    doneApproved: "✅ 已标记批准，等待检查",
+    doneHeld: "⏸ 已暂缓",
+    doneClosed: "❌ 已关闭（未合并）",
     errExpired: "确认已过期，请直接打开 GitHub 或等待最新卡片。",
     errHeadChanged: (cur) => `已拦截：PR 有新提交（当前 ${cur}），与按钮绑定的代码不一致，请核对后再批。`,
     errNotOpen: (state) => `未执行：PR 当前状态已是 ${state}。`,
@@ -254,25 +250,25 @@ function decisionAction(zh, manual, canApprove, buttons) {
   return next;
 }
 
-export function decisionCard({ meta, tier, repo, pr, url, title, reason, brief, review, manual, canApprove, isPr, locale, interactive }) {
+export function decisionCard({ meta, tier, repo, pr, url, title, authorNote, reason, brief, review, manual, canApprove, isPr, locale, interactive }) {
   const zh = locale === "zh";
-  const badge = tier === "YELLOW" ? COPY[locale].tierYellowBadge : COPY[locale].tierRedBadge;
-  const { summary, risk } = decisionSummary(brief, title, review, reason, locale, meta?.deploy);
+  const { summary, risk } = decisionSummary(brief, authorNote || title, review, reason, locale, meta?.deploy);
   const buttons = interactive && meta && isPr;
   const next = decisionAction(zh, manual, canApprove, buttons);
-  const ref = badge + " · " + repo + "#" + pr;
+  const heading = prHeading({ repo, pr, title, summary, tier });
   const lines = zh ? [
-    ref + " · 改了什么：" + summary + "。",
+    "改了什么：" + summary + "。",
     "最坏情况：" + risk + "。",
     "请你决定：" + next + "。",
   ] : [
-    ref + " · What changed: " + summary + ".",
+    "What changed: " + summary + ".",
     "Worst case: " + risk + ".",
     "Your action: " + next + ".",
   ];
   if (meta?.deploy) lines[1] += zh ? "（涉及部署）" : " (deployment)";
   if (!buttons && url) lines[2] += " " + url;
-  return { text: lines.join("\n"), summary, risk, meta, tier, url, canApprove, isPr, locale };
+  const text = heading + "\n\n" + lines.join("\n");
+  return { text, heading, repo, pr, summary, risk, meta, tier, url, canApprove, isPr, locale };
 }
 
 function immediateTier(body, meta) {
@@ -317,7 +313,8 @@ function decisionPayload(p, body, locale, reason, interactive) {
   const authorNote = cardField(body, "Author note") || cardField(body, "Decision summary");
   if (meta && (meta.repo !== repo || meta.pr !== issue.number)) return null;
   return decisionCard({
-    meta, tier, repo, pr: issue.number, url: issue.html_url || "", title: authorNote || issue.title,
+    meta, tier, repo, pr: issue.number, url: issue.html_url || (issue.pull_request ? `https://github.com/${repo}/pull/${issue.number}` : ""),
+    title: issue.title, authorNote,
     reason, brief: indepBrief, review: cardField(body, "AI review"), manual: /must merge manually/i.test(action),
     canApprove, isPr: Boolean(issue.pull_request), locale, interactive,
   });
@@ -368,10 +365,12 @@ export function formatWorkflowRecovery(repo, run, localeRaw = "en", info = {}) {
   return lines.join("\n");
 }
 
-function parseMessageTarget(text) {
+function parseMessageTarget(text, markup) {
   const raw = String(text || "");
-  const urlPr = raw.match(/https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)/);
-  const ref = raw.match(/·\s*([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)/);
+  // Short headers omit the owner. The diff button keeps the full signed target.
+  const link = markup?.inline_keyboard?.flat().find(b => b.url)?.url;
+  const urlPr = (link || raw).match(/https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)/);
+  const ref = raw.split("\n", 1)[0].match(/·\s*([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)/);
   const repo = ref?.[1] || urlPr?.[1];
   const pr = Number(ref?.[2] || urlPr?.[2]);
   if (!repo || !pr) return null;
@@ -389,6 +388,7 @@ function parseMessageTarget(text) {
 
 function stripConfirmBanner(text) {
   const raw = String(text || "");
+  if (/^(🔴 RED|🟡 YELLOW) · /.test(raw)) return raw.split("\n\n⚠️", 1)[0];
   const m = raw.match(/(?:\n\n| · )⚠️ (?:请二次确认|二步确认|TWO-STEP CONFIRMATION|Confirm )/);
   return m ? raw.slice(0, m.index) : raw;
 }
@@ -444,7 +444,7 @@ async function routeCallback({ cb, env, fetchImpl, nowSec, secret }) {
 
 async function handlePrCallback(ctx) {
   const { cb, nowSec, secret, owners, answer, t, baseText } = ctx;
-  const target = parseMessageTarget(baseText);
+  const target = parseMessageTarget(baseText, cb.message.reply_markup);
   if (!target) {
     await answer(t.errBadToken, true);
     return new Response("ok\n", { status: 200 });
@@ -484,10 +484,10 @@ async function validatePr(ctx) {
     await answer(`GitHub API error (${live.status})`, true);
     return new Response("ok\n", { status: 200 });
   }
-  const closed = closedText(live.data);
+  const closed = closedText(live.data, ctx.locale);
   if (closed) {
     await answer(closed, true);
-    await edit(withStatus(baseText, closed), { inline_keyboard: [] }).catch(() => {});
+    await edit(withStatus(baseText, closed, live.data.head?.sha || headRef), { inline_keyboard: [] }).catch(() => {});
     return new Response("ok\n", { status: 200 });
   }
   if (live.data.state !== "open") {
@@ -510,7 +510,7 @@ async function applyPrAction(ctx) {
   const { verified, target, headRef, nowSec, secret, locale, answer, edit, t, baseText } = ctx;
   const { repo, pr, url, deploy } = target;
   const shortSha = headRef.slice(0, 7);
-  const ref = `${repo}#${pr}`;
+  const ref = `${repo.split("/").pop()} #${pr}`;
 
   // Step 1 -> Step 2 confirmation view (原地刷新，5 分钟过期，强绑定 head_sha).
   if (verified.op === "a" || verified.op === "c") {
@@ -518,7 +518,6 @@ async function applyPrAction(ctx) {
     const confirmExp = nowSec + CONFIRM_TTL_SEC;
     const confirmOp = isApprove ? "A" : "C";
     const confirmLines = [
-      baseText,
       isApprove ? t.confirmApproveHeader : t.confirmCloseHeader,
       ...(isApprove && deploy ? [t.confirmDeployWarn] : []),
       isApprove ? t.confirmApproveEffect(ref, shortSha) : t.confirmCloseEffect(ref, shortSha),
@@ -535,7 +534,7 @@ async function applyPrAction(ctx) {
         ...(url ? [[{ text: t.btnDiff, url: `${url}/files` }]] : []),
       ],
     };
-    await edit(confirmLines.join(" · "), kb);
+    await edit(baseText + "\n\n" + confirmLines.join("\n"), kb);
     await answer(t.toastStep2);
     return new Response("ok\n", { status: 200 });
   }
@@ -552,10 +551,10 @@ async function applyPrAction(ctx) {
     return new Response("ok\n", { status: 200 });
   }
 
-  return writePrAction(ctx, ref, shortSha);
+  return writePrAction(ctx, shortSha);
 }
 
-async function writePrAction(ctx, ref, shortSha) {
+async function writePrAction(ctx, shortSha) {
   const { verified, target: { repo, pr }, fetchImpl, pat, answer, edit, t, baseText } = ctx;
   if (verified.op === "h") {
     const res = await ghPat(fetchImpl, "POST", `/repos/${repo}/issues/${pr}/labels`, pat, { labels: ["do-not-merge/hold"] }, "pr_add_hold_label");
@@ -563,7 +562,7 @@ async function writePrAction(ctx, ref, shortSha) {
       await answer(`GitHub API error (${res.status})`, true);
       return new Response("ok\n", { status: 200 });
     }
-    await edit(withStatus(baseText, t.doneHeld(ref)), { inline_keyboard: [] });
+    await edit(withStatus(baseText, t.doneHeld, shortSha), { inline_keyboard: [] });
     await answer(t.toastDone);
     return new Response("ok\n", { status: 200 });
   }
@@ -575,7 +574,7 @@ async function writePrAction(ctx, ref, shortSha) {
       await answer(`GitHub API error (${addRes.status})`, true);
       return new Response("ok\n", { status: 200 });
     }
-    await edit(withStatus(baseText, t.doneApproved(ref, shortSha)), { inline_keyboard: [] });
+    await edit(withStatus(baseText, t.doneApproved, shortSha), { inline_keyboard: [] });
     await answer(t.toastDone);
     return new Response("ok\n", { status: 200 });
   }
@@ -586,7 +585,7 @@ async function writePrAction(ctx, ref, shortSha) {
       await answer(`GitHub API error (${closeRes.status})`, true);
       return new Response("ok\n", { status: 200 });
     }
-    await edit(withStatus(baseText, t.doneClosed(ref, shortSha)), { inline_keyboard: [] });
+    await edit(withStatus(baseText, t.doneClosed, shortSha), { inline_keyboard: [] });
     await answer(t.toastDone);
     return new Response("ok\n", { status: 200 });
   }

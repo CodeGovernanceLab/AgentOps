@@ -1,3 +1,4 @@
+import { closedText } from "./pr_state.js";
 import { batchStoreClient } from "./batch_store.js";
 import { eligible, inspectOwnerPr, ownerApi, SHA, trustedComment } from "./owner_evidence.js";
 import { publishOwnerCard, reserveDecision } from "./owner_cards.js";
@@ -70,6 +71,8 @@ function enabled(env, repo) {
 async function notifyTarget(env, api, target, card, deliver, fetchImpl) {
   if (!Number.isSafeInteger(target.pr) || target.pr < 1) return null;
   const live = await api.get("pulls/" + target.pr);
+  if (card) card.live = live; // The single-card fallback can reuse this read.
+  if (closedText(live)) return false;
   if (card?.canApprove && !live.labels.some(l => l.name === "owner-approved")) {
     if (live.state !== "open" || live.head?.sha !== target.head || live.draft) return false;
     if (live.labels.some(l => l.name === "do-not-merge/hold")) return false;
