@@ -7,7 +7,9 @@
 // a batch can be claimed exactly once and a concurrent double confirm cannot approve twice.
 
 import { flushToggles, queueToggle, toggleSummary } from "./toggles.js";
-import { tgApi } from "./telegram.js";
+import { tgApi } from "./telegram_api.js";
+import { ownerTransition, invalidateOwnerCards } from "./owner_store.js";
+import { handleDeployment } from "./deploy_store.js";
 
 export const MAX_BATCH_ITEMS = 8;
 const POOL_PREFIX = "pool:";
@@ -46,6 +48,13 @@ export class BatchStoreCore {
       case "pool_remove": return this.run(() => this.poolRemove(a.keys));
       case "pool_mark_skipped": return this.run(() => this.poolMarkSkipped(a.key, a.head, a.item));
       case "deploy_revoke": return this.run(() => this.deployRevoke(a.key, a.nowSec));
+      default: return this.callBatch(op, a);
+    }
+  }
+
+  callBatch(op, a) {
+    switch (op) {
+      case "owner": return this.run(() => ownerTransition(this.storage, a));
       case "batch_active": return this.run(() => this.batchActive(a.nowSec));
       case "batch_create": return this.run(() => this.batchCreate(a.batch, a.nowSec));
       case "batch_upsert": return this.run(() => this.batchUpsert(a.id, a.items, a.nowSec));
@@ -63,7 +72,8 @@ export class BatchStoreCore {
     return { ok: true };
   }
 
-  async prChange({ key, head, status, action, nowSec }) {
+  async prChange(change) {
+    const { key, head, status, action, nowSec } = change;
     const affected = it => it.key === key && (action === "synchronize" ? it.head !== head :
       !head || !it.head || it.head === head || ["closed", "reopened"].includes(action));
     const pool = await this.storage.get(POOL_PREFIX + key);
@@ -72,6 +82,7 @@ export class BatchStoreCore {
     if (pool?.single_msg && affected(pool) && !cards.some(c => c.message_id === pool.single_msg)) {
       cards.push({ chat_id: pool.single_chat, message_id: pool.single_msg, text: key + "\n" + pool.summary });
     }
+    await invalidateOwnerCards(this.storage, change, cards);
     const batches = [];
     for (const [k, b] of await this.storage.list({ prefix: BATCH_PREFIX })) {
       if (!b.message_id || !b.items.some(affected)) continue;
@@ -235,7 +246,7 @@ export class BatchStoreCore {
   }
 }
 
-// Durable Object wrapper: one global instance, JSON RPC over fetch.
+// JSON RPC over fetch. Batches share one object. Each deployment run has its own queue.
 export class ApprovalBatchStore {
   constructor(state, env) {
     this.env = env;
@@ -255,15 +266,19 @@ export class ApprovalBatchStore {
   async fetch(request) {
     let body;
     try { body = await request.json(); } catch { return Response.json({ ok: false, error: "bad_json" }, { status: 400 }); }
+    if (body.op === "deployment") {
+      const result = await this.core.run(() => handleDeployment(this.core.storage, this.env, body.args));
+      return Response.json(result);
+    }
     return Response.json(await this.core.call(body.op, body.args));
   }
 }
 
 // Client used by the router. Returns null when no store is bound (batching disabled, single cards only).
-export function batchStoreClient(env) {
+export function batchStoreClient(env, name = "approval-batches") {
   const ns = env?.APPROVAL_BATCH_STORE;
   if (!ns || typeof ns.idFromName !== "function") return null;
-  const stub = ns.get(ns.idFromName("approval-batches"));
+  const stub = ns.get(ns.idFromName(name));
   return {
     async call(op, args) {
       const res = await stub.fetch("https://approval-batch-store/rpc", {

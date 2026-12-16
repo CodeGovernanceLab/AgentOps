@@ -1,0 +1,280 @@
+import {
+  PRODUCTION_NON_SCHEDULE_WORKFLOW_FILES,
+  lookupIgnoredWorkflow,
+  lookupTradingPathWorkflow,
+  normalizeWorkflowFile,
+} from "./alert_registries.js";
+import { gh, installationTokenForRepo } from "./github.js";
+import { formatWorkflowAlert, formatWorkflowRecovery } from "./telegram.js";
+
+export const ALERT_WORKFLOW_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure"]);
+const IGNORED_ALERT_WORKFLOW_EVENTS = new Set([
+  "pull_request",
+  "pull_request_target",
+  "pull_request_review",
+  "pull_request_review_comment",
+  "merge_group",
+  "dynamic",
+  "dependabot",
+  "workflow_call",
+  "check_suite",
+  "check_run",
+]);
+// Fallback name filters used ONLY when a synthetic test payload omits `workflow_run.path`.
+// Real GitHub `workflow_run` payloads always carry `path` and use the explicit registries in `./alert_registries.js`.
+const LEGACY_IGNORED_WORKFLOW_NAMES = new Set([
+  "builder autofix",
+  "daily digest",
+  "weekly merge report",
+  "repository hygiene",
+  "pr risk gate",
+  "pr review signal",
+  "governance pin audit",
+  "refresh opencode go models",
+]);
+const LEGACY_IGNORED_NAME_RE = /\b(ci|test(?:s|ing)?|lint|actionlint|docs?(?:[- ]?(?:check|acceptance|lint))?|dependabot|codeql|analy[sz](?:e|is)|hygiene|autofix|daily[- ]digest|weekly[- ]?(?:merge[- ]?)?report|monthly[- ]audit|pr[- ]risk[- ]gate|pr[- ]review|pin[- ]audit|structural[- ]ratchet|secret[- ]scan|live[- ]?read[- ]?only[- ]?(?:ui[- ]?)?(?:verify|audit)|live[- ]ui[- ]audit)\b/i;
+const LEGACY_NON_SCHEDULE_DEPLOY_RE = /\b(deploy(?:ment)?|release|rollback|autoland|router)\b/i;
+
+export function utcDayKey(tsRaw, fallbackMs = Date.now()) {
+  const ms = typeof tsRaw === "number" ? tsRaw : Date.parse(String(tsRaw || ""));
+  const effective = Number.isFinite(ms) ? ms : fallbackMs;
+  return new Date(effective).toISOString().slice(0, 10);
+}
+
+export function isTradingPathWorkflow(repo = "", workflowPath = "") {
+  return Boolean(lookupTradingPathWorkflow(repo, workflowPath));
+}
+
+export function isMonitoredRuntimeWorkflow(run, alertWorkflows = "", defaultBranch = "", repo = "") {
+  if (!run || typeof run !== "object") return false;
+  const event = String(run.event || "");
+  if (IGNORED_ALERT_WORKFLOW_EVENTS.has(event)) return false;
+  if (defaultBranch && run.head_branch && run.head_branch !== defaultBranch) return false;
+
+  return matchesWorkflow(run, repo, event, alertWorkflows);
+}
+
+function matchesWorkflow(run, repo, event, alertWorkflows) {
+  const workflowPath = String(run.path || run.workflow_path || "").trim();
+  const file = normalizeWorkflowFile(workflowPath);
+  const name = String(run.name || "").trim();
+  const loweredName = name.toLowerCase();
+  if (!file && !loweredName) return false;
+
+  const custom = String(alertWorkflows || "")
+    .split(/[\n,]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (custom.length) {
+    return (file && custom.includes(file)) || (loweredName && custom.includes(loweredName));
+  }
+
+  return monitorByDefault({ repo, event, workflowPath, file, name, loweredName });
+}
+
+function monitorByDefault({ repo, event, workflowPath, file, name, loweredName }) {
+  // 1) Explicit trading-path registry (always monitored on default branch, threshold = 1).
+  if (workflowPath && lookupTradingPathWorkflow(repo, workflowPath)) return true;
+
+  // 2) Explicit IGNORE registry (repo + workflow file, plus standard CI/governance filenames).
+  if (workflowPath && lookupIgnoredWorkflow(repo, workflowPath)) return false;
+
+  // 3) Fail-safe rule for default-branch `schedule`: every non-ignored scheduled workflow alerts (threshold = 2).
+  if (event === "schedule") {
+    if (workflowPath) return true;
+    if (LEGACY_IGNORED_WORKFLOW_NAMES.has(loweredName) || LEGACY_IGNORED_NAME_RE.test(name)) return false;
+    return true;
+  }
+
+  // 4) Non-schedule default-branch runs (push / workflow_dispatch / repository_dispatch):
+  //    alert only on explicit production deploy/core-runtime workflows.
+  if (workflowPath) {
+    return PRODUCTION_NON_SCHEDULE_WORKFLOW_FILES.has(file);
+  }
+  if (LEGACY_IGNORED_WORKFLOW_NAMES.has(loweredName) || LEGACY_IGNORED_NAME_RE.test(name)) return false;
+  return LEGACY_NON_SCHEDULE_DEPLOY_RE.test(name);
+}
+
+export function shouldAlertWorkflowRun(run, alertWorkflows = "", defaultBranch = "", repo = "") {
+  if (!run || !ALERT_WORKFLOW_CONCLUSIONS.has(run.conclusion || "")) return false;
+  return isMonitoredRuntimeWorkflow(run, alertWorkflows, defaultBranch, repo);
+}
+
+function runKey(r) {
+  return r.id != null ? String(r.id) : `${r.updated_at || r.created_at || ""}:${r.conclusion || ""}`;
+}
+
+function orderedRuns(runs, currentRun) {
+  // Merge currentRun into history, keep completed non-ignored runs with terminal conclusions, sort newest-first.
+  const byId = new Map();
+  const addRun = (r) => {
+    if (!r || typeof r !== "object") return;
+    if (IGNORED_ALERT_WORKFLOW_EVENTS.has(r.event || "")) return;
+    const c = String(r.conclusion || "");
+    if (c !== "success" && !ALERT_WORKFLOW_CONCLUSIONS.has(c)) return;
+    const key = runKey(r);
+    if (!byId.has(key)) byId.set(key, r);
+  };
+  addRun(currentRun);
+  for (const r of (Array.isArray(runs) ? runs : [])) addRun(r);
+
+  const ordered = [...byId.values()].sort((a, b) => {
+    const ta = Date.parse(a.updated_at || a.created_at || "") || 0;
+    const tb = Date.parse(b.updated_at || b.created_at || "") || 0;
+    if (tb !== ta) return tb - ta;
+    return Number(b.id || 0) - Number(a.id || 0);
+  });
+
+  return ordered;
+}
+
+function signalPolicy(currentRun, opts) {
+  const repo = String(opts.repo || "");
+  const workflowPath = String(currentRun.path || currentRun.workflow_path || opts.workflowPath || "");
+  const tradingPath = isTradingPathWorkflow(repo, workflowPath);
+  const threshold = Number.isInteger(opts.threshold) && opts.threshold >= 1
+    ? opts.threshold
+    : (tradingPath ? 1 : 2);
+  return { threshold, tradingPath };
+}
+
+export function evaluateRuntimeWorkflowSignal(runs, currentRun, opts = {}) {
+  if (!currentRun || typeof currentRun !== "object") {
+    return { action: "suppress", reason: "missing_run", threshold: 2 };
+  }
+  const { threshold, tradingPath } = signalPolicy(currentRun, opts);
+  const curConclusion = String(currentRun.conclusion || "");
+  const isFailure = ALERT_WORKFLOW_CONCLUSIONS.has(curConclusion);
+  const isSuccess = curConclusion === "success";
+  if (!isFailure && !isSuccess) {
+    return { action: "suppress", reason: "non_terminal_conclusion", threshold, tradingPath };
+  }
+
+  const ordered = orderedRuns(runs, currentRun);
+  const curKey = runKey(currentRun);
+  const curIdx = ordered.findIndex(r => runKey(r) === curKey);
+  if (curIdx < 0) return { action: "suppress", reason: "not_found", threshold, tradingPath };
+
+  if (isFailure) return failureSignal(ordered, curIdx, threshold, tradingPath);
+  // Success path: emit ONE recovery notice only if immediately preceded by an alerted failure streak (>= threshold).
+  let priorFailures = 0;
+  for (let i = curIdx + 1; i < ordered.length; i += 1) {
+    if (ALERT_WORKFLOW_CONCLUSIONS.has(ordered[i].conclusion || "")) {
+      priorFailures += 1;
+    } else {
+      break;
+    }
+  }
+  if (priorFailures >= threshold) {
+    return { action: "recover", priorFailures, threshold, tradingPath };
+  }
+  return { action: "suppress", reason: "healthy", priorFailures, threshold, tradingPath };
+}
+
+function failureSignal(ordered, curIdx, threshold, tradingPath) {
+  const currentRun = ordered[curIdx];
+  // Count unbroken failure streak ending at currentRun (walking backwards in time = increasing index).
+  const streak = [];
+  for (let i = curIdx; i < ordered.length; i += 1) {
+    if (ALERT_WORKFLOW_CONCLUSIONS.has(ordered[i].conclusion || "")) {
+      streak.push(ordered[i]);
+    } else {
+      break;
+    }
+  }
+  if (streak.length < threshold) {
+    return {
+      action: "suppress",
+      reason: "below_consecutive_threshold",
+      consecutiveFailures: streak.length,
+      threshold,
+      tradingPath,
+    };
+  }
+  // Per-signal per-UTC-day dedupe: check if any older failure in the same streak already crossed threshold today.
+  const today = utcDayKey(currentRun.updated_at || currentRun.created_at);
+  const oldestFirst = [...streak].reverse();
+  for (let pos = 0; pos < oldestFirst.length - 1; pos += 1) {
+    const streakCountAtPos = pos + 1;
+    if (streakCountAtPos >= threshold) {
+      const dayAtPos = utcDayKey(oldestFirst[pos].updated_at || oldestFirst[pos].created_at);
+      if (dayAtPos === today) {
+        return {
+          action: "suppress",
+          reason: "deduped_today",
+          consecutiveFailures: streak.length,
+          threshold,
+          tradingPath,
+        };
+      }
+    }
+  }
+  return {
+    action: "alert",
+    consecutiveFailures: streak.length,
+    threshold,
+    tradingPath,
+  };
+}
+
+function monitoredRun(env, p) {
+  const repo = p?.repository?.full_name;
+  const run = p?.workflow_run;
+  if (!repo || !run || p.action !== "completed") return null;
+  const owners = String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((o) => o.toLowerCase());
+  if (!owners.includes(repo.split("/")[0].toLowerCase())) return null;
+  const defaultBranch = p.repository?.default_branch || "";
+  if (!isMonitoredRuntimeWorkflow(run, env.ALERT_WORKFLOWS || "", defaultBranch, repo)) return null;
+  return { repo, run, defaultBranch };
+}
+
+async function workflowHistory(env, repo, run, defaultBranch, fetchImpl) {
+  let runs = null;
+  if (env.COORDINATOR_APP_ID && env.COORDINATOR_PRIVATE_KEY && run.workflow_id) {
+    try {
+      const { owner, name, token } = await installationTokenForRepo(env, repo, { actions: "read" }, fetchImpl);
+      const branchQ = defaultBranch ? `&branch=${encodeURIComponent(defaultBranch)}` : "";
+      const data = await gh(
+        fetchImpl,
+        "GET",
+        `/repos/${owner}/${name}/actions/workflows/${run.workflow_id}/runs?per_page=10${branchQ}`,
+        token,
+      );
+      runs = Array.isArray(data?.workflow_runs) ? data.workflow_runs : [];
+    } catch (err) {
+      console.error("workflow_run history lookup failed:", String(err));
+      runs = null;
+    }
+  }
+  return runs;
+}
+
+export async function resolveWorkflowRunAlert(
+  env,
+  p,
+  fetchImpl = fetch,
+  locale = "en",
+) {
+  const target = monitoredRun(env, p);
+  if (!target) return null;
+  const { repo, run, defaultBranch } = target;
+  const conclusion = String(run.conclusion || "");
+  if (conclusion !== "success" && !ALERT_WORKFLOW_CONCLUSIONS.has(conclusion)) return null;
+
+  const tradingPath = isTradingPathWorkflow(repo, run.path || run.workflow_path || "");
+  const runs = await workflowHistory(env, repo, run, defaultBranch, fetchImpl);
+
+  if (runs === null) {
+    // Without run history (e.g. unconfigured GitHub App creds or transient API outage):
+    // alert fail-closed only for trading-path failures; never alert unverified single flakes or recoveries.
+    if (ALERT_WORKFLOW_CONCLUSIONS.has(conclusion) && tradingPath) {
+      return formatWorkflowAlert(repo, run, locale, { consecutiveFailures: 1 });
+    }
+    return null;
+  }
+
+  const decision = evaluateRuntimeWorkflowSignal(runs, run, { repo });
+  if (decision.action === "alert") return formatWorkflowAlert(repo, run, locale, decision);
+  if (decision.action === "recover") return formatWorkflowRecovery(repo, run, locale, decision);
+  return null;
+}
