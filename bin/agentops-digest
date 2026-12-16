@@ -2,6 +2,7 @@
 """Daily exception digest: list only needs-human and stalled open PRs across configured owners."""
 
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -10,11 +11,12 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from html import escape
 from pathlib import Path
 
 BIN_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BIN_DIR.parent))
-from gates.daily import deliver_cards, digest_item_tag, live_checks
+from gates.daily import deliver_cards, live_checks
 
 API = "https://api.github.com"
 TELEGRAM_API = "https://api.telegram.org"
@@ -100,7 +102,8 @@ def select_daily_red_digest_items(
             if kind == "waiting_on_ci":
                 item["reason"] = "CI or approval evidence unavailable" if status == "unknown" else "waiting on CI"
             if coordinator_items is not None:
-                coordinator_items.append(dict(item, kind=kind, comment_id=cid, state=st, comment_body=raw))
+                coordinator_items.append(dict(item, kind=kind, created_at=pr.get("created_at"),
+                                              comment_id=cid, state=st, comment_body=raw))
             continue
         if not daily or tier not in ("RED", "YELLOW") or st.get("escalated_can_approve") is False:
             continue
@@ -133,62 +136,116 @@ def mark_ci_waiting_digested(items: list[dict], *, patch_comment_fn) -> int:
     return marked
 
 
-def build_daily_red_digest_messages(
-    items: list[dict],
-    *,
-    locale: str = "en",
-    max_chars: int = 3800,
-    coordinator: bool = False,
-) -> list[str]:
-    """Format daily RED digest items into bounded plain-text Telegram messages with links only."""
+def reason_label(reason, zh):
+    reason = reason.strip().lower()
+    elapsed = re.fullmatch(r"no progress \(unresolved after (\d+(?:\.\d+)?) hours\)", reason)
+    if elapsed:
+        days = float(elapsed[1]) / 24
+        if zh:
+            return f"{days:g} 天无进展"
+        return f"No progress for {days:g} day{'s' if days != 1 else ''}"
+    if re.fullmatch(r"no progress \(same failure on \d+ consecutive pushes\)", reason):
+        return "连续失败" if zh else "Repeated failures"
+    if re.fullmatch(r"no progress \(still blocked after \d+ fix rounds\)", reason):
+        return "多轮修复仍未通过" if zh else "Still blocked after repeated fixes"
+    if reason.startswith(("waiting on ci", "ci evidence unavailable", "ci or approval evidence unavailable")):
+        return "等 CI 超时" if zh else "CI timeout"
+    return "其他" if zh else "Other"
+
+
+def short_ref(item):
+    return escape(f"{item['repo'].rsplit('/', 1)[-1]} #{item['number']}")
+
+
+def created_at(item):
+    created = parse_iso(item.get("created_at"))
+    if created and created.tzinfo:
+        return created
+    return dt.datetime.max.replace(tzinfo=dt.timezone.utc)
+
+
+def age(item, now, zh):
+    created = created_at(item)
+    if created > now:
+        return "时间未知" if zh else "age unknown"
+    days = (now - created).days
+    return f"{days} 天" if zh else f"{days} day{'s' if days != 1 else ''}"
+
+
+def coordinator_message(items, zh, now):
+    count = len(items)
+    if zh:
+        lines = ["🧹 协调员日报 · 无需你操作", f"共 {count} 个 PR 停滞，由协调员处理："]
+    else:
+        lines = ["🧹 Coordinator digest · No action needed",
+                 f"The coordinator is handling {count} stalled PR{'s' if count != 1 else ''}."]
+    groups = {}
+    for item in items:
+        label = reason_label(item["reason"], zh)
+        groups.setdefault(label, []).append(item)
+    # Repositories may have different hour thresholds. Reserve a line for overflow.
+    if len(groups) > 12:
+        other = "其他" if zh else "Other"
+        rest = groups.pop(other, [])
+        for label in list(groups)[11:]:
+            rest.extend(groups.pop(label))
+        groups[other] = rest
+    for label, group in groups.items():
+        oldest = min(group, key=created_at)
+        ref, elapsed = short_ref(oldest), age(oldest, now, zh)
+        if zh:
+            lines.append(f"· {escape(label)} {len(group)} 个，最久 {ref}（{elapsed}）")
+        else:
+            lines.append(f"· {escape(label)}: {len(group)}, oldest {ref} ({elapsed})")
+    server = os.environ.get("GITHUB_SERVER_URL", "").rstrip("/")
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    run = os.environ.get("GITHUB_RUN_ID")
+    if server and repo and run:
+        url = escape(f"{server}/{repo}/actions/runs/{run}")
+        lines.append(f'明细：<a href="{url}">查看运行记录</a>' if zh else
+                     f'Details: <a href="{url}">View workflow run</a>')
+    return "\n".join(lines)
+
+
+def coordinator_summary(items, now):
+    if not items:
+        return ""
+    lines = ["### Coordinator digest", ""]
+    for item in items:
+        ref = escape(f"{item['repo']}#{item['number']}")
+        reason = escape(" ".join(item["reason"].splitlines()))
+        lines.append(f"- [{ref}]({escape(item['url'])}) — {reason} ({age(item, now, False)})")
+    return "\n".join(lines)
+
+
+def build_daily_red_digest_messages(items, *, locale="en", max_chars=3800, coordinator=False, now=None):
+    """Return one coordinator overview or a batch of HTML approval links."""
     items = [i for i in items if (i.get("kind", "approval") != "approval") == coordinator]
     if not items:
         return []
     zh = str(locale or "en").lower().startswith("zh")
-    header_budget = 120
-    chunks: list[list[dict]] = []
-    cur: list[dict] = []
-    cur_len = header_budget
+    if coordinator:
+        return [coordinator_message(items, zh, now or dt.datetime.now(dt.timezone.utc))]
+
+    header = f"🗓️ 今日待你批（{len(items)}）" if zh else f"🗓️ Awaiting your approval today ({len(items)})"
+    messages = []
+    current = header
     for item in items:
-        head12 = item["head_sha"][:12]
-        reason = item["reason"][:100] + ("..." if len(item["reason"]) > 100 else "")
-        block_len = 32 + len(f"[999] {item['repo']}#{item['number']} [head:{head12}] — {reason}\n{item['url']}\n")
-        if cur and (cur_len + block_len > max_chars):
-            chunks.append(cur)
-            cur = [item]
-            cur_len = header_budget + block_len
-        else:
-            cur.append(item)
-            cur_len += block_len
-    if cur:
-        chunks.append(cur)
-
-    messages: list[str] = []
-    total_parts = len(chunks)
-    for part_no, chunk in enumerate(chunks, 1):
-        part_suffix = f" ({part_no}/{total_parts})" if total_parts > 1 else ""
-        header = (
-            f"🗓️ [RED 每日汇总{part_suffix}] 非紧急待审批 ({len(chunk)}/{len(items)} 项，请点链接审批)"
-            if zh else
-            f"🗓️ [RED Daily Digest{part_suffix}] Non-urgent approvals ({len(chunk)}/{len(items)} item(s); open links to review)"
-        )
-        if coordinator:
-            header = ("协调员日报，Owner 无需操作" if zh else "Daily digest for the coordinator, no action needed") + part_suffix
-        lines = [header, ""]
-        for idx, item in enumerate(chunk, 1):
-            head12 = item["head_sha"][:12]
-            tier_tag = digest_item_tag(item, zh)
-            reason = item["reason"][:100] + ("..." if len(item["reason"]) > 100 else "")
-            lines.append(f"[{idx}] {tier_tag}{item['repo']}#{item['number']} [head:{head12}] — {reason}")
-            lines.append(item["url"])
-        messages.append("\n".join(lines))
-    return messages
+        title = " ".join(item["title"].splitlines())[:50]
+        line = f'· <a href="{escape(item["url"])}">{short_ref(item)}</a> — {escape(title)}'
+        if current != header and len(current) + 1 + len(line) > max_chars:
+            messages.append(current)
+            current = header
+        current += "\n" + line
+    return messages + [current]
 
 
-def send_telegram_digest(token: str, chat_id: str, text: str) -> bool:
+def send_telegram_digest(token: str, chat_id: str, text: str, *, html=False) -> bool:
     if not token or not chat_id or not text:
         return False
     payload: dict = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+    if html:
+        payload["parse_mode"] = "HTML"
     req = urllib.request.Request(
         f"{TELEGRAM_API}/bot{token}/sendMessage",
         data=json.dumps(payload).encode("utf-8"),
@@ -381,6 +438,51 @@ def alert_disables(repositories, tokens, coordinator, tg_token, tg_chat):
             print(f"warning: cannot check disabled workflows in {repo}", file=sys.stderr)
 
 
+def send_coordinator_digest(items, token, chat, locale, now, fetch_comments, patch_comment):
+    if not items:
+        return
+    keys = sorted((i["repo"], i["number"], i["reason"]) for i in items)
+    fingerprint = hashlib.sha256(json.dumps(keys).encode()).hexdigest()
+    # Reuse the previous marker while its PR is still stalled. Prefer a PR
+    # outside the per-head CI queue so it remains visible on the next run.
+    candidates = [i for i in items if i["kind"] != "waiting_on_ci"] or items
+    anchor = max(candidates, key=lambda i: str(i["state"].get("digest_sent_at") or ""))
+    state = anchor["state"]
+    last = parse_iso(str(state.get("digest_sent_at") or ""))
+    if (state.get("digest_hash") == fingerprint and last and last.tzinfo
+            and dt.timedelta(0) <= now - last < dt.timedelta(days=7)):
+        return
+
+    message, = build_daily_red_digest_messages(items, locale=locale, coordinator=True, now=now)
+    if not send_telegram_digest(token, chat, message, html=True):
+        print("warning: coordinator digest Telegram delivery failed", file=sys.stderr)
+        return
+
+    recorded = dict(state, digest_hash=fingerprint, digest_sent_at=now.isoformat())
+    if anchor["kind"] == "waiting_on_ci":
+        # Include the marker in the existing CI write, without a second PATCH.
+        items = [dict(i, state=recorded) if i is anchor else i for i in items]
+    else:
+        record_digest_marker(anchor, recorded, fetch_comments, patch_comment)
+    mark_ci_waiting_digested(items, patch_comment_fn=patch_comment)
+
+
+def record_digest_marker(anchor, recorded, fetch_comments, patch_comment):
+    # Do not overwrite an Autoland update made during the scan.
+    repo, cid, raw = anchor["repo"], anchor["comment_id"], anchor["comment_body"]
+    try:
+        comments = fetch_comments(repo, anchor["number"])
+    except (OSError, ValueError):
+        comments = []
+    if not cid or not any(c.get("id") == cid and c.get("body") == raw for c in comments):
+        print("warning: cannot confirm coordinator digest state", file=sys.stderr)
+        return
+    encoded = json.dumps(recorded, sort_keys=True).replace("-->", "--\\u003e")
+    body = STATE_MARK + encoded + raw[raw.index(" -->"):]
+    if not patch_comment(repo, cid, body):
+        print("warning: cannot record coordinator digest delivery", file=sys.stderr)
+
+
 def main() -> int:
     owners = os.environ.get("AGENTOPS_OWNERS", "").split()
     if not owners:
@@ -408,13 +510,14 @@ def main() -> int:
             return []
 
     ci_wait_timeout_hours = float(os.environ.get("AGENTOPS_CI_WAIT_TIMEOUT_HOURS", "2"))
+    now = dt.datetime.now(dt.timezone.utc)
     coordinator_items = []
     daily_red_items = select_daily_red_digest_items(
         all_prs,
         comments_fn=fetch_comments, inspect_fn=live_checks(owner_tokens, os.environ),
         coordinator_items=coordinator_items,
         coordinator_login=coordinator_login,
-        ci_wait_timeout_hours=ci_wait_timeout_hours,
+        ci_wait_timeout_hours=ci_wait_timeout_hours, now=now,
     )
     tg_token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
     tg_chat = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
@@ -443,25 +546,18 @@ def main() -> int:
     if tg_token and tg_chat and not dry_run:
         fallback = deliver_cards(tg_token, tg_chat, daily_red_items)
         for message in build_daily_red_digest_messages(fallback, locale=locale):
-            if not send_telegram_digest(tg_token, tg_chat, message):
+            if not send_telegram_digest(tg_token, tg_chat, message, html=True):
                 print("warning: daily RED digest Telegram delivery failed", file=sys.stderr)
-        messages = build_daily_red_digest_messages(coordinator_items, locale=locale, coordinator=True)
-        sent = [send_telegram_digest(tg_token, tg_chat, msg) for msg in messages]
-        if all(sent):
-            mark_ci_waiting_digested(coordinator_items, patch_comment_fn=patch_comment)
-        else:
-            print("warning: coordinator digest Telegram delivery failed", file=sys.stderr)
-
+        send_coordinator_digest(coordinator_items, tg_token, tg_chat, locale, now, fetch_comments, patch_comment)
         alert_disables(repositories, owner_tokens, coordinator_login, tg_token, tg_chat)
 
-    if not body:
-        print("No actionable exceptions.")
-        return 0
-    print(body)
+    print(body or "No actionable exceptions.")
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
-        with open(summary_path, "a", encoding="utf-8") as fh:
-            fh.write(body + "\n")
+        summary = "\n\n".join(filter(None, (coordinator_summary(coordinator_items, now), body)))
+        if summary:
+            with open(summary_path, "a", encoding="utf-8") as fh:
+                fh.write(summary + "\n")
     return 0
 
 

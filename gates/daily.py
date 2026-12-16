@@ -90,12 +90,6 @@ def live_checks(tokens, cfg):
     return inspect
 
 
-def digest_item_tag(item, zh):
-    if item.get("stale"):
-        return "[请在 GitHub 重新批准] " if zh else "[renew approval on GitHub] "
-    return "[YELLOW] " if item.get("tier") == "YELLOW" else ""
-
-
 def deliver_cards(token, chat_id, items):
     """Use the bot's registered interactive router. Never forward a credential or follow redirects."""
     if not items:
