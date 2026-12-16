@@ -70,6 +70,8 @@ class IndependentBriefPayloadTests(unittest.TestCase):
             out = coord.generate_independent_brief("acme/app", 9, "owner path", [{"filename": "a.py", "patch": "+x"}])
         self.assertEqual(out, "Adjusted routing; low risk; tested")
         self.assertNotIn("thinking", captured[0])
+        self.assertIn("CodeGovernanceLab", captured[0]["messages"][0]["content"])
+        self.assertIn("AiTaskService", captured[0]["messages"][0]["content"])
 
     def test_prefers_central_ai_gateway_with_review_scenario(self):
         captured: list[tuple[str, str, dict]] = []

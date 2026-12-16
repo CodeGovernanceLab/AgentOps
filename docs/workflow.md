@@ -17,9 +17,9 @@ GitHub: CI checks + advisory AI review (e.g. Codex App)
 
 | Actor | Where | Does | Holds |
 | --- | --- | --- | --- |
-| Interactive agents (Claude Code, Antigravity, ...) | any development host | write code, push branches, open and update pull requests | Broker device token (Builder App key stays in `AgentOpsBroker` only), model logins |
+| Interactive agents (Claude Code, Codex, Antigravity, ...) | any development host | write code, push branches, open and update pull requests | Broker Unix socket proxy or revocable device token (Builder App key stays in `AgentOpsBroker` only), model logins |
 | Unattended autofix (`Builder autofix`) | GitHub Actions (`builder` environment) | claim and fix `agent:needs-fix` PRs unattended | dedicated `agentops-autofix` App key (`AUTOFIX_APP_PRIVATE_KEY`), `OPENCODE_API_KEY` |
-| Executor agents (dsh, Codex, ...) | an executor host | run a task and return a patch; the dispatching host pushes it | model logins only |
+| Central AI gateway (`AiTaskService`) | shared Cloudflare Worker | route scenario-based workflow AI calls (`cheap_text`, `vision`, `quality_text`, `review`, `flagship_audit`) | vendor API keys in gateway production environment only; callers use GitHub Actions OIDC (`refs/heads/main`) |
 | AI reviewers | GitHub reviewer App (e.g. Codex) | post advisory PR review comments (optional receipt-based bots if listed in `AGENTOPS_REVIEWER_LOGINS`) | their own App keys |
 | Coordinator | `Autoland` workflow + router Worker | merge green Builder pull requests through each repository's gate | Coordinator key in encrypted secrets only |
 | Owner | personal account | deploys, secrets, IAM, settings, authority grants, merges that deploy | personal login |

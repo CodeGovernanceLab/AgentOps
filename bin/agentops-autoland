@@ -149,7 +149,7 @@ from gates.notification_tier import (
 from gates.owner_carry import carried_note, carried_record, normalized_patch_id, on_base
 from gates.ops_notifications import OpsNotice, format_disable_alert
 from gates.private_gate import load_private_gate
-from gates.review_receipt import parse_review_receipt
+from gates.review_receipt import extract_codex_badge_severities, parse_review_receipt
 # Issue labels asking Autoland to start, disable or enable an allowlisted default-branch workflow.
 OPS_LABEL_RE = re.compile(r"agentops:(run|disable|enable)/([\w.-]+\.ya?ml)")
 # GitHub caps label names at 50 characters, so a long file name goes in the issue body:
@@ -949,10 +949,36 @@ class Coordinator:
             if entry[1].get("status") == "completed"
         ]
 
+    def _inline_codex_findings(self, gh, repo, n, sha, login) -> list[tuple[str, str, str]]:
+        """Extract (severity, path, message) from reviewer inline PR review comments on `sha`."""
+        if gh is None:
+            return []
+        try:
+            inline = gh.pages(f"/repos/{repo}/pulls/{n}/comments")
+        except Exception:
+            return []
+        found: list[tuple[str, str, str]] = []
+        for c in inline or []:
+            if (c.get("user") or {}).get("login") != login:
+                continue
+            if c.get("commit_id") != sha and c.get("original_commit_id") != sha:
+                continue
+            body = c.get("body") or ""
+            sevs = extract_codex_badge_severities(body)
+            if not sevs:
+                continue
+            loc = c.get("path") or "general"
+            text = re.sub(r"<!--.*?-->", "", body, flags=re.S)
+            text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
+            text = re.sub(r"</?sub>", "", text, flags=re.I)
+            text = re.sub(r"\s+", " ", text).strip().strip("*")
+            found.append((sevs[0], loc, text[:160]))
+        return found
+
     def advisory_summary(self, gh, repo, n, sha, comments, pol):
         count, levels = 0, []
         received = False
-        for _, review, body, posted in self.review_receipts(gh, repo, n, sha, comments):
+        for login, review, body, posted in self.review_receipts(gh, repo, n, sha, comments):
             if posted and now() - parse_iso(posted) > timedelta(hours=pol["_review_age_hours"]):
                 continue
             # Same reading as findings(): a missing or empty field is a clean, complete receipt.
@@ -968,8 +994,11 @@ class Coordinator:
             findings = review.get("findings")
             structured = [f.get("severity") for f in findings if isinstance(f, dict)] if isinstance(findings, list) else []
             bullets = re.findall(r"^- \*\*\[([A-Z0-9]+)\]\*\*", body, re.M)
-            count += (len(structured) or len(bullets) or 1) if unresolved is True else unresolved
-            for severity in [review.get("max_severity"), *structured, *bullets]:
+            inline_sevs: list[str] = []
+            if not structured and not bullets and not review.get("max_severity"):
+                inline_sevs = [sev for sev, _, _ in self._inline_codex_findings(gh, repo, n, sha, login)]
+            count += (len(structured) or len(bullets) or len(inline_sevs) or 1) if unresolved is True else unresolved
+            for severity in [review.get("max_severity"), *structured, *bullets, *inline_sevs]:
                 level = SEVERITY.get(str(severity).upper())
                 if level is not None:
                     levels.append(level)
@@ -1023,9 +1052,15 @@ class Coordinator:
                         if cand.lower() not in seen_msgs and not any(rest[:40].lower() in s for s in seen_msgs):
                             items.append(cand)
             max_sev = str(review.get("max_severity") or "").upper()
+            inline_parsed = []
+            if not items and not md_bullets and parsed_structured == 0 and not max_sev:
+                inline_parsed = self._inline_codex_findings(gh, repo, n, sha, login)
+                for sev, loc, msg in inline_parsed:
+                    if SEVERITY.get(sev, 0) <= limit:
+                        items.append(f"finding [{sev}] `{loc}`: {msg}")
             if not items and max_sev and SEVERITY.get(max_sev, 0) <= limit:
                 items.append(f"finding [{max_sev}] ({login}): reviewer reported blocking max_severity")
-            elif not items and not md_bullets and parsed_structured == 0 and not max_sev:
+            elif not items and not md_bullets and parsed_structured == 0 and not max_sev and not inline_parsed:
                 items.append(f"finding ({login}): reviewer reported unresolved findings that could not be parsed")
             all_items.extend(items)
         return all_items
@@ -1881,10 +1916,12 @@ class Coordinator:
             "2) 风险（一句话说清最坏后果及能否一键回滚）；"
             "3) 仅当你从 diff 中发现了具体逻辑漏洞、安全隐患或破坏性缺陷时，才输出第 3 点“问题：<具体问题>”；"
             "若 diff 本身无具体缺陷，只输出前 2 点，严禁输出“建议批准/先暂缓”等泛泛建议，也严禁把 CI 状态、等待检查或 risk-gate/人工审批门禁当成问题。"
+            "另外，固定到 40 位提交哈希的自有组织 CodeGovernanceLab 仓库属于受信任内部组件，AiTaskService 网关令牌已在服务端强制校验主分支 OIDC，勿将这两项误报为问题。"
             if zh
             else "You are an AI pre-audit assistant briefing a non-reading owner in plain language (no filenames, code symbols, or backticks; the decision stays human). "
             "Rely ONLY on the diff, tier reason, and CI status. Reply with 3 short semicolon-separated points (<= 220 chars total): "
-            "1) What it does in plain words; 2) Biggest risk and rollback ease; 3) Neutral recommendation (approve / hold / close + short reason)."
+            "1) What it does in plain words; 2) Biggest risk and rollback ease; 3) Neutral recommendation (approve / hold / close + short reason). "
+            "CodeGovernanceLab actions pinned to a 40-char SHA are trusted internal components and AiTaskService OIDC tokens enforce refs/heads/main server-side; do not flag those as defects."
         )
         ci_line = f"\nCI status: {ci_summary}" if ci_summary else ""
         tier_line = f"\nNotification tier: {tier}" if tier else ""

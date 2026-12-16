@@ -7,7 +7,7 @@ import json
 import unittest
 from pathlib import Path
 
-from gates.review_receipt import parse_review_receipt
+from gates.review_receipt import extract_codex_badge_severities, parse_review_receipt
 
 ROOT = Path(__file__).resolve().parent.parent
 LOADER = importlib.machinery.SourceFileLoader("autoland_receipt_mod", str(ROOT / "bin/agentops-autoland"))
@@ -119,6 +119,53 @@ class CoordinatorCodexReceiptTests(unittest.TestCase):
         found = coord.findings(None, "acme/app", 1, SHA, "P1", comments=comments)
         self.assertEqual(len(found), 1)
         self.assertIn("unresolved findings", found[0])
+
+    def test_extracts_codex_inline_badge_severity_in_advisory_and_findings(self):
+        class _FakeGh:
+            def pages(self, path):
+                if path == "/repos/acme/app/pulls/1/comments":
+                    return [
+                        {
+                            "user": {"login": "reviewer-a[bot]", "type": "Bot"},
+                            "commit_id": SHA,
+                            "path": "src/submit-leads.mjs",
+                            "body": (
+                                "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>"
+                                "  Persist the item outcome before propagating gateway errors**\n\n"
+                                "<!-- codex-code-review-finding:v1 -->"
+                            ),
+                        },
+                        {
+                            "user": {"login": "reviewer-a[bot]", "type": "Bot"},
+                            "commit_id": "b" * 40,
+                            "path": "src/old.mjs",
+                            "body": "![P0 Badge](https://img.shields.io/badge/P0-red) stale commit finding",
+                        },
+                    ]
+                return []
+
+        self.assertEqual(extract_codex_badge_severities("![P2 Badge](https://example.com) ![p1 badge]"), ["P2", "P1"])
+        coord = self._coord()
+        body = (
+            f'<!-- codex-review-state:v1 {{"code_review":{{"commit_sha":"{SHA}",'
+            '"has_any_findings":true,"has_unresolved_findings":true,"status":"completed"}} -->'
+        )
+        comments = [
+            {
+                "user": {"login": "reviewer-a[bot]", "type": "Bot"},
+                "body": body,
+                "updated_at": AL.iso(AL.now()),
+            }
+        ]
+        pol = {"_review_age_hours": 24}
+        gh = _FakeGh()
+        self.assertEqual(coord.advisory_summary(gh, "acme/app", 1, SHA, comments, pol), "1 条意见，最高 P2（建议性，未阻塞）")
+        # Threshold P1 should not block on an inline P2 finding; threshold P2 should report it with path & severity.
+        self.assertEqual(coord.findings(gh, "acme/app", 1, SHA, "P1", comments=comments), [])
+        found_p2 = coord.findings(gh, "acme/app", 1, SHA, "P2", comments=comments)
+        self.assertEqual(len(found_p2), 1)
+        self.assertIn("[P2]", found_p2[0])
+        self.assertIn("src/submit-leads.mjs", found_p2[0])
 
 
 if __name__ == "__main__":
