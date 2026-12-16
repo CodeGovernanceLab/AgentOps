@@ -30,8 +30,18 @@ export function ownerApi(env, repo, fetchImpl) {
 }
 
 export function trustedComment(env, c) {
-  const login = normalizeBotLogin(env.COORDINATOR_LOGIN || "cgl-agent-coordinator");
-  return c?.user?.type === "Bot" && normalizeBotLogin(c.user.login) === login;
+  if (c?.user?.type !== "Bot") return false;
+  const login = normalizeBotLogin(c.user.login);
+  const expected = normalizeBotLogin(env.COORDINATOR_LOGIN);
+  if (expected) return login === expected;
+  // The App can be renamed. When no login is configured, bind the GitHub
+  // attribution and bot login to the same configured Coordinator App.
+  const app = c.performed_via_github_app;
+  if (env.COORDINATOR_APP_ID && app) {
+    return Number.isSafeInteger(app.id) && app.id > 0 && String(app.id) === String(env.COORDINATOR_APP_ID)
+      && Boolean(app.slug) && login === normalizeBotLogin(app.slug);
+  }
+  return login === "cgl-agent-coordinator[bot]";
 }
 
 function evidence(env, item, comments) {
@@ -104,11 +114,16 @@ export function eligible(pr, item) {
   return Array.isArray(pr.labels) && !pr.labels.some(l => l.name?.toLowerCase() === "do-not-merge/hold");
 }
 
-async function behind(api, pr) {
-  if (pr.mergeable_state === "behind") return true;
-  if (pr.mergeable_state !== "blocked") return false;
-  const diff = await api.get("compare/" + pr.base.sha + "..." + pr.head.sha);
-  return diff.behind_by > 0;
+function updateCandidate(ci, approved) {
+  if (!approved) return false;
+  return ci.outdated || (ci.staleGate && approved.old && !approved.current);
+}
+
+async function behind(api, pr, tip) {
+  if (!["blocked", "behind"].includes(pr.mergeable_state)) return false;
+  const diff = await api.get("compare/" + tip + "..." + pr.head.sha);
+  if (diff.base_commit && diff.base_commit.sha !== tip) return false;
+  return Number.isSafeInteger(diff.behind_by) && diff.behind_by > 0;
 }
 
 async function manualReason(api, pr, item, ci, state) {
@@ -132,7 +147,9 @@ export function mergeAllowed(pr) {
 }
 
 async function actionFor(api, pr, item, ev, ci, labels, approved, reviewed) {
-  if (ci.outdated && approved && await behind(api, pr)) return "update";
+  if (updateCandidate(ci, approved) && await behind(api, pr, ci.tip)) return "update";
+  // A different live base is acceptable only for an explicit branch update.
+  if (ci.tip !== pr.base.sha) return null;
   if (!mergeAllowed(pr) && (reviewed || pr.mergeable_state !== "blocked")) return null;
   if (needsDecision(ev, ci, labels, approved)) return approved ? "renew" : "decision";
   if (!ci.green || !approved?.current) return null;
@@ -157,6 +174,7 @@ export async function inspectOwnerPr(env, api, target, reviewed = false) {
   if (!kind) return null;
   return {
     ...item, kind, title: pr.title, base: pr.base.sha, ref: pr.base.ref,
+    tip: kind === "update" ? ci.tip : undefined,
     deploy: ev.deploy || labels.some(l => l.includes("deploy")), event: approved?.event,
     labels: labels.sort().join("\n"), fingerprint: ci.fingerprint, tier: ev.state.tier === "YELLOW" ? "YELLOW" : "RED",
   };

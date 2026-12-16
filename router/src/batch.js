@@ -67,6 +67,7 @@ const COPY = {
     toastStep2: "Review the list and click Confirm within 5 minutes.",
     toastCancelled: "Cancelled.",
     toastDone: "Done.",
+    complete: "✅ Batch complete. No action needed.",
     toastSkipped: "Removed from this batch.",
     errExpired: "Button expired. Wait for the next card.",
     errBadToken: "Invalid or tampered callback signature.",
@@ -103,6 +104,7 @@ const COPY = {
     toastStep2: "请核对清单，5 分钟内点击确认生效。",
     toastCancelled: "已取消。",
     toastDone: "已完成。",
+    complete: "✅ 本批已处理，无需操作。",
     toastSkipped: "已从本批移除。",
     errExpired: "按钮已过期，请等待下一张卡片。",
     errBadToken: "回调签名无效，已拒绝。",
@@ -248,6 +250,8 @@ export function renderBatchText(batch, localeRaw, extra = []) {
   const t = COPY[resolveLocale(localeRaw)];
   const act = activeItems(batch);
   const zh = resolveLocale(localeRaw) === "zh";
+  if (!act.length) return t.complete;
+  if (batch.used) return extra.length ? extra.filter(Boolean).join("\n") : t.complete;
   const refs = batch.items.map(it => {
     const ref = (it.tier === "YELLOW" ? "[YELLOW] " : "") + it.repo + "#" + it.pr;
     if (it.skipped) return ref + " (" + shortSha(it.head) + ") " + (it.status || t.skippedMark);
@@ -261,13 +265,13 @@ export function renderBatchText(batch, localeRaw, extra = []) {
     (zh ? "最坏情况：" : "Worst case: ") + (risks || (zh ? "未审查的变更可能合入" : "Unreviewed changes could merge")) + (zh ? "。" : "."),
     zh ? "核对每项差异，跳过暂缓项后批准其余变更。" : "Review each diff, skip any you want to hold and approve the rest.",
   ];
-  if (batch.used || batch.expired || !act.length) lines[2] = zh ? "无需操作。" : "No action needed.";
-  if (extra.length) lines[2] = extra.filter(Boolean).join(" · ");
+  if (batch.expired) lines[2] = zh ? "无需操作。" : "No action needed.";
   return lines.join("\n");
 }
 
 export async function buildBatchKeyboard(batch, secret, localeRaw, nowSec) {
   const t = COPY[resolveLocale(localeRaw)];
+  if (batch.used || batch.expired) return { inline_keyboard: [] };
   const exp = nowSec + INITIAL_TTL_SEC;
   const rows = [];
   for (const { it, index } of activeItems(batch)) {
@@ -399,9 +403,17 @@ async function publishBatch(env, store, batch, locale, nowSec, fetchImpl) {
       edited = true;
     } catch { edited = false; }
   }
-  if (!edited) {
+  if (!edited && !batch.used && activeItems(batch).length) {
     const sent = await tgApi(fetchImpl, token, "sendMessage", { chat_id: chatId, text, disable_web_page_preview: true, reply_markup: markup });
-    await store.call("batch_set_msg", { id: batch.id, chatId, messageId: sent?.result?.message_id });
+    const saved = await store.call("batch_set_msg", { id: batch.id, chatId, messageId: sent.result.message_id });
+    // An approval can arrive while Telegram is returning the initial receipt.
+    const latest = saved.batch;
+    if (latest && latest.ver !== batch.ver) {
+      await tgApi(fetchImpl, token, "editMessageText", {
+        chat_id: chatId, message_id: sent.result.message_id, text: renderBatchText(latest, locale),
+        reply_markup: await buildBatchKeyboard(latest, secret, locale, nowSec), disable_web_page_preview: true,
+      }).catch(() => console.warn("Batch refresh failed"));
+    }
   }
 }
 

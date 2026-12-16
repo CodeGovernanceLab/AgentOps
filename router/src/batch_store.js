@@ -6,6 +6,7 @@
 // All operations run through one promise chain, so `claim` is atomic even without input gates:
 // a batch can be claimed exactly once and a concurrent double confirm cannot approve twice.
 
+import { queueAdvisory, wakeAdvisory } from "./advisory.js";
 import { flushToggles, queueToggle, toggleSummary } from "./toggles.js";
 import { tgApi } from "./telegram_api.js";
 import { ownerTransition, invalidateOwnerCards } from "./owner_store.js";
@@ -85,11 +86,11 @@ export class BatchStoreCore {
     await invalidateOwnerCards(this.storage, change, cards);
     const batches = [];
     for (const [k, b] of await this.storage.list({ prefix: BATCH_PREFIX })) {
-      if (!b.message_id || !b.items.some(affected)) continue;
+      if (!b.items.some(affected)) continue;
       const items = b.items.map(i => affected(i) ? { ...i, skipped: true, status } : i);
       const next = { ...b, items, ver: b.ver + 1 };
       await this.storage.put(k, next);
-      batches.push({ ...next, expired: nowSec > next.exp });
+      if (b.message_id) batches.push({ ...next, expired: nowSec > next.exp });
     }
     return { ok: true, cards, batches };
   }
@@ -160,7 +161,7 @@ export class BatchStoreCore {
     const id = await this.storage.get(ACTIVE_KEY);
     if (!id) return { ok: true, batch: null };
     const b = await this.storage.get(BATCH_PREFIX + id);
-    if (!b || b.used || nowSec > b.exp) {
+    if (!b || b.used || nowSec > b.exp || b.items.every(it => it.skipped)) {
       await this.storage.delete(ACTIVE_KEY);
       return { ok: true, batch: null };
     }
@@ -169,7 +170,8 @@ export class BatchStoreCore {
 
   async batchCreate(batch, nowSec) {
     if (!batch || !/^[0-9a-f]{12}$/.test(String(batch.id || ""))) return { ok: false, error: "bad_batch" };
-    const items = (batch.items || []).slice(0, MAX_BATCH_ITEMS).map((i) => ({ ...i, skipped: false }));
+    const items = (batch.items || []).filter(i => !i.skipped).slice(0, MAX_BATCH_ITEMS);
+    if (!items.length) return { ok: false, error: "empty" };
     const rec = { id: batch.id, ver: 1, items, exp: batch.exp, used: false, created: nowSec };
     await this.storage.put(BATCH_PREFIX + rec.id, rec);
     if (!batch.daily) await this.storage.put(ACTIVE_KEY, rec.id);
@@ -215,8 +217,9 @@ export class BatchStoreCore {
   async batchSetMsg(id, chatId, messageId) {
     const b = await this.storage.get(BATCH_PREFIX + id);
     if (!b) return { ok: false, error: "not_found" };
-    await this.storage.put(BATCH_PREFIX + id, { ...b, chat_id: chatId, message_id: messageId });
-    return { ok: true };
+    const batch = { ...b, chat_id: chatId, message_id: messageId };
+    await this.storage.put(BATCH_PREFIX + id, batch);
+    return { ok: true, batch };
   }
 
   async batchSkip(id, index, ver, nowSec) {
@@ -255,17 +258,25 @@ export class ApprovalBatchStore {
 
   async alarm() {
     const env = this.env;
-    return this.core.run(() => flushToggles(this.core.storage, Date.now(), receipts =>
-      tgApi(fetch, env.TELEGRAM_BOT_TOKEN, "sendMessage", {
-        chat_id: env.TELEGRAM_CHAT_ID,
-        text: toggleSummary(receipts, env.TELEGRAM_LOCALE?.startsWith("zh")),
-        disable_web_page_preview: true,
-      })));
+    return this.core.run(async () => {
+      const storage = this.core.storage;
+      const wait = await storage.get("advisory");
+      if (wait) return wakeAdvisory(storage, env, wait, Date.now());
+      return flushToggles(storage, Date.now(), receipts =>
+        tgApi(fetch, env.TELEGRAM_BOT_TOKEN, "sendMessage", {
+          chat_id: env.TELEGRAM_CHAT_ID,
+          text: toggleSummary(receipts, env.TELEGRAM_LOCALE?.startsWith("zh")),
+          disable_web_page_preview: true,
+        }));
+    });
   }
 
   async fetch(request) {
     let body;
     try { body = await request.json(); } catch { return Response.json({ ok: false, error: "bad_json" }, { status: 400 }); }
+    if (body.op === "advisory") {
+      return Response.json(await this.core.run(() => queueAdvisory(this.core.storage, body.args)));
+    }
     if (body.op === "deployment") {
       const result = await this.core.run(() => handleDeployment(this.core.storage, this.env, body.args));
       return Response.json(result);
