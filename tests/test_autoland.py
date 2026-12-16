@@ -342,11 +342,10 @@ class AutolandTests(unittest.TestCase):
         c, fake, res = run(routes(pr(), [bad_run], [ai_ok]))
         self.assertIn("needs fix", res)
         self.assertIn(("POST", f"/repos/{REPO}/issues/1/labels", {"labels": ["agent:needs-fix"]}), fake.writes)
-        # Same failure on three consecutive heads -> needs-human, assigned and mentioned.
+        # Same failure on three consecutive heads -> record for the Coordinator without paging the Owner.
         hist = [{"head": h * 12, "fp": "", "count": 1} for h in "bc"]
         st = {"history": hist, "last_head": "c" * 40, "first_fix": "2099-01-01T00:00:00Z"}
         c2, fake2, res2 = run(routes(pr(), [bad_run], [ai_ok]))
-        fp = None
         # compute the fingerprint the coordinator produces for this blocker set
         c2.needs_fix(Fake({}), REPO, 1, pr(), set(), None, (probe := {}), al.DEFAULTS, ["check test: assert 1 == 2"])
         fp = probe["history"][-1]["fp"]
@@ -356,8 +355,8 @@ class AutolandTests(unittest.TestCase):
                          "body": f"{al.STATE_MARK}{json.dumps(st)} -->\nx"}
         _, fake3, res3 = run(routes(pr(), [bad_run], [ai_ok], comments=[state_comment]))
         self.assertIn("needs human", res3)
-        self.assertIn(("POST", f"/repos/{REPO}/issues/1/assignees", {"assignees": ["boss"]}), fake3.writes)
-        self.assertTrue(any(w[1].endswith("/issues/1/comments") and "@boss" in w[2]["body"] for w in fake3.writes))
+        self.assertFalse(any(w[1].endswith("/assignees") for w in fake3.writes))
+        self.assertFalse(any(w[1].endswith("/issues/1/comments") and "@boss" in w[2]["body"] for w in fake3.writes))
 
     def test_stuck_rules(self):
         cfg = al.DEFAULTS["stuck"]
@@ -2000,10 +1999,11 @@ class AutolandTests(unittest.TestCase):
         state_comment = {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}, "body": f"{al.STATE_MARK}{json.dumps(st)} -->\nx"}
         _, fake, res = run(routes(pr(), [bad_run], [ai_ok], comments=[state_comment]))
         self.assertIn("needs human", res)
-        cards = [w[2]["body"] for w in fake.writes if w[0] == "POST" and w[1].endswith("/comments") and "Owner Decision Card" in w[2]["body"]]
-        self.assertEqual(len(cards), 1)
-        self.assertIn('"urgency": "daily_digest"', cards[0])
-        self.assertIn('"ci_passed": false', cards[0])
+        self.assertFalse(any(w[1].endswith("/assignees") for w in fake.writes))
+        saved = next(w[2]["body"] for w in fake.writes if w[1].endswith("/issues/comments/9"))
+        self.assertIn('"card_urgency": "daily_digest"', saved)
+        self.assertIn('"escalated_can_approve": false', saved)
+        self.assertIn("no progress", saved)
 
 
 if __name__ == "__main__":

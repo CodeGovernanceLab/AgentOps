@@ -40,8 +40,9 @@ GitHub: CI checks + advisory AI review (e.g. Codex App)
 - Never push to the default branch, force-push a reviewed branch, add
   `owner-approved`, or merge. Fix review findings with new commits.
 - An `owner-approved` label is bound to the head it was added on. When the base
-  branch moves, Autoland updates the branch and the approval carries to the new
-  head only if the PR's own diff (`merge-base(base, head)..head`) is
+  branch moves, a verified two-parent merge from Autoland or `gh pr update-branch`
+  can carry approval. For an external update, the commit preceding the Owner
+  label must be the merge's first parent. The PR's own normalized diff (`merge-base(base, head)..head`) must be
   byte-identical to the approved head's (`gates/owner_carry.py`). A
   conflict-resolution edit, a new commit, an unfetchable approved head or a
   label from anyone but the Owner voids it; the hold label still blocks. The
@@ -79,7 +80,7 @@ GitHub: CI checks + advisory AI review (e.g. Codex App)
 | Label | Meaning | Who acts |
 | --- | --- | --- |
 | `agent:needs-fix` | failing check, merge conflict, or (in opt-in `required` review mode only) blocking finding listed in the Autoland comment | the owner agent; any agent after the lease |
-| `needs-human` | no progress, RED-tier change (money/trading controls, funds-path deny-list without supervised push proof, deploys, secrets/IAM, rule loosening, uncertain), or escalated YELLOW change | the owner, notified via Telegram decision card + GitHub `needs-human` |
+| `needs-human` | no progress, RED-tier change (money/trading controls, funds-path deny-list without supervised push proof, deploys, secrets/IAM, rule loosening, uncertain), or escalated YELLOW change | Coordinator for stalled fixes, Owner for actionable decisions |
 | `do-not-merge/hold` | a person paused it | the person who set it |
 
 ### Fewer Owner taps

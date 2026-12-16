@@ -209,23 +209,21 @@ test("telegramAlert: critical workflow_run failures and Autoland decision cards 
     issue: { number: 12, title: "Retire monitor", pull_request: {}, html_url: "https://github.com/o/r/pull/12" },
     comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: card }, ...over });
   const mEn = telegramAlert("issue_comment", ev(), OWNERS);
-  assert.match(mEn, /Action needed · r #12/);
-  assert.match(mEn, /📌 What it does\nTightens live risk threshold/);
-  assert.match(mEn, /⚠️ Biggest risk\ntouches CODEOWNERS/);
-  assert.match(mEn, /💡 Recommendation\ntests pass/);
+  assert.equal(mEn.split("\n").length, 3);
+  assert.match(mEn, /o\/r#12 · What changed: Tightens live risk threshold/);
+  assert.match(mEn, /Worst case: touches CODEOWNERS/);
+  assert.match(mEn, /Your action: Review and add owner-approved/);
   assert.doesNotMatch(mEn, /Author note: Author explanation here/);
   const m = telegramAlert("issue_comment", ev(), OWNERS, undefined, "", "zh");
   const mLines = m.split("\n");
-  assert.equal(mLines.length, 5);
-  assert.match(mLines[0], /^🔴 \[RED\] 需要你批 · o\/r#12$/);
-  assert.match(mLines[1], /^改了什么：Tightens live risk threshold$/);
-  assert.match(mLines[2], /^风险：touches CODEOWNERS（可一键回滚）$/);
-  assert.match(mLines[3], /^CI 8过 · 改 23 个文件 \(\+10\/-6691\)$/);
-  assert.match(mLines[4], /^🔗 https:\/\/github\.com\/o\/r\/pull\/12$/);
+  assert.equal(mLines.length, 3);
+  assert.match(mLines[0], /^🔴 \[RED\] · o\/r#12 · 改了什么：Tightens live risk threshold。$/);
+  assert.equal(mLines[1], "最坏情况：touches CODEOWNERS。");
+  assert.match(mLines[2], /请核对后在 GitHub 添加 owner-approved。 https:\/\/github.com\/o\/r\/pull\/12/);
   assert.doesNotMatch(m, /📌 干了什么|⚠️ 最大风险|💡 建议|📎 体检|原因：|Head:/);
   const stuck = telegramAlert("issue_comment", ev({ comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" },
     body: "@boss needs a human: no progress (same failure on 3 consecutive pushes).\n\n- **Action / rollback**: Review blockers below and push fix or comment guidance." } }), OWNERS, undefined, "", "zh");
-  assert.match(stuck, /AI 多轮修复没有进展/);
+  assert.equal(stuck, null);
   // Other commenters, edits and non-escalation comments are ignored.
   assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "someone", type: "User" }, body: card } }), OWNERS), null);
   assert.equal(telegramAlert("issue_comment", ev({ action: "edited" }), OWNERS), null);
@@ -238,18 +236,18 @@ test("telegramAlert: parses the card Autoland generates, honors login and owner 
     issue: { number: 7, title: "x".repeat(500), pull_request: {}, html_url: "https://github.com/o/r/pull/7" },
     comment: { user: { login, type: "Bot" }, body: card } });
   const m = telegramAlert("issue_comment", ev(), OWNERS, undefined, "", "zh");
-  assert.match(m, /^🔴 \[RED\] 需要你批 · o\/r#7/m);
-  assert.match(m, /^风险：改动了受保护路径/m);
-  assert.match(m, /^CI 1过 · 改 4 个文件 \(\+82\/-15\)$/m);
+  assert.match(m, /^🔴 \[RED\] · o\/r#7/m);
+  assert.match(m, /^最坏情况：错误的规则可能放行未经审批的改动/m);
+  assert.equal(m.split("\n").length, 3);
   assert.doesNotMatch(m, /📌 干了什么|⚠️ 最大风险|💡 建议|📎 体检|👉 操作：/);
   assert.match(
     telegramAlert("issue_comment", ev("agentops-coordinator[bot]"), OWNERS, "agentops-coordinator", "", "zh"),
-    /需要你批 · o\/r#7/,
+    /· o\/r#7/,
     "COORDINATOR_LOGIN without [bot] matches GitHub bot login",
   );
   assert.match(
     telegramAlert("issue_comment", ev("agentops-coordinator[bot]"), OWNERS, "agentops-coordinator[bot]", "", "en"),
-    /Action needed · r #7/,
+    /· o\/r#7/,
     "COORDINATOR_LOGIN with [bot] matches GitHub bot login",
   );
   assert.equal(
@@ -629,7 +627,7 @@ test("Telegram two-step approval: enforces secret, owner ID, HMAC, TTL, and head
   tgCalls.length = 0;
   const step1 = await handleTelegramWebhook(makeCbReq(kb.inline_keyboard[0][0].callback_data), env, fakeFetch, nowSec);
   assert.equal(step1.status, 200);
-  assert.equal(ghCalls.length, 0);
+  assert.deepEqual(ghCalls.map(c => c[0]), ["GET"]);
   const edit1 = tgCalls.find(([m]) => m === "editMessageText")[1];
   assert.match(edit1.text, /二步确认 · 批准并合入 main/);
   assert.match(edit1.text, /高风险提示/);

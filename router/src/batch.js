@@ -17,6 +17,7 @@ import {
   resolveOwnerPat,
   tgApi,
 } from "./telegram.js";
+import { closedText, withStatus } from "./pr_state.js";
 
 const enc = new TextEncoder();
 const INITIAL_TTL_SEC = 72 * 3600;
@@ -39,13 +40,12 @@ const APPROVAL_WAIT_RE = /\b(?:needs|requires|waiting for|awaiting|missing)\s+`?
 const COPY = {
   en: {
     title: (n) => `🔴 [RED] Batch approval · ${n} PR${n === 1 ? "" : "s"} ready`,
-    intro: "Each PR is re-checked right before it is approved; stale, held, closed or non-green ones are skipped.",
     btnAll: (n) => `✅ Approve all ${n}`,
     btnSkip: (ref) => `⏭ Skip ${ref}`,
     btnConfirm: (n) => `✅ Confirm approve ${n}`,
     btnCancel: "↩️ Cancel",
     confirmHeader: "⚠️ TWO-STEP CONFIRMATION · APPROVE ALL",
-    confirmEffect: (n) => `Confirming will add \`owner-approved\` to the ${n} PRs above at the listed heads. Valid for 5 minutes.`,
+    confirmEffect: (n) => `Confirming will add \`owner-approved\` to the ${n} PRs above at the listed heads (valid for 5 minutes).`,
     skippedMark: "⏭ skipped",
     resultHeader: "Batch result",
     approved: (ref, sha) => `✅ ${ref} (${sha}) approved; Autoland will merge it.`,
@@ -54,6 +54,7 @@ const COPY = {
       deploy: "deploy-marked PR (single card only)",
       closed: "PR is no longer open",
       head_changed: "head changed since this card",
+      resolved: "no longer awaiting review",
       hold: "on hold",
       ci_not_green: "CI is not green",
       already_approved: "already owner-approved",
@@ -75,13 +76,12 @@ const COPY = {
   },
   zh: {
     title: (n) => `🔴 [RED] 批量审批 · ${n} 个 PR 待你批`,
-    intro: "每个 PR 在批准前都会重新核对；已过期、被暂缓、已关闭或 CI 未绿的会被跳过。",
     btnAll: (n) => `✅ 全部批准 ${n} 个`,
     btnSkip: (ref) => `⏭ 跳过 ${ref}`,
     btnConfirm: (n) => `✅ 确认批准 ${n} 个`,
     btnCancel: "↩️ 取消",
     confirmHeader: "⚠️ 二步确认 · 全部批准",
-    confirmEffect: (n) => `确认后将给上面 ${n} 个 PR（按所列提交）打上 owner-approved。5 分钟内有效。`,
+    confirmEffect: (n) => `确认后将给上面 ${n} 个 PR（按所列提交）打上 owner-approved（5 分钟内有效）。`,
     skippedMark: "⏭ 已跳过",
     resultHeader: "批量结果",
     approved: (ref, sha) => `✅ ${ref}（${sha}）已批准，Autoland 将自动合并。`,
@@ -90,6 +90,7 @@ const COPY = {
       deploy: "带部署标记（只走单卡）",
       closed: "PR 已不是打开状态",
       head_changed: "卡片之后有新提交",
+      resolved: "已无需审批",
       hold: "已被暂缓",
       ci_not_green: "CI 未全绿",
       already_approved: "已经有 owner-approved",
@@ -162,7 +163,7 @@ function isApprovalGateName(name) {
   return Boolean(low) && (APPROVAL_GATE_NAMES.has(low) || low.includes("risk-gate") || low.includes("owner-approv") || low.includes("owner_approv"));
 }
 
-export function evaluateLiveCi(runsData, statusData) {
+export function evaluateLiveCi(runsData, statusData, required = []) {
   if (!runsData || !Array.isArray(runsData.check_runs) || !statusData || !Array.isArray(statusData.statuses)) return false;
   if (Number(runsData.total_count) > runsData.check_runs.length) return false; // fail closed on truncated lists
   if (Number(statusData.total_count) > statusData.statuses.length) return false;
@@ -184,7 +185,8 @@ export function evaluateLiveCi(runsData, statusData) {
     evidence += 1;
     if (s.state !== "success") return false;
   }
-  return evidence > 0;
+  const contexts = new Set([...latest.keys(), ...statusData.statuses.map(s => s.context)]);
+  return evidence > 0 && required.every(name => contexts.has(name));
 }
 
 // Newest agentops-decision marker for this head (deploy flag). null = unreadable (fail closed).
@@ -206,33 +208,36 @@ async function latestDecisionMarker(fetchImpl, pat, item) {
 export async function validateReadyPr(fetchImpl, pat, item) {
   const live = await ghPat(fetchImpl, "GET", `/repos/${item.repo}/pulls/${item.pr}`, pat, undefined, "batch_pr_get");
   if (!live.ok || !live.data) return { ok: false, reason: "api_error" };
-  if (live.data.state !== "open" || live.data.merged) return { ok: false, reason: "closed" };
+  if (live.data.state !== "open" || live.data.merged || live.data.merged_at) {
+    return { ok: false, reason: "closed", status: closedText(live.data) };
+  }
+  if (live.data.draft) return { ok: false, reason: "hold" };
   if (String(live.data.head?.sha || "").toLowerCase() !== String(item.head).toLowerCase()) return { ok: false, reason: "head_changed" };
   const labels = (live.data.labels || []).map((l) => String(l?.name || "").toLowerCase());
+  if (item.daily && !labels.includes("needs-human")) return { ok: false, reason: "resolved" };
   if (labels.includes(HOLD_LABEL)) return { ok: false, reason: "hold" };
-  if (labels.includes(OWNER_LABEL)) return { ok: false, reason: "already_approved" };
-  if (labels.some((l) => /deploy/.test(l))) return { ok: false, reason: "deploy" };
+  if (labels.includes(OWNER_LABEL) && !item.stale) return { ok: false, reason: "already_approved" };
+  const deploy = labels.some((l) => /deploy/.test(l));
   const marker = await latestDecisionMarker(fetchImpl, pat, item);
   if (marker === null) return { ok: false, reason: "api_error" };
-  if (marker.deploy) return { ok: false, reason: "deploy" };
+
   const runs = await ghPat(fetchImpl, "GET", `/repos/${item.repo}/commits/${item.head}/check-runs?per_page=100`, pat, undefined, "batch_check_runs");
   const status = await ghPat(fetchImpl, "GET", `/repos/${item.repo}/commits/${item.head}/status?per_page=100`, pat, undefined, "batch_commit_status");
   if (!runs.ok || !status.ok) return { ok: false, reason: "api_error" };
-  if (!evaluateLiveCi(runs.data, status.data)) return { ok: false, reason: "ci_not_green" };
+  if (!evaluateLiveCi(runs.data, status.data, item.required)) return { ok: false, reason: "ci_not_green" };
+  if (deploy || marker.deploy || item.deploy) return { ok: false, reason: "deploy" };
   return { ok: true };
 }
 
 // ---- card rendering ----
-// Compress the decision card (header + up to 4 lines) into one line: drop header, links and next-step lines.
-export function oneLineSummary(cardText) {
-  const lines = String(cardText || "").split("\n").slice(1)
-    .map((l) => l.trim())
-    .filter((l) => l && !/^(?:🔗|👉|https?:\/\/)/.test(l));
-  const joined = lines
-    .map((l) => l.replace(/^(?:改了什么|风险|📌[^\n]*|⚠️[^\n]*?)[:：]\s*/, "").replace(/^(?:Why|原因)[:：]\s*/, ""))
-    .join(" · ")
-    .replace(/\s+/g, " ");
-  return clip(joined || "-", 110);
+export function batchItem(card, nowSec) {
+  const { repo, pr, head_sha: head } = card.meta;
+  return {
+    key: repo + "#" + pr, repo, pr, head, org: orgOf(repo),
+    summary: clip(card.summary || card.text.split("\n")[0], 110),
+    risk: clip(card.risk || "", 90), daily: !!card.daily, tier: card.tier, required: card.required || [],
+    ts: nowSec, exp: nowSec + INITIAL_TTL_SEC,
+  };
 }
 
 function activeItems(batch) {
@@ -242,16 +247,22 @@ function activeItems(batch) {
 export function renderBatchText(batch, localeRaw, extra = []) {
   const t = COPY[resolveLocale(localeRaw)];
   const act = activeItems(batch);
-  const lines = [t.title(act.length), t.intro, ""];
-  batch.items.forEach((it, i) => {
-    const ref = `${it.repo}#${it.pr}`;
-    if (it.skipped) {
-      lines.push(`${i + 1}. ${ref} (${shortSha(it.head)}) ${t.skippedMark}`);
-    } else {
-      lines.push(`${i + 1}. ${ref} · ${it.summary} · ${shortSha(it.head)}`, `   https://github.com/${it.repo}/pull/${it.pr}`);
-    }
+  const zh = resolveLocale(localeRaw) === "zh";
+  const refs = batch.items.map(it => {
+    const ref = (it.tier === "YELLOW" ? "[YELLOW] " : "") + it.repo + "#" + it.pr;
+    if (it.skipped) return ref + " (" + shortSha(it.head) + ") " + (it.status || t.skippedMark);
+    return ref + " · " + it.summary + " · " + shortSha(it.head);
   });
-  if (extra.length) lines.push("", ...extra);
+  const risks = [...new Set(act.map(({ it }) => it.risk).filter(Boolean))].join(" / ");
+  const title = batch.items.every(it => it.tier === "YELLOW")
+    ? t.title(act.length).replace("🔴 [RED]", "🟡 [YELLOW]") : t.title(act.length);
+  const lines = [
+    title + " — " + refs.join(" / ") + (zh ? "。" : "."),
+    (zh ? "最坏情况：" : "Worst case: ") + (risks || (zh ? "未审查的变更可能合入" : "Unreviewed changes could merge")) + (zh ? "。" : "."),
+    zh ? "核对每项差异，跳过暂缓项后批准其余变更。" : "Review each diff, skip any you want to hold and approve the rest.",
+  ];
+  if (batch.used || batch.expired || !act.length) lines[2] = zh ? "无需操作。" : "No action needed.";
+  if (extra.length) lines[2] = extra.filter(Boolean).join(" · ");
   return lines.join("\n");
 }
 
@@ -260,7 +271,8 @@ export async function buildBatchKeyboard(batch, secret, localeRaw, nowSec) {
   const exp = nowSec + INITIAL_TTL_SEC;
   const rows = [];
   for (const { it, index } of activeItems(batch)) {
-    rows.push([{ text: clip(t.btnSkip(`${it.repo.split("/").pop()}#${it.pr}`), 60), callback_data: await signBatchCallback(secret, `s${index}`, batch.id, batch.ver, exp) }]);
+    rows.push([{ text: "PR #" + it.pr, url: "https://github.com/" + it.repo + "/pull/" + it.pr },
+      { text: clip(t.btnSkip(`${it.repo.split("/").pop()}#${it.pr}`), 60), callback_data: await signBatchCallback(secret, `s${index}`, batch.id, batch.ver, exp) }]);
   }
   const n = activeItems(batch).length;
   if (n > 0) rows.push([{ text: t.btnAll(n), callback_data: await signBatchCallback(secret, "a", batch.id, batch.ver, exp) }]);
@@ -281,7 +293,7 @@ async function revokeDeploy(env, store, ref, fetchImpl, nowSec) {
     await tgApi(fetchImpl, token, "editMessageText", {
       chat_id: batch.chat_id || String(env.TELEGRAM_CHAT_ID || ""),
       message_id: batch.message_id,
-      text: left ? renderBatchText(batch, locale) : `${renderBatchText(batch, locale)}\n\n${COPY[locale].allSkipped}`,
+      text: renderBatchText(batch, locale),
       disable_web_page_preview: true,
       reply_markup: left ? await buildBatchKeyboard(batch, secret, locale, nowSec) : { inline_keyboard: [] },
     });
@@ -307,16 +319,7 @@ export async function maybeBatchCard(env, card, opts = {}) {
   if (!pat) return none;
   const first = await validateReadyPr(fetchImpl, pat, { repo: meta.repo, pr: meta.pr, head: meta.head_sha });
   if (!first.ok) return none; // not READY: today's single card behaviour
-  const item = {
-    key: `${meta.repo}#${meta.pr}`,
-    repo: meta.repo,
-    pr: meta.pr,
-    head: meta.head_sha,
-    org,
-    summary: oneLineSummary(card.text),
-    ts: nowSec,
-    exp: nowSec + INITIAL_TTL_SEC,
-  };
+  const item = batchItem(card, nowSec);
   const added = await store.call("pool_add", { item, nowSec });
   if (!added.ok || added.skipped) return none;
   const afterSend = async (messageId) => {
@@ -360,6 +363,31 @@ export async function maybeBatchCard(env, card, opts = {}) {
     batch = created.batch;
   }
 
+  await publishBatch(env, store, batch, locale, nowSec, fetchImpl);
+  // Remove single-card buttons only once the replacement has been delivered.
+  for (const it of batch.items) {
+    const old = added.items.find((x) => x.key === it.key);
+    if (old?.single_msg) {
+      try {
+        await tgApi(fetchImpl, token, "editMessageReplyMarkup", {
+          chat_id: old.single_chat || chatId, message_id: old.single_msg, reply_markup: { inline_keyboard: [] },
+        });
+      } catch { /* best effort */ }
+    }
+  }
+  return { handled: true, batch };
+}
+
+export async function dailyBatch(env, store, items, locale, nowSec, fetchImpl) {
+  const created = await store.call("batch_create", {
+    batch: { id: newBatchId(), items, daily: true, exp: nowSec + INITIAL_TTL_SEC }, nowSec,
+  });
+  if (!created.ok) throw new Error("batch create failed");
+  await publishBatch(env, store, created.batch, locale, nowSec, fetchImpl);
+}
+
+async function publishBatch(env, store, batch, locale, nowSec, fetchImpl) {
+  const { TELEGRAM_BOT_TOKEN: token, TELEGRAM_WEBHOOK_SECRET: secret, TELEGRAM_CHAT_ID: chatId } = env;
   const text = renderBatchText(batch, locale);
   const markup = await buildBatchKeyboard(batch, secret, locale, nowSec);
   let edited = false;
@@ -375,18 +403,6 @@ export async function maybeBatchCard(env, card, opts = {}) {
     const sent = await tgApi(fetchImpl, token, "sendMessage", { chat_id: chatId, text, disable_web_page_preview: true, reply_markup: markup });
     await store.call("batch_set_msg", { id: batch.id, chatId, messageId: sent?.result?.message_id });
   }
-  // The earlier single cards of batched items are superseded: drop their buttons (best effort).
-  for (const it of batch.items) {
-    const old = added.items.find((x) => x.key === it.key);
-    if (old?.single_msg) {
-      try {
-        await tgApi(fetchImpl, token, "editMessageReplyMarkup", {
-          chat_id: old.single_chat || chatId, message_id: old.single_msg, reply_markup: { inline_keyboard: [] },
-        });
-      } catch { /* best effort */ }
-    }
-  }
-  return { handled: true, batch };
 }
 
 // ---- callbacks ----
@@ -427,7 +443,7 @@ export async function handleBatchCallback({ cb, env, fetchImpl, nowSec, secret, 
     if (!res.ok) return refuse(res);
     const left = activeItems(res.batch).length;
     await edit(
-      left ? renderBatchText(res.batch, locale) : `${renderBatchText(res.batch, locale)}\n\n${t.allSkipped}`,
+      renderBatchText(res.batch, locale),
       left ? await buildBatchKeyboard(res.batch, secret, locale, nowSec) : { inline_keyboard: [] },
     );
     await answer(t.toastSkipped);
@@ -442,7 +458,7 @@ export async function handleBatchCallback({ cb, env, fetchImpl, nowSec, secret, 
     if (!n) return refuse({ ok: false, error: "not_found" });
     const confirmExp = nowSec + CONFIRM_TTL_SEC;
     await edit(
-      [renderBatchText(got.batch, locale), "", t.confirmHeader, t.confirmEffect(n)].join("\n"),
+      withStatus(renderBatchText(got.batch, locale), t.confirmHeader + " · " + t.confirmEffect(n)),
       {
         inline_keyboard: [[
           { text: t.btnConfirm(n), callback_data: await signBatchCallback(secret, "A", id, ver, confirmExp) },
@@ -471,7 +487,7 @@ export async function handleBatchCallback({ cb, env, fetchImpl, nowSec, secret, 
       if (!pat) { skip("no_pat"); continue; }
       // Re-read the PR and validate immediately before this item's own write.
       const v = await validateReadyPr(fetchImpl, pat, item);
-      if (!v.ok) { skip(v.reason); continue; }
+      if (!v.ok) { skip(v.status || v.reason); continue; }
       const res = await addOwnerApprovedLabel(fetchImpl, pat, item.repo, item.pr);
       if (!res.ok) { skip("write_failed"); continue; }
       approved += 1;

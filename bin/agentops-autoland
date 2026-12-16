@@ -145,7 +145,8 @@ from gates.notification_tier import (
     parse_pure_workflow_sha_patch,
     privileged_workflow_reason,
 )
-from gates.owner_carry import carried_note, carried_record, normalized_patch_id
+from gates.owner_carry import carried_note, carried_record, normalized_patch_id, on_base
+from gates.ops_notifications import OpsNotice
 from gates.private_gate import load_private_gate
 from gates.review_receipt import parse_review_receipt
 # Issue labels asking Autoland to start, disable or enable an allowlisted default-branch workflow.
@@ -900,11 +901,11 @@ class Coordinator:
                 break
         return first, bool(FLAKE_RE.search(text[-20000:]))
 
-    def review_limit(self, gh, repo, n, sha, labels, statuses, pol):
+    def review_limit(self, gh, repo, n, sha, labels, statuses, pol, st=None, pr=None):
         """Threshold for this head (tier from the risk gate) and when the owner accepted findings."""
         m = re.match(r"(R[0-2]):", (statuses.get("risk-gate") or {}).get("description") or "")
         accepted_at = None
-        if OWNER_OK in labels and self.is_owner_approved(gh, repo, n, sha, labels, statuses):
+        if OWNER_OK in labels and self.is_owner_approved(gh, repo, n, sha, labels, statuses, st=st, pr=pr):
             events = [ev for ev in gh.pages(f"/repos/{repo}/issues/{n}/timeline")
                       if ev.get("event") == "labeled" and (ev.get("label") or {}).get("name") == OWNER_OK]
             accepted_at = events[-1].get("created_at") if events else None
@@ -1052,18 +1053,21 @@ class Coordinator:
         force_pushed_after: bool,
     ) -> bool:
         """Carry owner-approved across a single verified merge from base when the PR's own diff is byte-identical."""
-        carry = st.get("owner_approved_carry")
+        # gh pr update-branch does not stage the Coordinator's pre-update record.
+        # Only the Owner event's preceding commit can anchor an unstaged update.
+        carry = st.get("owner_approved_carry", {})
         if not isinstance(carry, dict):
             return False
-        approved_sha = carry.get("approved_sha") or ""
-        recorded_id = carry.get("patch_id") or ""
-        if not approved_sha or not recorded_id or approved_sha == sha:
+        approved_sha = carry.get("approved_sha") if carry else approved_commit_sha
+        if not approved_sha or approved_sha == sha:
+            return False
+        if carry and (not carry.get("patch_id") or carry.get("base_ref") != pr.get("base", {}).get("ref")):
             return False
         if force_pushed_after or not last_label_ok:
             return False
         if approved_commit_sha and approved_commit_sha != approved_sha:
             return False
-        if commits_after != [sha]:
+        if not commits_after or commits_after[-1] != sha:
             return False
         commit_obj = gh.get(f"/repos/{repo}/commits/{sha}")
         if not isinstance(commit_obj, dict):
@@ -1078,24 +1082,18 @@ class Coordinator:
         if committer_login not in ("web-flow", f"{self.coordinator}[bot]"):
             return False
         base_parent = (parents[1] or {}).get("sha") or ""
-        if not base_parent:
+        base_sha = (pr.get("base") or {}).get("sha") or ""
+        if not on_base(gh, repo, base_parent, base_sha):
             return False
-        base_info = pr.get("base") or {}
-        base_sha = base_info.get("sha") or ""
-        base_ref = base_info.get("ref") or ""
-        if base_parent != base_sha:
-            if not base_ref:
-                return False
-            cmp_data = gh.get(
-                f"/repos/{repo}/compare/{base_parent}...{urllib.parse.quote(base_ref, safe='')}"
-            )
-            if not isinstance(cmp_data, dict) or cmp_data.get("status") not in ("ahead", "identical"):
-                return False
+        # The timeline can also list commits introduced by the second parent.
+        # No other commit on the PR branch is permitted after approval.
+        if any(not on_base(gh, repo, commit, base_parent) for commit in commits_after[:-1]):
+            return False
         # Both ids are read against the current base: an approved head that can no
         # longer be fetched, or any difference in the PR's own diff, never carries.
         approved_id = self.pr_patch_id(gh, repo, base_sha, approved_sha)
         head_id = self.pr_patch_id(gh, repo, base_sha, sha)
-        if not approved_id or not (approved_id == head_id == recorded_id):
+        if not approved_id or approved_id != head_id or (carry and approved_id != carry["patch_id"]):
             return False
         st["owner_approval_carried"] = carried_record(approved_sha, sha, head_id)
         return True
@@ -1105,6 +1103,8 @@ class Coordinator:
         if OWNER_OK not in labels or not self.owner_login:
             return False
         timeline = gh.pages(f"/repos/{repo}/issues/{n}/timeline")
+        if len(timeline) >= 1000:  # GitHub.pages cap, incomplete evidence
+            return False
         last_label_idx = -1
         last_label_id = None
         last_label_ok = False
@@ -1132,8 +1132,7 @@ class Coordinator:
                 latest_commit_sha = ev.get("sha")
                 if last_label_idx >= 0:
                     commit_after = True
-                    if latest_commit_sha:
-                        commits_after.append(latest_commit_sha)
+                    commits_after.append(latest_commit_sha)
             elif etype in ("head_ref_force_pushed", "base_ref_changed") and last_label_idx >= 0:
                 commit_after = True
                 force_pushed_after = True
@@ -1166,9 +1165,7 @@ class Coordinator:
                     force_pushed_after=force_pushed_after,
                 )
             return False
-        if approved_commit_sha and approved_commit_sha != sha:
-            return False
-        return True
+        return approved_commit_sha == sha
 
     def is_author(self, user: dict) -> bool:
         login = user.get("login", "")
@@ -1280,6 +1277,7 @@ class Coordinator:
 
         runs, statuses = self.checks(gh, repo, sha)
         req_checks = self.required_checks(gh, repo, base_ref, pol)
+        st["required_checks"] = req_checks
         ci_state = self.evaluate_ci_state(runs, statuses, req_checks)
         if ci_state["pending"]:
             if NEEDS_FIX in labels and st.get("last_head") and st.get("last_head") != sha:
@@ -1431,7 +1429,7 @@ class Coordinator:
                         dependabot_kind=dependabot_kind, pr_files=pr_files, tier_info=tier_info,
                     )
                 # YELLOW Dependabot PR (e.g. trusted action SHA bump) proceeds through normal YELLOW review quorum.
-            elif dependabot_kind is not None and pol.get("dependabot_major") == "owner" and not self.is_owner_approved(gh, repo, n, sha, labels, statuses):
+            elif dependabot_kind is not None and pol.get("dependabot_major") == "owner" and not self.is_owner_approved(gh, repo, n, sha, labels, statuses, st=st, pr=pr):
                 return self.escalate(
                     gh, repo, n, labels, cid, st, f"Dependabot {dependabot_kind} update needs the owner",
                     context={"pr": pr, "runs": runs, "statuses": statuses, "found": None, "tier": TIER_RED},
@@ -1440,7 +1438,7 @@ class Coordinator:
 
         found = None
         if not advisory:
-            found = self.findings(gh, repo, n, sha, comments=comments, **self.review_limit(gh, repo, n, sha, labels, statuses, pol))
+            found = self.findings(gh, repo, n, sha, comments=comments, **self.review_limit(gh, repo, n, sha, labels, statuses, pol, st=st, pr=pr))
         elif wait_ai and not blockers and not (ms == "behind" and NEEDS_HUMAN in labels and OWNER_OK not in labels):
             ai_st = statuses.get("ai-review") or {}
             outdated = (ms == "behind" and OWNER_OK not in labels and ai_st.get("state") == "failure"
@@ -1463,7 +1461,7 @@ class Coordinator:
                         if (
                             not already_tried
                             and self.can_carry_owner_approval(repo, pol, statuses)
-                            and self.is_owner_approved(gh, repo, n, sha, labels, statuses)
+                            and self.is_owner_approved(gh, repo, n, sha, labels, statuses, st=st, pr=pr)
                         ):
                             if self._pr_touches_funds_path(gh, repo, n, pol, expected_count=pr.get("changed_files")):
                                 return self._skip_funds_update_branch(gh, repo, n, pr, cid, st, sha)
@@ -1588,6 +1586,7 @@ class Coordinator:
         pol = self.policy(gh, repo, branch)
         ci = self.api(repo.split("/")[0], "ci")
         lines, done = [], True
+        notice = OpsNotice(self, repo, issue, OPS_BODY_WORKFLOW_RE)
         for name in asks:
             # Removing the label claims the request; if another pass already removed it, do nothing.
             status, _ = self.act(gh, "DELETE", f"/repos/{repo}/issues/{n}/labels/{urllib.parse.quote(name, safe='')}")
@@ -1620,11 +1619,11 @@ class Coordinator:
                 ok = status < 300
                 done = done and ok
                 lines.append(f"- `{action} {wf}` on `{branch}`: {'done' if ok else f'failed ({status})'}")
-                if action == "disable" and ok:
-                    self._notify_ops_disable(repo, n, wf, issue)
+                if ok and action != "run":
+                    notice.record(action, wf)
         if not lines:
             return "skip"
-        self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": "Autoland:\n" + "\n".join(lines)})
+        notice.post(gh, lines, dump_state)
         if done:
             self.act(gh, "PATCH", f"/repos/{repo}/issues/{n}", {"state": "closed", "state_reason": "completed"})
         return self.say(repo, n, "ops request: " + "; ".join(line[2:] for line in lines))
@@ -1731,11 +1730,13 @@ class Coordinator:
         st.setdefault("lease_until", iso(now() + timedelta(hours=pol["lease_hours"])))
         stuck = self.stuck(hist, st, pol["stuck"])
         if stuck:
-            stuck_ctx = dict(context) if context else {}
-            if any(b.startswith(("check ", "status ", "pr-template:")) for b in blockers):
-                stuck_ctx["ci_passed"] = False
-                stuck_ctx["urgency"] = URGENCY_DAILY_DIGEST
-            return self.escalate(gh, repo, n, labels, cid, st, f"no progress ({stuck})", blockers, context=stuck_ctx or context)
+            self.label(gh, repo, n, labels, add=[NEEDS_HUMAN], remove=[NEEDS_FIX])
+            reason = f"no progress ({stuck})"
+            st.update(escalated=reason, escalated_head=sha, escalated_can_approve=False,
+                      tier=(context or {}).get("tier", TIER_RED), card_urgency=URGENCY_DAILY_DIGEST)
+            detail = "\n".join(f"- {b}" for b in blockers)
+            self.save_state(gh, repo, n, cid, st, f"Coordinator follow-up: {reason}\n{detail}")
+            return self.say(repo, n, f"needs human (Coordinator): {reason}")
         st.pop("escalated", None)
         is_dependabot = (pr.get("user") or {}).get("login") == DEPENDABOT
         if is_dependabot:
@@ -2092,7 +2093,6 @@ class Coordinator:
         return "\n".join(lines)
 
     def escalate(self, gh, repo, n, labels, cid, st, reason, blockers=(), context=None):
-        first = st.get("escalated") != reason
         self.label(gh, repo, n, labels, add=[NEEDS_HUMAN], remove=[NEEDS_FIX])
         tier = TIER_RED
         card_ctx = dict(context) if context else None
@@ -2123,7 +2123,7 @@ class Coordinator:
             or (bool(head_sha) and prev_head != head_sha)
             or prev_urgency != urgency
         )
-        can_approve = True
+        can_approve = st.get("escalated_can_approve", True)
         if first and self.owner_login:
             self.act(gh, "POST", f"/repos/{repo}/issues/{n}/assignees", {"assignees": [self.owner_login]})
             if card_ctx is not None:

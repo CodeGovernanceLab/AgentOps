@@ -126,6 +126,7 @@ class DigestTests(unittest.TestCase):
         }
         items = digest.select_daily_red_digest_items(
             prs,
+            inspect_fn=lambda *_: ("ready", []),
             comments_fn=lambda r, n: comments_by_pr.get((r, n), []),
             coordinator_login="cgl-agent-coordinator",
         )
@@ -188,6 +189,7 @@ class DigestTests(unittest.TestCase):
         }
         items = digest.select_daily_red_digest_items(
             prs,
+            inspect_fn=lambda *_: ("ready", []),
             comments_fn=lambda r, n: comments_by_pr.get((r, n), []),
             coordinator_login="cgl-agent-coordinator",
         )
@@ -228,15 +230,21 @@ class DigestTests(unittest.TestCase):
                 "body": f'<!-- agentops-state {{"ci_waiting_head":"{sha_fresh}","ci_waiting_since":"2026-12-15T07:30:00Z"}} -->\n**Autoland:** waiting for checks',
             }],
         }
-        items = digest.select_daily_red_digest_items(
+        items = []
+        owner = digest.select_daily_red_digest_items(
             prs,
+            inspect_fn=lambda *_: ("waiting_on_ci", []),
+            coordinator_items=items,
             comments_fn=lambda r, n: comments_by_pr.get((r, n), []),
             coordinator_login="cgl-agent-coordinator",
             now=now_dt,
             ci_wait_timeout_hours=2.0,
         )
         self.assertEqual([(i["repo"], i["number"], i["kind"], i["reason"]) for i in items], [("Org/RepoCI", 70, "waiting_on_ci", "waiting on CI")])
-        msgs = digest.build_daily_red_digest_messages(items, locale="en")
+        self.assertEqual(owner, [])
+        self.assertEqual(digest.build_daily_red_digest_messages(items), [])
+        msgs = digest.build_daily_red_digest_messages(items, locale="en", coordinator=True)
+        self.assertIn("for the coordinator, no action needed", msgs[0])
         self.assertEqual(len(msgs), 1)
         self.assertIn("waiting on CI", msgs[0])
         self.assertIn("Org/RepoCI#70", msgs[0])
@@ -249,8 +257,11 @@ class DigestTests(unittest.TestCase):
             return True
         self.assertEqual(digest.mark_ci_waiting_digested(items, patch_comment_fn=fake_patch), 1)
         self.assertIn(f'"ci_waiting_digest_head":"{sha_ci}"', patched[("Org/RepoCI", 701)])
-        items_second = digest.select_daily_red_digest_items(
+        items_second = []
+        digest.select_daily_red_digest_items(
             prs,
+            inspect_fn=lambda *_: ("waiting_on_ci", []),
+            coordinator_items=items_second,
             comments_fn=lambda r, n: comments_by_pr.get((r, n), []),
             coordinator_login="cgl-agent-coordinator",
             now=now_dt + dt.timedelta(days=1),

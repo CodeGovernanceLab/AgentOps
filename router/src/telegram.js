@@ -1,6 +1,7 @@
 // Telegram i18n formatting, signed callback tokens, and two-step owner approval handler.
 // Pure WebCrypto + fetch; zero external dependencies and no KV storage required.
 
+import { closedText, withStatus } from "./pr_state.js";
 import { handleBatchCallback } from "./batch.js";
 
 const API = "https://api.github.com";
@@ -35,29 +36,10 @@ const REASON_MAP = [
   [/Dependabot/i, { en: "Dependabot update requires owner decision", zh: "Dependabot 更新需要你决定" }],
 ];
 
-const ACTION_MAP = [
-  [/must merge manually/i, { en: "Add owner-approved and click Merge on GitHub", zh: "确认后在 GitHub 勾选 owner-approved 并点击合并" }],
-  [/Add `owner-approved`/i, { en: "Approve below (2-step) or add owner-approved on GitHub", zh: "点下方按钮（二步确认）或在 GitHub 勾选 owner-approved" }],
-  [/Review blockers/i, { en: "Inspect blockers on GitHub, hold, or close the PR", zh: "查看阻塞原因后决定暂缓、指导修复或直接关闭" }],
-];
-
 const COPY = {
   en: {
-    needOwner: "Action needed",
-    needOwnerYellow: "Escalated review",
     tierRedBadge: "🔴 [RED]",
     tierYellowBadge: "🟡 [YELLOW]",
-    reason: "Why",
-    brief: "Independent diff brief",
-    authorNote: "Author note",
-    sensitive: "Sensitive files",
-    scope: "Scope",
-    ci: "CI",
-    ai: "AI review",
-    head: "Head",
-    nextStep: "Next step",
-    fallbackReason: "Owner decision required",
-    fallbackAction: "Open link to review Autoland details",
     wfTitle: "Production runtime failure",
     wfRecoveryTitle: "Runtime recovered",
     wfLine: (name, ev, branch) => `Workflow: ${name} (event: ${ev}, branch: ${branch})`,
@@ -74,8 +56,8 @@ const COPY = {
     confirmApproveHeader: "⚠️ TWO-STEP CONFIRMATION · APPROVE & MERGE",
     confirmCloseHeader: "⚠️ TWO-STEP CONFIRMATION · CLOSE PR",
     confirmDeployWarn: "🚨 WARNING: Merging this PR may trigger a deployment or touch core governance.",
-    confirmApproveEffect: (ref, shortSha) => `Confirming will add \`owner-approved\` to ${ref} at head ${shortSha} so Autoland merges it. Valid for 5 minutes.`,
-    confirmCloseEffect: (ref, shortSha) => `Confirming will close ${ref} (head ${shortSha}) without merging. Valid for 5 minutes.`,
+    confirmApproveEffect: (ref, shortSha) => `Confirming will add \`owner-approved\` to ${ref} at head ${shortSha} for Autoland (valid for 5 minutes).`,
+    confirmCloseEffect: (ref, shortSha) => `Confirming will close ${ref} (head ${shortSha}) without merging (valid for 5 minutes).`,
     doneApproved: (ref, shortSha) => `✅ Approved ${ref} (${shortSha}). Added owner-approved; Autoland will merge automatically.`,
     doneHeld: (ref) => `⏸ Placed ${ref} on hold (do-not-merge/hold). Autoland will not merge it.`,
     doneClosed: (ref, shortSha) => `❌ Closed ${ref} (${shortSha}).`,
@@ -116,21 +98,8 @@ const COPY = {
     errDeployPerm: (status) => `GitHub API error (${status}). Ensure the org PAT has Deployments: Read and write + Actions: Read-only.`,
   },
   zh: {
-    needOwner: "需要你批",
-    needOwnerYellow: "复核升级",
     tierRedBadge: "🔴 [RED]",
     tierYellowBadge: "🟡 [YELLOW]",
-    reason: "触发红线",
-    brief: "独立 Diff 解读",
-    authorNote: "作者自述",
-    sensitive: "涉及敏感文件",
-    scope: "改动规模",
-    ci: "CI 检查",
-    ai: "独立 AI 审查",
-    head: "Head",
-    nextStep: "操作说明",
-    fallbackReason: "需要你决定",
-    fallbackAction: "打开链接查看 Autoland 说明",
     wfTitle: "生产运行告警",
     wfRecoveryTitle: "运行已恢复",
     wfLine: (name, ev, branch) => `Workflow: ${name}（触发: ${ev}，分支: ${branch}）`,
@@ -147,8 +116,8 @@ const COPY = {
     confirmApproveHeader: "⚠️ 二步确认 · 批准并合入 main",
     confirmCloseHeader: "⚠️ 二步确认 · 关闭 PR",
     confirmDeployWarn: "🚨 高风险提示：合并该 PR 可能触发生产部署或修改治理核心。",
-    confirmApproveEffect: (ref, shortSha) => `确认后将给 ${ref}（精确提交 ${shortSha}）打上 owner-approved，Autoland 随后自动合并。5 分钟内有效。`,
-    confirmCloseEffect: (ref, shortSha) => `确认后将直接关闭 ${ref}（提交 ${shortSha}），不会合入代码。5 分钟内有效。`,
+    confirmApproveEffect: (ref, shortSha) => `确认后将给 ${ref}（精确提交 ${shortSha}）打上 owner-approved，Autoland 随后自动合并（5 分钟内有效）。`,
+    confirmCloseEffect: (ref, shortSha) => `确认后将直接关闭 ${ref}（提交 ${shortSha}），不会合入代码（5 分钟内有效）。`,
     doneApproved: (ref, shortSha) => `✅ 已批准 ${ref}（${shortSha}），已打上 owner-approved，Autoland 将自动合并。`,
     doneHeld: (ref) => `⏸ 已暂缓 ${ref}（已加 do-not-merge/hold），Autoland 不会自动合并。`,
     doneClosed: (ref, shortSha) => `❌ 已关闭 ${ref}（${shortSha}）。`,
@@ -178,9 +147,9 @@ const COPY = {
     confirmDeployApproveHeader: "⚠️ 二步确认 · 批准生产环境部署",
     confirmDeployRejectHeader: "⚠️ 二步确认 · 拒绝本次部署",
     confirmDeployApproveEffect: (repo, envName, runId, shortSha) =>
-      `确认后将批准 ${repo} 的环境 \`${envName}\`（运行 #${runId}，提交 ${shortSha}）。5 分钟内有效。`,
+      `确认后将批准 ${repo} 的环境 \`${envName}\`（运行 #${runId}，提交 ${shortSha}）（5 分钟内有效）。`,
     confirmDeployRejectEffect: (repo, envName, runId, shortSha) =>
-      `确认后将拒绝 ${repo} 的环境 \`${envName}\`（运行 #${runId}，提交 ${shortSha}）。5 分钟内有效。`,
+      `确认后将拒绝 ${repo} 的环境 \`${envName}\`（运行 #${runId}，提交 ${shortSha}）（5 分钟内有效）。`,
     doneDeployApproved: (repo, envName, runId, shortSha) =>
       `✅ 已批准部署：${repo} 环境 \`${envName}\`（运行 #${runId}，${shortSha}）。`,
     doneDeployRejected: (repo, envName, runId, shortSha) =>
@@ -433,33 +402,51 @@ function extractAiDiffCaution(rawThirdPart, aiReviewField = "") {
   return "";
 }
 
-function formatBriefSections(brief, locale) {
-  const parts = String(brief || "").split(/[;；]+/).map(cleanBriefPart).filter(Boolean);
-  const headers = locale === "zh"
-    ? ["📌 干了什么", "⚠️ 最大风险", "💡 建议"]
-    : ["📌 What it does", "⚠️ Biggest risk", "💡 Recommendation"];
-  if (parts.length >= 2) {
-    return parts.slice(0, 3).map((p, i) => `${headers[i]}\n${clip(p, 140)}`);
-  }
-  return [`${headers[0]}\n${clip(cleanBriefPart(brief), 220)}`];
+function sentence(text) {
+  const first = cleanBriefPart(text).replace(/\s+/g, " ").split(/[。！？；;]|[.!?](?:\s|$)/, 1)[0];
+  return first.length > 140 ? first.slice(0, 139) + "…" : first;
 }
 
-function formatCheckupLine(ci, scope, locale, withPrefix = true) {
-  const bits = [];
-  if (ci) {
-    if (locale === "zh") {
-      const m = ci.match(/(\d+)\s*passed,\s*(\d+)\s*failed/i);
-      bits.push(m ? (Number(m[2]) > 0 ? `CI ${m[1]}过/${m[2]}挂` : `CI ${m[1]}过`) : /no CI/i.test(ci) ? "无 CI 记录" : `CI ${ci}`);
-    } else {
-      bits.push(`CI ${ci}`);
-    }
+function worstCase(reason, locale, deploy) {
+  const zh = locale === "zh";
+  if (deploy) return zh ? "合并可能直接触发生产部署" : "Merging could deploy this change to production";
+  if (/governance|owner paths|coordinator itself/i.test(reason)) {
+    return zh ? "错误的规则可能放行未经审批的改动" : "Incorrect rules could allow unreviewed changes to merge";
   }
-  if (scope) {
-    bits.push(locale === "zh" ? `改 ${scope.replace(/\s*file\(s\)/i, " 个文件")}` : scope);
+  if (/secrets|IAM|OIDC/i.test(reason)) {
+    return zh ? "错误的权限可能暴露密钥" : "Incorrect permissions could expose secrets";
   }
-  if (!bits.length) return "";
-  if (!withPrefix) return bits.join(" · ");
-  return `${locale === "zh" ? "📎 体检：" : "📎 Checks: "}${bits.join(" · ")}`;
+  if (/yellow|reviewer/i.test(reason)) {
+    return zh ? "审查未解决的问题可能随代码合入" : "Unresolved review findings could reach the default branch";
+  }
+  return pick(REASON_MAP, reason, locale, sentence(reason) || (zh ? "影响尚未确定" : "Impact is uncertain"));
+}
+
+export function decisionCard({ meta, tier, repo, pr, url, title, reason, brief, review, manual, canApprove, isPr, locale, interactive }) {
+  const zh = locale === "zh";
+  const badge = tier === "YELLOW" ? COPY[locale].tierYellowBadge : COPY[locale].tierRedBadge;
+  const parts = String(brief || "").split(/[;；]+/);
+  const summary = sentence(parts[0]) || sentence(title) || (zh ? "请查看代码差异" : "See the PR diff");
+  const caution = extractAiDiffCaution(parts[2], review);
+  const risk = sentence(caution || parts[1]) || worstCase(reason, locale, meta?.deploy);
+  const buttons = interactive && meta && isPr;
+  let next = zh ? "请在 GitHub 查看阻塞原因" : "Review blockers on GitHub";
+  if (manual) next = zh ? "请在 GitHub 手工合并" : "You must merge manually on GitHub";
+  else if (canApprove && buttons) next = zh ? "请核对差异后选择批准、暂缓或关闭" : "Review the diff and approve, hold or close";
+  else if (canApprove) next = zh ? "请核对后在 GitHub 添加 owner-approved" : "Review and add owner-approved on GitHub";
+  const ref = badge + " · " + repo + "#" + pr;
+  const lines = zh ? [
+    ref + " · 改了什么：" + summary + "。",
+    "最坏情况：" + risk + "。",
+    "请你决定：" + next + "。",
+  ] : [
+    ref + " · What changed: " + summary + ".",
+    "Worst case: " + risk + ".",
+    "Your action: " + next + ".",
+  ];
+  if (meta?.deploy) lines[1] += zh ? "（涉及部署）" : " (deployment)";
+  if (!buttons && url) lines[2] += " " + url;
+  return { text: lines.join("\n"), summary, risk, meta, tier, url, canApprove, isPr, locale };
 }
 
 export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGIN, localeRaw = "en", interactive = false) {
@@ -472,12 +459,10 @@ export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINAT
   const head = body.match(/^@\S+ needs a human: (.+?)\.?\s*$/m);
   if (!head) return null;
   const locale = resolveLocale(localeRaw);
-  const t = COPY[locale];
   const reason = head[1];
-  const mappedReason = pick(REASON_MAP, reason, locale, t.fallbackReason);
+  if (/^(no progress|waiting on CI)\b/i.test(reason)) return null;
   const action = cardField(body, "Action / rollback");
   const repo = p.repository.full_name;
-  const shortRepo = repo.split("/").pop() || repo;
   const meta = parseDecisionMeta(body);
   const rawTierField = cardField(body, "Notification tier");
   const tier = rawTierField ? normalizeTier(rawTierField.split(/\s+/)[0]) : (meta?.tier ? normalizeTier(meta.tier) : "RED");
@@ -493,76 +478,12 @@ export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINAT
   const canApprove = /Add `owner-approved`/i.test(action);
   const indepBrief = cardField(body, "Independent diff brief");
   const authorNote = cardField(body, "Author note") || cardField(body, "Decision summary");
-  const aiReviewField = cardField(body, "AI review");
-  const scopeField = cardField(body, "Diff scope");
-  const tierBadge = tier === "YELLOW" ? t.tierYellowBadge : t.tierRedBadge;
-  const titleText = tier === "YELLOW" ? t.needOwnerYellow : t.needOwner;
-
-  if (locale === "zh") {
-    const rawParts = indepBrief ? String(indepBrief).split(/[;；]+/).map((s) => s.trim()).filter(Boolean) : [];
-    const whatLine = rawParts[0]
-      ? cleanBriefPart(rawParts[0])
-      : (authorNote ? cleanBriefPart(authorNote) : clip(issue.title || "-", 120));
-    let riskLine = rawParts[1]
-      ? cleanBriefPart(rawParts[1])
-      : (mappedReason === t.fallbackReason ? clip(reason, 120) : mappedReason);
-    if (!/(?:回滚|revert)/i.test(riskLine)) {
-      riskLine = `${riskLine.replace(/[。.!！]+$/, "")}（可一键回滚）`;
-    }
-    const ciScopeLine = formatCheckupLine(ciChecksField, scopeField, "zh", false) || "CI 已通过";
-    const cautionLine = extractAiDiffCaution(rawParts[2], aiReviewField);
-    const lines = [
-      `${tierBadge} ${titleText} · ${repo}#${issue.number}`,
-      `改了什么：${clip(whatLine, 120)}`,
-      `风险：${clip(riskLine, 120)}`,
-      ciScopeLine,
-    ];
-    if (cautionLine) {
-      lines.push(`⚠️ AI提醒：${clip(cautionLine, 120)}`);
-    }
-    if (issue.html_url) {
-      lines.push(`🔗 ${issue.html_url}`);
-    }
-    return {
-      text: lines.join("\n"),
-      meta: meta || null,
-      tier,
-      url: issue.html_url || "",
-      canApprove,
-      isPr: Boolean(issue.pull_request),
-      locale,
-    };
-  }
-
-  const checkup = formatCheckupLine(ciChecksField, scopeField, locale);
-  const blocks = [
-    [
-      `${tierBadge} ${titleText} · ${shortRepo} #${issue.number}`,
-      `${locale === "zh" ? "原因：" : "Why: "}${mappedReason}${mappedReason === t.fallbackReason ? ` (${clip(reason, 120)})` : ""}`,
-    ].join("\n"),
-  ];
-  if (indepBrief) {
-    blocks.push(...formatBriefSections(indepBrief, locale));
-  } else {
-    const summary = authorNote ? cleanBriefPart(authorNote) : clip(issue.title || "-", 120);
-    blocks.push(`${locale === "zh" ? "📌 干了什么" : "📌 Summary"}\n${clip(summary, 180)}`);
-  }
-  const footer = [];
-  if (checkup) footer.push(checkup);
-  if (!interactive || !canApprove || !meta) {
-    footer.push(`${locale === "zh" ? "👉 操作：" : "👉 Next: "}${pick(ACTION_MAP, action, locale, t.fallbackAction)}`);
-  }
-  if (issue.html_url) footer.push(`🔗 ${issue.html_url}`);
-  if (footer.length) blocks.push(footer.join("\n"));
-  return {
-    text: blocks.join("\n\n"),
-    meta: meta || null,
-    tier,
-    url: issue.html_url || "",
-    canApprove,
-    isPr: Boolean(issue.pull_request),
-    locale,
-  };
+  if (meta && (meta.repo !== repo || meta.pr !== issue.number)) return null;
+  return decisionCard({
+    meta, tier, repo, pr: issue.number, url: issue.html_url || "", title: authorNote || issue.title,
+    reason, brief: indepBrief, review: cardField(body, "AI review"), manual: /must merge manually/i.test(action),
+    canApprove, isPr: Boolean(issue.pull_request), locale, interactive,
+  });
 }
 
 export async function buildInitialKeyboard(payload, secret, nowSec = Math.floor(Date.now() / 1000)) {
@@ -614,17 +535,16 @@ function parseMessageTarget(text) {
   const raw = String(text || "");
   const urlPr = raw.match(/https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)/);
   const ref = raw.match(/·\s*([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)/);
-  const repo = urlPr ? urlPr[1] : ref?.[1];
-  const pr = urlPr ? Number(urlPr[2]) : ref ? Number(ref[2]) : 0;
+  const repo = ref?.[1] || urlPr?.[1];
+  const pr = Number(ref?.[2] || urlPr?.[2]);
   if (!repo || !pr) return null;
   const head = raw.match(/^Head:\s*([0-9a-f]{40})$/m);
-  const urlMatch = raw.match(/https:\/\/github\.com\/[^\s]+/);
   const deploy = /deploy|部署|治理核心|coordinator/i.test(raw);
   return {
     repo,
     pr,
     headSha: head ? head[1] : "",
-    url: urlMatch ? urlMatch[0] : `https://github.com/${repo}/pull/${pr}`,
+    url: `https://github.com/${repo}/pull/${pr}`,
     deploy,
     canApprove: !/must merge manually|手工合并|多轮修复没有进展|no progress|阻塞原因|Review blockers/i.test(raw),
   };
@@ -632,7 +552,7 @@ function parseMessageTarget(text) {
 
 function stripConfirmBanner(text) {
   const raw = String(text || "");
-  const m = raw.match(/\n\n⚠️ (?:请二次确认|二步确认|TWO-STEP CONFIRMATION|Confirm )/);
+  const m = raw.match(/(?:\n\n| · )⚠️ (?:请二次确认|二步确认|TWO-STEP CONFIRMATION|Confirm )/);
   return m ? raw.slice(0, m.index) : raw;
 }
 
@@ -970,6 +890,39 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
   const shortSha = headRef.slice(0, 7);
   const ref = `${repo}#${pr}`;
 
+  // Even the first tap can arrive after a merge or close.
+  const pat = resolveOwnerPat(env, repo);
+  if (!pat) {
+    const ownerKey = String(repo || "").split("/")[0].replace(/[^A-Za-z0-9]/g, "_").toUpperCase();
+    console.error(`telegram approve missing PAT for org=${ownerKey || "UNKNOWN"}`);
+    await answer(`${t.errNoPat} (OWNER_APPROVAL_PAT_${ownerKey || "ORG"})`, true);
+    return new Response("ok\n", { status: 200 });
+  }
+
+  const live = await ghPat(fetchImpl, "GET", `/repos/${repo}/pulls/${pr}`, pat, undefined, "pr_get");
+  if (!live.ok || !live.data) {
+    await answer(`GitHub API error (${live.status})`, true);
+    return new Response("ok\n", { status: 200 });
+  }
+  const closed = closedText(live.data);
+  if (closed) {
+    await answer(closed, true);
+    await edit(withStatus(baseText, closed), { inline_keyboard: [] }).catch(() => {});
+    return new Response("ok\n", { status: 200 });
+  }
+  if (live.data.state !== "open") {
+    await answer(t.errNotOpen(live.data.state), true);
+    return new Response("ok\n", { status: 200 });
+  }
+  const liveHead = String(live.data.head?.sha || "").toLowerCase();
+  const matchesHead = headRef.length === 40 ? liveHead === headRef.toLowerCase() : liveHead.startsWith(headRef.toLowerCase());
+  if (!matchesHead) {
+    const errText = t.errHeadChanged(liveHead.slice(0, 7) || "unknown");
+    await edit(withStatus(baseText, errText), { inline_keyboard: [] });
+    await answer(errText, true);
+    return new Response("ok\n", { status: 200 });
+  }
+
   // Step 1 -> Step 2 confirmation view (原地刷新，5 分钟过期，强绑定 head_sha).
   if (verified.op === "a" || verified.op === "c") {
     const isApprove = verified.op === "a";
@@ -977,7 +930,6 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
     const confirmOp = isApprove ? "A" : "C";
     const confirmLines = [
       baseText,
-      "",
       isApprove ? t.confirmApproveHeader : t.confirmCloseHeader,
       ...(isApprove && deploy ? [t.confirmDeployWarn] : []),
       isApprove ? t.confirmApproveEffect(ref, shortSha) : t.confirmCloseEffect(ref, shortSha),
@@ -994,7 +946,7 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
         ...(url ? [[{ text: t.btnDiff, url: `${url}/files` }]] : []),
       ],
     };
-    await edit(confirmLines.join("\n"), kb);
+    await edit(confirmLines.join(" · "), kb);
     await answer(t.toastStep2);
     return new Response("ok\n", { status: 200 });
   }
@@ -1011,41 +963,13 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
     return new Response("ok\n", { status: 200 });
   }
 
-  // Execute action (h = immediate hold; A = confirmed approve; C = confirmed close).
-  const pat = resolveOwnerPat(env, repo);
-  if (!pat) {
-    const ownerKey = String(repo || "").split("/")[0].replace(/[^A-Za-z0-9]/g, "_").toUpperCase();
-    console.error(`telegram approve missing PAT for org=${ownerKey || "UNKNOWN"}`);
-    await answer(`${t.errNoPat} (OWNER_APPROVAL_PAT_${ownerKey || "ORG"})`, true);
-    return new Response("ok\n", { status: 200 });
-  }
-
-  const live = await ghPat(fetchImpl, "GET", `/repos/${repo}/pulls/${pr}`, pat, undefined, "pr_get");
-  if (!live.ok || !live.data) {
-    await answer(`GitHub API error (${live.status})`, true);
-    return new Response("ok\n", { status: 200 });
-  }
-  if (live.data.state !== "open") {
-    await edit(`${baseText}\n\n${t.errNotOpen(live.data.state)}`, { inline_keyboard: [] });
-    await answer(t.errNotOpen(live.data.state), true);
-    return new Response("ok\n", { status: 200 });
-  }
-  const liveHead = String(live.data.head?.sha || "").toLowerCase();
-  const matchesHead = headRef.length === 40 ? liveHead === headRef.toLowerCase() : liveHead.startsWith(headRef.toLowerCase());
-  if (!matchesHead) {
-    const errText = t.errHeadChanged(liveHead.slice(0, 7) || "unknown");
-    await edit(`${baseText}\n\n⚠️ ${errText}`, { inline_keyboard: [] });
-    await answer(errText, true);
-    return new Response("ok\n", { status: 200 });
-  }
-
   if (verified.op === "h") {
     const res = await ghPat(fetchImpl, "POST", `/repos/${repo}/issues/${pr}/labels`, pat, { labels: ["do-not-merge/hold"] }, "pr_add_hold_label");
     if (!res.ok) {
       await answer(`GitHub API error (${res.status})`, true);
       return new Response("ok\n", { status: 200 });
     }
-    await edit(`${baseText}\n\n${t.doneHeld(ref)}`, { inline_keyboard: [] });
+    await edit(withStatus(baseText, t.doneHeld(ref)), { inline_keyboard: [] });
     await answer(t.toastDone);
     return new Response("ok\n", { status: 200 });
   }
@@ -1057,7 +981,7 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
       await answer(`GitHub API error (${addRes.status})`, true);
       return new Response("ok\n", { status: 200 });
     }
-    await edit(`${baseText}\n\n${t.doneApproved(ref, shortSha)}`, { inline_keyboard: [] });
+    await edit(withStatus(baseText, t.doneApproved(ref, shortSha)), { inline_keyboard: [] });
     await answer(t.toastDone);
     return new Response("ok\n", { status: 200 });
   }
@@ -1068,7 +992,7 @@ export async function handleTelegramWebhook(request, env, fetchImpl = fetch, now
       await answer(`GitHub API error (${closeRes.status})`, true);
       return new Response("ok\n", { status: 200 });
     }
-    await edit(`${baseText}\n\n${t.doneClosed(ref, shortSha)}`, { inline_keyboard: [] });
+    await edit(withStatus(baseText, t.doneClosed(ref, shortSha)), { inline_keyboard: [] });
     await answer(t.toastDone);
     return new Response("ok\n", { status: 200 });
   }

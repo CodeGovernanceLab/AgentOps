@@ -47,7 +47,7 @@ opened ──> checks + review ──> green ───────────�
 - `agent:needs-fix`: the Coordinator comments what blocks (check names, log
   excerpt, blocking findings) and labels the PR. The author agent fixes on the
   same branch with new commits.
-- `needs-human`: the PR is assigned to the owner and Autoland posts an Owner
+- `needs-human` sends stalled fixes to the Coordinator daily digest. For Owner decisions, Autoland assigns the PR to the Owner and posts a
   Decision Card comment tagged `[RED]` or `[YELLOW]`. `agentops-router` forwards
   that comment as a Telegram decision card (and also alerts Telegram on critical
   non-PR workflow failures and watchdog alarms). `GREEN` PRs never send a card
@@ -168,8 +168,12 @@ body, one `agentops-workflow: <file>.yml` line each. The same allowlists apply.
 The router dispatches `issues` webhook events immediately (with the hourly
 reconcile pass as fallback) for open Builder-authored ops issues. Autoland
 removes each label, acts once, comments the result, and closes the issue when
-every action succeeded. Disabling a workflow via `ops_toggle` (`agentops:disable`)
-also sends an Owner Telegram alert so reducing monitoring cannot happen silently.
+every action succeeded. For Builder requests, include a note such as
+`Note: per Owner decision` in the issue body. Successful toggles with a note
+share one informational Telegram message per ten-minute window. Other ops
+disables alert immediately. The daily job checks workflows still disabled by
+GitHub inactivity or manually disabled without a matching Coordinator ops
+receipt in the previous reporting day ending at 01:00 UTC.
 In Broker mode, development hosts request ops issues through the server-side
 `relay-ops` channel (`agentops-builder ops run|enable|disable`) without holding
 `issues: write` locally. A failed action is not retried; the agent asks again.
@@ -250,7 +254,7 @@ on the card.
 
 | Agents handle | Owner handles |
 | --- | --- |
-| failing tests, lint, types, formatting (GREEN) | stuck PRs (no progress) |
+| failing tests, lint, types, formatting (GREEN) and stalled fixes | Owner approval when required checks pass |
 | infrastructure flakes (rerun) | all RED PRs (money/trading, deploys, secrets/IAM, rule loosening, uncertain) |
 | conflicts, branch behind base | YELLOW escalations (reviewer HIGH finding, cross-vendor disagreement, or missing 2nd vendor) |
 | ordinary code, docs, patch/minor dependency updates (GREEN) | Coordinator repository changes, `merge_deploys`, `owner_paths` |
