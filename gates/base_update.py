@@ -33,10 +33,11 @@ def _review_pending(pol, statuses, found, approved):
             and (approved or not outdated))
 
 
-def update_behind_branch(coord, gh, repo, n, pr, labels, cid, st, pol, runs, statuses, found, *,
-                         approved, needs_human):
-    """Update a behind-base PR once per head; carry owner approval only for a same-diff update."""
-    sha = pr["head"]["sha"]
+_GO = object()
+
+
+def _gatekeep(coord, gh, repo, n, labels, cid, st, pol, statuses, found, approved, needs_human, sha):
+    """Return _GO to continue; any other value (including None) is the caller's result."""
     if not approved and needs_human:
         return coord.say(repo, n, "needs human (behind base; skipped automatic branch update)")
     if found:
@@ -47,32 +48,58 @@ def update_behind_branch(coord, gh, repo, n, pr, labels, cid, st, pol, runs, sta
         if st["update_branch_status"] >= 300:
             return coord.say(repo, n, "needs human (automatic branch update refused)")
         return "wait"
+    return _GO
 
+
+def _can_carry(coord, gh, repo, n, pr, labels, st, pol, statuses, sha):
+    if (st.get("owner_approved_carry") or {}).get("approved_sha") == sha:
+        return False
+    return (coord.can_carry_owner_approval(repo, pol, statuses)
+            and coord.is_owner_approved(gh, repo, n, sha, labels, statuses, st=st, pr=pr))
+
+
+def _record_update(coord, gh, repo, n, cid, st, pr, sha, patch_id):
+    if not patch_id:
+        coord.save_state(gh, repo, n, cid, st, f"updated branch `{sha[:7]}` with base")
+        return coord.say(repo, n, "updated branch with base")
+    st["owner_approved_carry"] = {
+        "approved_sha": sha, "base_ref": pr["base"]["ref"], "base_sha": pr["base"].get("sha") or "",
+        "patch_id": patch_id,
+    }
+    coord.save_state(gh, repo, n, cid, st,
+                     f"updated owner-approved branch `{sha[:7]}` with base (clean-merge carry-forward)")
+    return coord.say(repo, n, "updated owner-approved branch with base")
+
+
+def update_behind_branch(coord, gh, repo, n, pr, labels, cid, st, pol, runs, statuses, found, *,
+                         approved, needs_human):
+    """Update a behind-base PR once per head; carry owner approval only for a same-diff update."""
+    sha = pr["head"]["sha"]
+    gate = _gatekeep(coord, gh, repo, n, labels, cid, st, pol, statuses, found, approved, needs_human, sha)
+    if gate is not _GO:
+        return gate
     ctx = {"pr": pr, "runs": runs, "statuses": statuses, "found": found}
-    if approved and (
-        (st.get("owner_approved_carry") or {}).get("approved_sha") == sha
-        or not coord.can_carry_owner_approval(repo, pol, statuses)
-        or not coord.is_owner_approved(gh, repo, n, sha, labels, statuses, st=st, pr=pr)
-    ):
+    if approved and not _can_carry(coord, gh, repo, n, pr, labels, st, pol, statuses, sha):
         return coord.escalate(gh, repo, n, labels, cid, st, MANUAL, context=ctx)
     if coord._pr_touches_funds_path(gh, repo, n, pol, expected_count=pr.get("changed_files")):
         return coord._skip_funds_update_branch(gh, repo, n, pr, cid, st, sha)
-    base_sha = pr["base"].get("sha") or ""
-    patch_id = coord.pr_patch_id(gh, repo, base_sha, sha) if approved else ""
+    patch_id = coord.pr_patch_id(gh, repo, pr["base"].get("sha") or "", sha) if approved else ""
     if approved and not patch_id:
         return coord.escalate(gh, repo, n, labels, cid, st, MANUAL, context=ctx)
-
     status, _ = coord.act(gh, "PUT", f"/repos/{repo}/pulls/{n}/update-branch", {"expected_head_sha": sha})
     st["update_branch_head"], st["update_branch_status"] = sha, status
     if status >= 300:
         reason = f"branch is behind base and GitHub refused update-branch ({status}); update branch manually"
         return coord.escalate(gh, repo, n, labels, cid, st, reason, context=ctx)
-    if not approved:
-        coord.save_state(gh, repo, n, cid, st, f"updated branch `{sha[:7]}` with base")
-        return coord.say(repo, n, "updated branch with base")
-    st["owner_approved_carry"] = {
-        "approved_sha": sha, "base_ref": pr["base"]["ref"], "base_sha": base_sha, "patch_id": patch_id,
-    }
-    coord.save_state(gh, repo, n, cid, st,
-                     f"updated owner-approved branch `{sha[:7]}` with base (clean-merge carry-forward)")
-    return coord.say(repo, n, "updated owner-approved branch with base")
+    return _record_update(coord, gh, repo, n, cid, st, pr, sha, patch_id)
+
+
+def gate_base_update(coord, gh, repo, n, pr, labels, cid, st, pol, reasons, context, dependabot_login):
+    """Private-gate route: update instead of needs-fix when the gate only reports an old base."""
+    ctx = context or {}
+    statuses = ctx.get("statuses") or {}
+    bot = (pr.get("user") or {}).get("login") == dependabot_login
+    if not only_base_outdated(pr, pol, statuses, reasons, dependabot=bot):
+        return None
+    return coord._update_behind_branch(gh, repo, n, pr, labels, cid, st, pol, ctx.get("runs") or [],
+                                       statuses, ctx.get("found"))

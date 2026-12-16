@@ -120,7 +120,7 @@ from gates.cross_vendor_review import (
     resolve_yellow_vendor_b_candidates,
     run_api_reviewer,
 )
-from gates.base_update import only_base_outdated, update_behind_branch
+from gates.base_update import gate_base_update, only_base_outdated, update_behind_branch
 from gates.dependabot_guard import find_dependabot_rebase_rejection
 from gates.notification_tier import (
     CODEOWNERS_PATH_RE,
@@ -2934,15 +2934,9 @@ class Coordinator:
             except ValueError:
                 return self.waiting(gh, repo, n, labels, cid, st, pol, "merge gate output unreadable")
             reasons = verdict.get("reasons") or []
-            ctx = context or {}
-            statuses = ctx.get("statuses") or {}
-            if only_base_outdated(pr, pol, statuses, reasons,
-                                  dependabot=(pr.get("user") or {}).get("login") == DEPENDABOT):
-                result = self._update_behind_branch(
-                    gh, repo, n, pr, labels, cid, st, pol, ctx.get("runs") or [], statuses, ctx.get("found"),
-                )
-                if result is not None:
-                    return result
+            result = gate_base_update(self, gh, repo, n, pr, labels, cid, st, pol, reasons, context, DEPENDABOT)
+            if result is not None:
+                return result
             if verdict.get("verdict") == "pass":
                 if self.dry:
                     return self.say(repo, n, "would merge through gate")
