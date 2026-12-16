@@ -120,6 +120,7 @@ from gates.cross_vendor_review import (
     resolve_yellow_vendor_b_candidates,
     run_api_reviewer,
 )
+from gates.base_update import only_base_outdated, update_behind_branch
 from gates.dependabot_guard import find_dependabot_rebase_rejection
 from gates.notification_tier import (
     CODEOWNERS_PATH_RE,
@@ -211,28 +212,6 @@ def is_bot(user: dict, slug: str) -> bool:
 
 def dump_state(st: dict) -> str:
     return json.dumps(st, sort_keys=True).replace("-->", "--\\u003e")
-
-
-def only_base_outdated(pr, pol, statuses, reasons=()):
-    """Check trusted governance statuses and the private gate's dry-run reasons."""
-    if pr.get("mergeable_state") != "blocked" or pr.get("mergeable") is False:
-        return False
-    if (pr.get("user") or {}).get("login") == DEPENDABOT:
-        return False
-    outdated = False
-    for name, status in statuses.items():
-        if status.get("state") not in ("failure", "error"):
-            continue
-        if name not in ("ai-review", "risk-gate") or "base-outdated" not in (status.get("description") or ""):
-            return False
-        outdated = True
-    for reason in reasons:
-        if pol["ai_review"] == "advisory" and re.match(r"^(?:advisory: )?No AI review receipt\b", reason, re.I):
-            continue
-        if reason != "Base branch advanced since this head was built; update the branch first":
-            return False
-        outdated = True
-    return outdated
 
 
 def pr_owner_agent(body: str) -> str:
@@ -1465,7 +1444,8 @@ class Coordinator:
             # Otherwise a major/grouped/modified update is ordinary work: AI review and green checks.
 
         # Private repositories must also check the gate's reasons before updating.
-        if not pol["_private_gate"] and not blockers and only_base_outdated(pr, pol, statuses):
+        if (not pol["_private_gate"] and not blockers
+                and only_base_outdated(pr, pol, statuses, dependabot=dependabot)):
             ms = "behind"
 
         found = None
@@ -1528,58 +1508,8 @@ class Coordinator:
         )
 
     def _update_behind_branch(self, gh, repo, n, pr, labels, cid, st, pol, runs, statuses, found):
-        sha = pr["head"]["sha"]
-        approved = OWNER_OK in labels
-        if not approved and NEEDS_HUMAN in labels:
-            return self.say(repo, n, "needs human (behind base; skipped automatic branch update)")
-        if found:
-            return None  # Let the caller handle blocking review findings.
-        ai = statuses.get("ai-review") or {}
-        outdated = ai.get("state") == "failure" and "base-outdated" in (ai.get("description") or "")
-        if (pol["ai_review"] != "advisory" and found is None and pol.get("require_review", True)
-                and (approved or not outdated)):
-            return self.waiting(gh, repo, n, labels, cid, st, pol, "AI review evidence for this head")
-
-        if st.get("update_branch_head") == sha:
-            if st["update_branch_status"] >= 300:
-                return self.say(repo, n, "needs human (automatic branch update refused)")
-            return "wait"
-
-        ctx = {"pr": pr, "runs": runs, "statuses": statuses, "found": found}
-        manual = "branch is behind base while owner-approved; update branch manually to avoid silently invalidating approval"
-        if approved and (
-            (st.get("owner_approved_carry") or {}).get("approved_sha") == sha
-            or not self.can_carry_owner_approval(repo, pol, statuses)
-            or not self.is_owner_approved(gh, repo, n, sha, labels, statuses, st=st, pr=pr)
-        ):
-            return self.escalate(gh, repo, n, labels, cid, st, manual, context=ctx)
-        if self._pr_touches_funds_path(gh, repo, n, pol, expected_count=pr.get("changed_files")):
-            return self._skip_funds_update_branch(gh, repo, n, pr, cid, st, sha)
-        if approved:
-            base_sha = pr["base"].get("sha") or ""
-            patch_id = self.pr_patch_id(gh, repo, base_sha, sha)
-            if not patch_id:
-                return self.escalate(gh, repo, n, labels, cid, st, manual, context=ctx)
-
-        status, _ = self.act(gh, "PUT", f"/repos/{repo}/pulls/{n}/update-branch", {"expected_head_sha": sha})
-        st["update_branch_head"], st["update_branch_status"] = sha, status
-        if status >= 300:
-            return self.escalate(
-                gh, repo, n, labels, cid, st,
-                f"branch is behind base and GitHub refused update-branch ({status}); update branch manually",
-                context=ctx,
-            )
-        if approved:
-            st["owner_approved_carry"] = {
-                "approved_sha": sha, "base_ref": pr["base"]["ref"], "base_sha": base_sha, "patch_id": patch_id,
-            }
-            self.save_state(
-                gh, repo, n, cid, st,
-                f"updated owner-approved branch `{sha[:7]}` with base (clean-merge carry-forward)",
-            )
-            return self.say(repo, n, "updated owner-approved branch with base")
-        self.save_state(gh, repo, n, cid, st, f"updated branch `{sha[:7]}` with base")
-        return self.say(repo, n, "updated branch with base")
+        return update_behind_branch(self, gh, repo, n, pr, labels, cid, st, pol, runs, statuses, found,
+                                    approved=OWNER_OK in labels, needs_human=NEEDS_HUMAN in labels)
 
     def agent_run(self, gh, repo, n, pr, labels, pol, label):
         """Run a verification workflow an agent asked for, only if the repository allows it."""
@@ -3006,7 +2936,8 @@ class Coordinator:
             reasons = verdict.get("reasons") or []
             ctx = context or {}
             statuses = ctx.get("statuses") or {}
-            if only_base_outdated(pr, pol, statuses, reasons):
+            if only_base_outdated(pr, pol, statuses, reasons,
+                                  dependabot=(pr.get("user") or {}).get("login") == DEPENDABOT):
                 result = self._update_behind_branch(
                     gh, repo, n, pr, labels, cid, st, pol, ctx.get("runs") or [], statuses, ctx.get("found"),
                 )

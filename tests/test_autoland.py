@@ -8,7 +8,6 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 loader = importlib.machinery.SourceFileLoader("autoland", str(ROOT / "bin/agentops-autoland"))
@@ -128,127 +127,6 @@ def carry_diff(index="1111111..2222222", start=10, context="def run():", body=("
         " keep",
         "",
     ])
-
-
-class BaseUpdateTests(unittest.TestCase):
-    update = ("PUT", f"/repos/{REPO}/pulls/1/update-branch", {"expected_head_sha": SHA})
-    bot = {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}
-    outdated = "Base branch advanced since this head was built; update the branch first"
-
-    def test_save_state_compares_the_whole_body_and_keeps_cache_current(self):
-        coord, fake, _ = run(routes(pr(draft=True)))
-        state = {"ai_summary": "ok"}
-        coord.save_state(fake, REPO, 1, None, state, "waiting")
-        method, path, posted = fake.writes.pop()
-        self.assertEqual((method, path), ("POST", f"/repos/{REPO}/issues/1/comments"))
-        cid, loaded = coord.state(fake, REPO, 1, comments=[dict(posted, id=42, user=self.bot)])
-        coord.save_state(fake, REPO, 1, cid, loaded, "waiting")
-        self.assertEqual(fake.writes, [])
-        coord.save_state(fake, REPO, 1, cid, loaded, "changed")
-        coord.save_state(fake, REPO, 1, cid, loaded, "changed")
-        self.assertEqual(fake.writes, [
-            ("PATCH", f"/repos/{REPO}/issues/comments/42", {"body": posted["body"].replace("waiting", "changed")})
-        ])
-
-    def gate_run(self, *, owner=False, comments=(), extra=None, reasons=(), statuses=(), runs=(ok_run,)):
-        base = "d" * 40
-        pull = pr(base={"ref": "main", "sha": base}, labels=[{"name": "owner-approved"}] if owner else [])
-        data = {
-            f"/repos/{REPO}/issues/1/timeline": [
-                {"event": "committed", "sha": SHA},
-                {"event": "labeled", "label": {"name": "owner-approved"}, "actor": {"login": "boss"}},
-            ],
-            f"/repos/{REPO}/compare/{base}...{SHA}": carry_diff(),
-            **(extra or {}),
-        }
-        policy = {"autoland": {"ai_review_wait_minutes": 0}}
-        r = routes(pull, runs, statuses, comments, policy, private=True, extra=data)
-        verdict = {"verdict": "block", "reasons": [self.outdated, "No AI review receipt (advisory)", *reasons]}
-        script = f"print({json.dumps(verdict)!r})".encode()
-        with patch.object(al, "load_private_gate", return_value=(script, "")):
-            return run(r)[1:]
-
-    def state_comment(self, fake):
-        bodies = [b["body"] for m, _, b in fake.writes
-                  if m == "POST" and b.get("body", "").startswith(al.STATE_MARK)]
-        self.assertEqual(len(bodies), 1)
-        return {"id": 42, "user": self.bot, "body": bodies[0]}
-
-    def test_gate_base_only_updates_once_per_head_with_advisory_note(self):
-        for owner in (False, True):
-            with self.subTest(owner=owner):
-                fake, result = self.gate_run(owner=owner)
-                self.assertIn("updated", result)
-                self.assertEqual(fake.writes.count(self.update), 1)
-                comment = self.state_comment(fake)
-                if owner:
-                    self.assertIn("owner_approved_carry", comment["body"])
-                    self.assertIn(al.normalized_patch_id(carry_diff()), comment["body"])
-                again, _ = self.gate_run(owner=owner, comments=[comment])
-                self.assertEqual(again.writes, [])
-
-    def test_gate_update_refused_escalates_once_without_carry(self):
-        for owner in (False, True):
-            with self.subTest(owner=owner):
-                fake, result = self.gate_run(owner=owner, extra={("status", *self.update[:2]): 422})
-                self.assertIn("needs human", result)
-                self.assertEqual(fake.writes.count(self.update), 1)
-                comment = self.state_comment(fake)
-                self.assertIn("422", comment["body"])
-                self.assertIn('"escalated_can_approve": false', comment["body"])
-                cards = [b["body"] for _, _, b in fake.writes if b and "Owner Decision Card" in b.get("body", "")]
-                self.assertEqual(len(cards), 1)
-                self.assertIn("Update the branch manually", cards[0])
-                self.assertNotIn("owner_approved_carry", comment["body"])
-                again, result = self.gate_run(owner=owner, comments=[comment])
-                self.assertIn("needs human", result)
-                self.assertNotIn(self.update, again.writes)
-                self.assertFalse(any(b and "body" in b for _, _, b in again.writes))
-
-    def test_behind_and_blocked_share_attempt_until_head_changes(self):
-        fake, _ = self.gate_run()
-        comment = self.state_comment(fake)
-        pull = pr(mergeable_state="behind")
-        _, again, result = run(routes(pull, [ok_run], comments=[receipt(), comment]))
-        self.assertEqual(result, "wait")
-        self.assertNotIn(self.update, again.writes)
-        new_sha = "c" * 40
-        pull["head"]["sha"] = new_sha
-        _, changed, _ = run(routes(
-            pull, comments=[comment], policy={"autoland": {"ai_review_wait_minutes": 0}},
-            extra={f"/repos/{REPO}/commits/{new_sha}/check-runs": {"check_runs": [ok_run]}},
-        ))
-        self.assertIn(("PUT", self.update[1], {"expected_head_sha": new_sha}), changed.writes)
-
-    def test_gate_outdated_does_not_override_other_blockers_or_funds(self):
-        outdated = dict(risk_ok, state="failure", description="R1: base-outdated")
-        for kwargs in ({"runs": [bad_run]}, {"reasons": ["tests failed"], "statuses": [outdated]},
-                       {"statuses": [dict(ai_ok, state="failure", description="review failed")]}):
-            with self.subTest(kwargs=kwargs):
-                fake, result = self.gate_run(**kwargs)
-                self.assertIn("needs fix", result)
-                self.assertNotIn(self.update, fake.writes)
-        funds = {"filename": "src/interactive_brokers_platform/application/rebalance.py", "status": "modified"}
-        fake, result = self.gate_run(owner=True, extra={f"/repos/{REPO}/pulls/1/files": [funds]})
-        self.assertIn("skipped automatic branch update", result)
-        self.assertNotIn(self.update, fake.writes)
-
-    def test_blocked_statuses_require_only_base_failures(self):
-        ai = dict(ai_ok, state="failure", description="base-outdated: re-evaluate")
-        risk = dict(risk_ok, state="failure", description="R1: base-outdated")
-        for signals in ([ai], [risk], [ai, risk]):
-            _, fake, result = run(routes(pr(), [ok_run], signals))
-            self.assertIn("updated", result)
-            self.assertIn(self.update, fake.writes)
-        for pull, runs, statuses in (
-            (pr(), [bad_run], [risk]),
-            (pr(), [ok_run], [risk, dict(ai, context="pr-template")]),
-            (pr(), [ok_run], [ai, dict(risk, description="needs owner-approved")]),
-            (pr(mergeable_state="dirty"), [ok_run], [ai]),
-            (pr(labels=[{"name": "needs-human"}]), [ok_run], [risk]),
-        ):
-            _, fake, _ = run(routes(pull, runs, statuses))
-            self.assertNotIn(self.update, fake.writes)
 
 
 class AutolandTests(unittest.TestCase):
