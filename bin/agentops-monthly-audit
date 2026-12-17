@@ -226,10 +226,18 @@ def resolve_audit_endpoints(
     endpoints: list[dict] = []
     seen_vendors: set[str] = set()
 
-    def _add(slot: str, api_url: str, api_key: str, model: str, *, allow_host_fallback: bool = False) -> None:
+    def _add(
+        slot: str,
+        api_url: str,
+        api_key: str,
+        model: str,
+        *,
+        allow_host_fallback: bool = False,
+        explicit_vendor: str = "",
+    ) -> None:
         if not api_url or not api_key or not model:
             return
-        vendor = vendor_from_model_id(model)
+        vendor = vendor_from_model_id(model) or explicit_vendor.strip().lower()
         if not vendor and allow_host_fallback:
             vendor = resolve_vendor(model=model, api_url=api_url)
         if not vendor or vendor in seen_vendors:
@@ -242,6 +250,14 @@ def resolve_audit_endpoints(
             "api_key": api_key,
             "model": model,
         })
+
+    # 0. Central AI gateway (short-lived OIDC token; preferred over any direct static keys)
+    gw_url = str(env.get("AI_GATEWAY_URL") or "").strip().rstrip("/")
+    gw_token = str(env.get("AI_GATEWAY_TOKEN") or "").strip()
+    if gw_url and gw_token:
+        gw_endpoint = f"{gw_url}/v1/chat/completions"
+        _add("gateway.review", gw_endpoint, gw_token, "review", explicit_vendor="anthropic")
+        _add("gateway.flagship_audit", gw_endpoint, gw_token, "flagship_audit", explicit_vendor="openai")
 
     # 1. QuantAIService monthly-audit-models.json roster providers (when keys exist in env)
     for prov, key_names, url_fn in (
