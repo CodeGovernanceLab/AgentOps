@@ -46,7 +46,7 @@ async function inspectDaily(env, item, locale, fetchImpl) {
     || !["RED", "YELLOW"].includes(tier) || !Array.isArray(required)) return null;
   const pat = resolveOwnerPat(env, repo);
   if (!pat) return null;
-  const live = await validateReadyPr(fetchImpl, pat, { repo, pr, head: head_sha, required, stale, daily: true }, locale);
+  const live = await validateReadyPr(fetchImpl, pat, { repo, pr, head: head_sha, required, stale, daily: true }, locale, env);
   if (live.reason === "api_error") return null;
   if (!live.ok && live.reason !== "deploy") return { skip: true };
   if (stale) return dailyRenewal(env, item, fetchImpl);

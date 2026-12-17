@@ -60,6 +60,24 @@ export async function installationToken(env, permissions, fetchImpl = fetch) {
   return installationTokenForRepo(env, env.DISPATCH_REPO, permissions, fetchImpl);
 }
 
+export const READ_PERMISSIONS = {
+  checks: "read",
+  contents: "read",
+  issues: "read",
+  pull_requests: "read",
+  statuses: "read",
+};
+
+export async function coordinatorReadToken(env, repo, fetchImpl = fetch) {
+  if (!env?.COORDINATOR_APP_ID || !env?.COORDINATOR_PRIVATE_KEY) return "";
+  try {
+    const { token } = await installationTokenForRepo(env, repo, READ_PERMISSIONS, fetchImpl);
+    return token || "";
+  } catch {
+    return "";
+  }
+}
+
 export async function dispatchAll(env, list, fetchImpl = fetch, eventType = "autoland") {
   const { owner, name, token } = await installationToken(env, { contents: "write" }, fetchImpl);
   for (const t of list) {

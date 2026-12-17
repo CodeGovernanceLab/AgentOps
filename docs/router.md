@@ -111,9 +111,13 @@ in Telegram without opening GitHub:
      administration privileges disabled.
      - Minimum permissions for **PR approvals** (`Approve & Merge`, `Hold`, `Close PR`):
        `Pull requests: Read and write`, `Issues: Read and write`, `Metadata: Read-only`.
-     - Owner cards also read checks, commit statuses, repository contents and branch
-       rules. Read access suffices for these lookups. Submitting a review uses
-       pull request write access. **Update branch** and the
+     - Owner cards and batch/daily readiness lookups also read checks, commit statuses,
+       repository contents and branch rules. When the Owner PAT only carries the minimum
+       PR approval scopes, read-only lookups fall back to a repository-scoped Coordinator
+       App installation token (`checks`, `contents`, `issues`, `pull_requests`, `statuses`
+       read-only), while every write stays on the Owner PAT. Renewing a stale
+       `owner-approved` label only needs `Issues: Read and write` and `Pull requests: Read`.
+       Submitting a review uses pull request write access. **Update branch** and the
        [squash merge endpoint](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)
        also require `Contents: Read and write`. We intentionally omit `Workflows`
        write access. For PRs that change `.github/workflows/` or whose file list

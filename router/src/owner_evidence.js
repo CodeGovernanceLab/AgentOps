@@ -1,3 +1,4 @@
+import { coordinatorReadToken } from "./github.js";
 import { normalizeBotLogin, parseDecisionMeta } from "./telegram.js";
 import { ghPat, resolveOwnerPat } from "./telegram_api.js";
 import { liveChecks } from "./owner_checks.js";
@@ -9,10 +10,16 @@ const STATE = "<!-- agentops-state ";
 export function ownerApi(env, repo, fetchImpl) {
   const pat = resolveOwnerPat(env, repo);
   if (!pat) return null;
+  let readToken;
   const call = (method, path, body) =>
     ghPat(fetchImpl, method, "/repos/" + repo + "/" + path, pat, body, "owner_pr");
+  const fallbackToken = () => (readToken ||= coordinatorReadToken(env, repo, fetchImpl));
   async function get(path) {
-    const res = await call("GET", path);
+    let res = await call("GET", path);
+    if ((!res.ok || !res.data) && (res.status === 403 || res.status === 404)) {
+      const token = await fallbackToken();
+      if (token) res = await ghPat(fetchImpl, "GET", "/repos/" + repo + "/" + path, token, undefined, "owner_pr_read");
+    }
     if (!res.ok || !res.data) throw Error("GitHub read failed");
     return res.data;
   }
@@ -90,7 +97,8 @@ function cleared(status, pr, last) {
 function approval(env, item, state, ci, events) {
   const owner = String(env.OWNER_LOGIN || env.AGENTOPS_OWNER_LOGIN || "").trim().toLowerCase();
   const { last, commit } = labelEvidence(events, owner);
-  if (last?.invalid || !owner) return null;
+  if (!owner) return null;
+  if (last?.invalid) return last.valid && last.id ? { current: false, event: last.id, invalidated: true } : null;
   if (cleared(ci.clearing, item.pr, last)) return { current: true, event: last?.id || ci.clearing.id };
   if (!last?.valid || !last.id || !SHA.test(last.head) || commit !== item.head) return null;
   const carried = validCarry(state.owner_approval_carried, item, last);
@@ -115,7 +123,7 @@ export function eligible(pr, item) {
 }
 
 function updateCandidate(ci, approved) {
-  if (!approved) return false;
+  if (!approved || approved.invalidated) return false;
   return ci.outdated || (ci.staleGate && approved.old && !approved.current);
 }
 
@@ -147,7 +155,7 @@ async function manualReason(api, pr, item, ci, state) {
 
 function needsDecision(ev, ci, labels, approved) {
   if (!ci.ready || approved?.current) return false;
-  if (approved?.old) return ev.current || !ci.green;
+  if (approved?.old || approved?.invalidated) return ev.current || !ci.green;
   if (labels.includes(LABEL) || ev.state.escalated_can_approve === false || ev.state.tier === "GREEN") return false;
   return ev.prior && (ev.current || ci.needsOwner || labels.includes("needs-human"));
 }
