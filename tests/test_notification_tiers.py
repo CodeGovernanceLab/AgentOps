@@ -1733,6 +1733,82 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
                 notes = [w[2]["body"] for w in fake.writes if w[0] == "POST" and w[1].endswith("/comments")]
                 self.assertTrue(any("skipped automatic update-branch" in body for body in notes), notes)
 
+    def test_noop_autofix_claim_does_not_poison_supervised_funds_path_pr(self):
+        ib_file = make_file(
+            "src/interactive_brokers_platform/application/v2_pilot_coverage.py",
+            "@@ -1,1 +1,2 @@\n def check():\n+    return True\n",
+        )
+        supervised_pr = {
+            "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+            "head": {"sha": SHA, "ref": "feat/pilot-observe-route"},
+            "labels": [],
+            "changed_files": 1,
+        }
+        autofix_claim = [{
+            "user": {"login": "agentops-autofix[bot]", "type": "Bot"},
+            "body": '<!-- agentops-claim {"agent":"actions-autofix@github","head":"65d3e277577a","until":"2099-01-01T00:00:00Z"} -->\nClaimed.',
+        }]
+        supervised_activity = [{
+            "id": 100,
+            "ref": "refs/heads/feat/pilot-observe-route",
+            "after": SHA,
+            "activity_type": "push",
+            "timestamp": "2026-12-17T02:10:00Z",
+            "actor": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+        }]
+        # Dedicated autofix bot posted a no-op claim, push_activity proves supervised push only -> GREEN!
+        res_clean = classify_pr_tier(
+            repo="QuantStrategyLab/InteractiveBrokersPlatform",
+            pr=supervised_pr,
+            pr_files=[ib_file],
+            pol={},
+            comments=autofix_claim,
+            builder_login="cgl-agent-builder",
+            autofix_login="agentops-autofix",
+            push_activity=supervised_activity,
+        )
+        self.assertEqual(res_clean["tier"], TIER_GREEN, res_clean)
+        self.assertFalse(res_clean["unattended"])
+
+        # Same claim without push_activity fails closed to RED.
+        res_no_act = classify_pr_tier(
+            repo="QuantStrategyLab/InteractiveBrokersPlatform",
+            pr=supervised_pr,
+            pr_files=[ib_file],
+            pol={},
+            comments=autofix_claim,
+            builder_login="cgl-agent-builder",
+            autofix_login="agentops-autofix",
+            push_activity=None,
+        )
+        self.assertEqual(res_no_act["tier"], TIER_RED, res_no_act)
+        self.assertTrue(res_no_act["unattended"])
+
+        # If autofix bot actually pushed ANY commit to the PR branch -> RED!
+        mixed_activity = [
+            {
+                "id": 99,
+                "ref": "refs/heads/feat/pilot-observe-route",
+                "after": "65d3e277577a" + "0" * 28,
+                "activity_type": "push",
+                "timestamp": "2026-12-17T02:09:00Z",
+                "actor": {"login": "agentops-autofix[bot]", "type": "Bot"},
+            },
+            *supervised_activity,
+        ]
+        res_pushed = classify_pr_tier(
+            repo="QuantStrategyLab/InteractiveBrokersPlatform",
+            pr=supervised_pr,
+            pr_files=[ib_file],
+            pol={},
+            comments=autofix_claim,
+            builder_login="cgl-agent-builder",
+            autofix_login="agentops-autofix",
+            push_activity=mixed_activity,
+        )
+        self.assertEqual(res_pushed["tier"], TIER_RED, res_pushed)
+        self.assertTrue(res_pushed["unattended"])
+
 
 if __name__ == "__main__":
     unittest.main()

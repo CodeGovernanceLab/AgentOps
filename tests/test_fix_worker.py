@@ -585,6 +585,34 @@ class FixWorkerTests(unittest.TestCase):
         self.assertEqual(attempts, 1)
         self.assertTrue(active)
 
+    def test_autofix_skips_funds_path_pr_before_posting_claim(self):
+        gh = FakeGitHub({
+            f"/repos/{REPO}/pulls/7": make_pr(body="Summary\n", changed_files=1),
+            f"/repos/{REPO}/issues/7/comments": [],
+            f"/repos/{REPO}/pulls/7/files": [
+                {"filename": "src/interactive_brokers_platform/application/v2_pilot_coverage.py"},
+            ],
+        })
+        ran: list[object] = []
+        w = fw.FixWorker(
+            {
+                "AGENTOPS_AGENT": "actions-autofix@github",
+                "AGENTOPS_AUTOFIX_APP_ID": "9999999",
+                "AGENTOPS_AUTOFIX_LOGIN": "agentops-autofix[bot]",
+                "AGENTOPS_FIX_TOKEN_ROLE": "autofix",
+                "AGENTOPS_FIX_RUNNER": "opencode run",
+            },
+            token_fn=lambda role, owner: "tok",
+            client=lambda tok: gh,
+            out=lambda *_: None,
+            run_cmd=lambda cmd, **kw: (ran.append(cmd) or subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")),
+        )
+        outcome, msg = w.process_pr(REPO, 7)
+        self.assertEqual(outcome, "skipped")
+        self.assertIn("funds-path deny-list", msg)
+        self.assertEqual(gh.writes, [])
+        self.assertEqual(ran, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -547,6 +547,43 @@ def _evaluate_funds_path_guard(
     return None, False
 
 
+def _autofix_bot_pushed_branch(
+    pr: dict | None,
+    push_activity: list[dict] | None,
+    *,
+    autofix_login: str,
+    pol: dict | None = None,
+    pr_commit_shas: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> bool:
+    """Return True (fail-closed) unless push_activity proves head_sha was pushed and no unattended actor pushed to the PR branch."""
+    if not isinstance(push_activity, list) or not push_activity:
+        return True
+    head = (pr if isinstance(pr, dict) else {}).get("head") or {}
+    head_ref = str(head.get("ref") or "").strip()
+    head_sha = str(head.get("sha") or "").strip().lower()
+    if not head_ref or not _SHA40_RE.fullmatch(head_sha):
+        return True
+    expected_ref = f"refs/heads/{head_ref}"
+    commit_set = {s for raw in (pr_commit_shas or ()) if _SHA40_RE.fullmatch(s := str(raw).strip().lower())}
+    unattended_keys = _unattended_author_keys(pol, autofix_login)
+    matched_head = False
+    for item in push_activity:
+        if not isinstance(item, dict) or item.get("activity_type") not in _PUSH_ACTIVITY_TYPES:
+            continue
+        ref = str(item.get("ref") or "").strip()
+        after = str(item.get("after") or "").strip().lower()
+        if not ref and commit_set and after in commit_set:
+            return True
+        if ref != expected_ref and not (commit_set and after in commit_set):
+            continue
+        alogin, _ = _valid_push_actor(item)
+        if alogin is None or _norm_login_key(alogin) in unattended_keys:
+            return True
+        if ref == expected_ref and after == head_sha:
+            matched_head = True
+    return not matched_head
+
+
 def detect_unattended_agent(
     pr: dict | None,
     comments: list[dict] | None = None,
@@ -554,6 +591,8 @@ def detect_unattended_agent(
     builder_login: str = "cgl-agent-builder",
     autofix_login: str = "agentops-autofix",
     pol: dict | None = None,
+    push_activity: list[dict] | None = None,
+    pr_commit_shas: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> tuple[bool, list[str]]:
     """Detect unattended AI PRs/edits using governance-native GitHub signals only.
 
@@ -605,12 +644,22 @@ def detect_unattended_agent(
             if sig not in signals:
                 signals.append(sig)
 
-    claim_bot_keys = {k for k in (_norm_login_key(builder_login), _norm_login_key(autofix_login)) if k}
+    builder_key = _norm_login_key(builder_login)
+    autofix_key = _norm_login_key(autofix_login)
+    claim_bot_keys = {k for k in (builder_key, autofix_key) if k}
+    distinct_autofix_never_pushed = (
+        bool(autofix_key)
+        and autofix_key != builder_key
+        and not _autofix_bot_pushed_branch(
+            pr, push_activity, autofix_login=autofix_login, pol=pol, pr_commit_shas=pr_commit_shas,
+        )
+    )
     for c in comments or []:
         if not isinstance(c, dict):
             continue
         cuser = c.get("user") or {}
-        if cuser.get("type") != "Bot" or _norm_login_key(cuser.get("login") or "") not in claim_bot_keys:
+        c_key = _norm_login_key(cuser.get("login") or "")
+        if cuser.get("type") != "Bot" or c_key not in claim_bot_keys:
             continue
         body = str(c.get("body") or "")
         if not body.startswith(_CLAIM_MARK) or " -->" not in body:
@@ -621,6 +670,11 @@ def detect_unattended_agent(
             continue
         agent = str((payload or {}).get("agent") or "").strip()
         if agent and any(agent.lower().startswith(p) for p in claim_prefixes):
+            # A no-op claim posted by the dedicated autofix App does not mean
+            # autofix edited code when GitHub push activity proves zero pushes
+            # by any unattended actor on the PR branch.
+            if c_key == autofix_key and distinct_autofix_never_pushed:
+                continue
             sig = f"claim:{agent}"
             if sig not in signals:
                 signals.append(sig)
@@ -1449,7 +1503,13 @@ def classify_pr_tier(
     statuses = statuses or {}
     trusted_actions = tuple(pol.get("trusted_actions") or DEFAULT_TRUSTED_ACTIONS)
     is_unattended, unattended_signals = detect_unattended_agent(
-        pr, comments=comments, builder_login=builder_login, autofix_login=autofix_login, pol=pol
+        pr,
+        comments=comments,
+        builder_login=builder_login,
+        autofix_login=autofix_login,
+        pol=pol,
+        push_activity=push_activity,
+        pr_commit_shas=pr_commit_shas,
     )
     supervision_proof: dict | None = None
 
