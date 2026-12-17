@@ -24,11 +24,51 @@ export function displayLine(value, max = 100) {
     .replace(/\s+/g, " ").trim(), max);
 }
 
+const FIELD_LABEL_RE = /^(改了什么：|最坏情况：|下一步：|原因：|风险：|状态：|次数：|已启用：|What changed: |Worst case: |Next step: |Reason: |Risk: |Status: |Failures in \d+ min: |Consecutive failures: |Prior consecutive failures: )/;
+
+// Telegram Bot API entities use UTF-16 code unit offsets (matching JS string indices),
+// giving native bold headers, bold labels, and monospace SHA pills without altering plain text.
+export function buildTelegramEntities(text) {
+  const str = String(text || "");
+  if (!str) return [];
+  const entities = [];
+  let offset = 0;
+  const lines = str.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trim()) {
+      if (i === 0) {
+        entities.push({ type: "bold", offset, length: line.length });
+      } else if (!/^https?:\/\/\S+$/.test(line.trim())) {
+        const labelMatch = FIELD_LABEL_RE.exec(line);
+        if (labelMatch) {
+          entities.push({ type: "bold", offset, length: labelMatch[1].length });
+        }
+        const shaRe = / · ([0-9a-f]{7})\b/g;
+        let m;
+        while ((m = shaRe.exec(line)) !== null) {
+          entities.push({ type: "code", offset: offset + m.index + 3, length: m[1].length });
+        }
+      }
+    }
+    offset += line.length + 1;
+  }
+  return entities;
+}
+
 export function telegramRequest(fetchImpl, token, method, body) {
+  let payload = body;
+  if ((method === "sendMessage" || method === "editMessageText")
+      && typeof body?.text === "string"
+      && !body.parse_mode
+      && !body.entities) {
+    const entities = buildTelegramEntities(body.text);
+    if (entities.length > 0) payload = { ...body, entities };
+  }
   return fetchImpl(`${TELEGRAM_API}/bot${token}/${method}`, {
     method: "POST",
     headers: { "content-type": "application/json", "user-agent": UA },
-    body: JSON.stringify(body),
+    body: JSON.stringify(payload),
   });
 }
 

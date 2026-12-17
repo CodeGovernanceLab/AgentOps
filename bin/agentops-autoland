@@ -1938,7 +1938,7 @@ class Coordinator:
                 if parsed.scheme not in ("http", "https") or not parsed.netloc:
                     return ""
                 body = {
-                    "scenario": "review",
+                    "model": "review",
                     "stream": False,
                     "temperature": 0.1,
                     "max_tokens": 300,

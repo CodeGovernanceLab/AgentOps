@@ -92,9 +92,9 @@ class IndependentBriefPayloadTests(unittest.TestCase):
         self.assertEqual(out, "Gateway brief; low risk")
         self.assertEqual(captured[0][0], "https://gateway.example.invalid/v1/chat/completions")
         self.assertEqual(captured[0][1], "Bearer jwt-gateway-token")
-        self.assertEqual(captured[0][2]["scenario"], "review")
+        self.assertEqual(captured[0][2]["model"], "review")
         self.assertIs(captured[0][2]["stream"], False)
-        self.assertNotIn("model", captured[0][2])
+        self.assertNotIn("scenario", captured[0][2])
 
 
 if __name__ == "__main__":
