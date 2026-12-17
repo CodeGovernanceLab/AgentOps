@@ -29,6 +29,10 @@ from datetime import timedelta
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+if str(HERE.parent) not in sys.path:
+    sys.path.insert(0, str(HERE.parent))
+
+from gates import notification_tier as nt  # noqa: E402
 
 
 def _load_module(name: str, path: Path):
@@ -82,6 +86,27 @@ def batch_cleanup_budget_violation(pr_obj: dict) -> str | None:
     if total_lines > BATCH_CLEANUP_MAX_LINES:
         return f"batch cleanup budget exceeded ({total_lines} lines > {BATCH_CLEANUP_MAX_LINES})"
     return None
+
+
+def pr_touches_funds_deny_list(pr_files: list[dict] | None) -> str | None:
+    """Return the first non-doc changed path hitting the unattended funds-path deny-list."""
+    for item in pr_files or []:
+        if not isinstance(item, dict):
+            continue
+        paths = [p for p in (str(item.get("filename") or ""), str(item.get("previous_filename") or "")) if p]
+        if not paths or all(nt.DOC_EXT_RE.search(p) for p in paths):
+            continue
+        for p in paths:
+            if nt.matches_unattended_funds_deny_list(p):
+                return p
+    return None
+
+
+def _is_unattended_worker(agent_name: str, token_role: str) -> bool:
+    low = (agent_name or "").strip().lower()
+    if (token_role or "").strip().lower() == "autofix":
+        return True
+    return any(low.startswith(p) for p in nt.DEFAULT_UNATTENDED_CLAIM_PREFIXES)
 
 
 def safe_ref(ref: str) -> bool:
@@ -454,6 +479,14 @@ class FixWorker:
         budget_err = batch_cleanup_budget_violation(pr_obj)
         if budget_err:
             return "skipped", f"{repo}#{n}: skipped ({budget_err})"
+        if _is_unattended_worker(self.me, self.token_role):
+            pr_files = gh.pages(f"/repos/{repo}/pulls/{n}/files")
+            expected_files = int(pr_obj.get("changed_files") or 0)
+            if expected_files > 0 and not pr_files:
+                return "skipped", f"{repo}#{n}: skipped (unable to verify files for funds-path guard)"
+            funds_hit = pr_touches_funds_deny_list(pr_files)
+            if funds_hit:
+                return "skipped", f"{repo}#{n}: skipped (touches funds-path deny-list `{funds_hit}`)"
         attempts, active_for_head = head_claim_attempts(comments, self.claim_bots, head_sha)
         if active_for_head:
             return "skipped", f"{repo}#{n}: skipped (active claim on {head_sha[:7]})"
