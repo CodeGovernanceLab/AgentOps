@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
+import { createHmac, generateKeyPairSync } from "node:crypto";
 import worker, { ApprovalBatchStore, handleTelegramWebhook } from "../src/index.js";
 
 const repo = "acme/service";
@@ -596,3 +596,103 @@ for (const store of [true, false]) {
     assert.deepEqual(w.writes, []);
   });
 }
+
+const coordKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ format: "pem", type: "pkcs8" });
+
+test("C: least-privilege PAT 403 on check/branch reads falls back once to read-only Coordinator token, writes stay on PAT", async t => {
+  const w = fixture(t);
+  w.env.COORDINATOR_APP_ID = "7";
+  w.env.COORDINATOR_PRIVATE_KEY = coordKey;
+  w.timeline = [commit(old), approval, commit(head)];
+  w.comments = [state({ _head: head, escalated_head: head, escalated_can_approve: true, required_checks: ["ci"], tier: "RED" })];
+  w.pr.labels = [{ name: "needs-human" }, approval.label];
+  const tokenRequests = [];
+  const writeAuth = [];
+  const restricted = path => /^(?:commits\/.*\/(?:check-runs|status|statuses)|rules\/branches\/|branches\/)/.test(path);
+  t.mock.method(globalThis, "fetch", async (url, init = {}) => {
+    const { pathname, hostname } = new URL(url);
+    if (hostname === "api.telegram.org") {
+      const method = pathname.split("/").at(-1);
+      const body = JSON.parse(init.body);
+      if (method === "sendMessage") body.message_id = w.sendMessage.length + 40;
+      w[method].push(body);
+      return Response.json({ ok: true, result: { message_id: body.message_id } });
+    }
+    if (pathname === "/repos/" + repo + "/installation") return Response.json({ id: 55 });
+    if (pathname === "/app/installations/55/access_tokens") {
+      const body = JSON.parse(init.body);
+      tokenRequests.push(body);
+      return Response.json({ token: "coord-read-only" });
+    }
+    const path = pathname.slice(("/repos/" + repo + "/").length);
+    if (init.method !== "GET") {
+      writeAuth.push([init.method, path, init.headers.authorization]);
+      return writes(w, path, init);
+    }
+    if (init.headers.authorization === "Bearer org-test" && restricted(path)) {
+      return Response.json({ message: "Resource not accessible by personal access token" }, { status: 403 });
+    }
+    if (!["Bearer org-test", "Bearer coord-read-only"].includes(init.headers.authorization)) {
+      throw Error("Unexpected authorization: " + init.headers.authorization);
+    }
+    return reads(w, path);
+  });
+
+  await w.emit();
+  assert.equal(w.sendMessage.length, 1);
+  card(w.sendMessage[0], "✅ 重新批准");
+  assert.equal(tokenRequests.length, 1);
+  assert.deepEqual(tokenRequests[0], {
+    repositories: ["service"],
+    permissions: { checks: "read", contents: "read", issues: "read", pull_requests: "read", statuses: "read" },
+  });
+
+  // Confirming renewal re-verifies with read fallback and executes label writes strictly with Owner PAT.
+  await tap(w, w.sendMessage[0]);
+  await tap(w, w.last());
+  assert.deepEqual(writeAuth, [
+    ["DELETE", "issues/7/labels/owner-approved", "Bearer org-test"],
+    ["POST", "issues/7/labels", "Bearer org-test"],
+  ]);
+  assert.equal(tokenRequests.length, 2);
+
+  // Daily stale renewal also survives least-privilege PAT 403 inside validateReadyPr.
+  w.pr.labels = [{ name: "needs-human" }, approval.label];
+  const res = await digest(w, true);
+  assert.deepEqual((await res.json()).handled, [0]);
+});
+
+test("C: force-push after Owner approval sends renew card on fresh escalation, never allows update or merge", async t => {
+  const w = fixture(t);
+  w.timeline = [commit(old), approval, { event: "head_ref_force_pushed" }, commit(head)];
+  w.comments = [state({ _head: head, escalated_head: head, escalated_can_approve: true, required_checks: ["ci"], tier: "RED" })];
+  w.pr.labels = [{ name: "needs-human" }, approval.label];
+  w.pr.mergeable_state = "behind";
+  w.statuses = [failure("risk-gate")];
+  // Must NOT offer automatic branch update when force-push invalidated approval.
+  await w.emit();
+  assert.equal(w.sendMessage.length, 0);
+
+  // Once checks are clean (or only approval gate fails without base-outdated), deliver two-step renew card.
+  w.pr.mergeable_state = "blocked";
+  w.statuses = [{ context: "clearing-label", state: "success", creator: { login: "github-actions[bot]" },
+    description: "owner-approved for PR 7 on this head at event 33 ok" }];
+  await w.emit();
+  assert.equal(w.sendMessage.length, 1);
+  card(w.sendMessage[0], "✅ 重新批准");
+  await tap(w, w.sendMessage[0]);
+  await tap(w, w.last());
+  assert.deepEqual(w.writes, [
+    ["DELETE", "issues/7/labels/owner-approved", undefined],
+    ["POST", "issues/7/labels", { labels: ["owner-approved"] }],
+  ]);
+});
+
+test("C: force-push after non-Owner label still fails closed with no renew card", async t => {
+  const w = fixture(t);
+  w.timeline = [commit(old), { ...approval, actor: bot }, { event: "head_ref_force_pushed" }, commit(head)];
+  w.comments = [state({ _head: head, escalated_head: head, escalated_can_approve: true, required_checks: ["ci"], tier: "RED" })];
+  w.pr.labels = [{ name: "needs-human" }, approval.label];
+  await w.emit();
+  assert.equal(w.sendMessage.length, 0);
+});

@@ -7,6 +7,7 @@
 // stale data can never be approved. State lives in the batch store (see batch_store.js).
 
 import { MAX_BATCH_ITEMS, batchStoreClient } from "./batch_store.js";
+import { coordinatorReadToken } from "./github.js";
 import {
   addOwnerApprovedLabel,
   clip,
@@ -195,10 +196,10 @@ export function evaluateLiveCi(runsData, statusData, required = []) {
 }
 
 // Newest agentops-decision marker for this head (deploy flag). null = unreadable (fail closed).
-async function latestDecisionMarker(fetchImpl, pat, item) {
+async function latestDecisionMarker(read, item) {
   let found = { deploy: false };
   for (let page = 1; page <= 10; page++) {
-    const res = await ghPat(fetchImpl, "GET", `/repos/${item.repo}/issues/${item.pr}/comments?per_page=100&page=${page}`, pat, undefined, "batch_comments");
+    const res = await read(`/repos/${item.repo}/issues/${item.pr}/comments?per_page=100&page=${page}`, "batch_comments");
     if (!res.ok || !Array.isArray(res.data)) return null;
     for (const c of res.data) {
       const meta = parseDecisionMeta(c?.body);
@@ -210,8 +211,18 @@ async function latestDecisionMarker(fetchImpl, pat, item) {
 }
 
 // Returns {ok:true} or {ok:false, reason} with reason one of COPY.reasons keys.
-export async function validateReadyPr(fetchImpl, pat, item, locale = "en") {
-  const live = await ghPat(fetchImpl, "GET", `/repos/${item.repo}/pulls/${item.pr}`, pat, undefined, "batch_pr_get");
+export async function validateReadyPr(fetchImpl, pat, item, locale = "en", env = null) {
+  let readToken;
+  const fallbackToken = () => (readToken ||= coordinatorReadToken(env, item.repo, fetchImpl));
+  const read = async (path, op) => {
+    let res = await ghPat(fetchImpl, "GET", path, pat, undefined, op);
+    if (!res.ok && (res.status === 403 || res.status === 404)) {
+      const token = await fallbackToken();
+      if (token) res = await ghPat(fetchImpl, "GET", path, token, undefined, op + "_read");
+    }
+    return res;
+  };
+  const live = await read(`/repos/${item.repo}/pulls/${item.pr}`, "batch_pr_get");
   if (!live.ok || !live.data) return { ok: false, reason: "api_error" };
   if (live.data.state !== "open" || live.data.merged || live.data.merged_at) {
     return { ok: false, reason: "closed", status: closedText(live.data, locale) };
@@ -223,11 +234,11 @@ export async function validateReadyPr(fetchImpl, pat, item, locale = "en") {
   if (labels.includes(HOLD_LABEL)) return { ok: false, reason: "hold" };
   if (labels.includes(OWNER_LABEL) && !item.stale) return { ok: false, reason: "already_approved" };
   const deploy = labels.some((l) => /deploy/.test(l));
-  const marker = await latestDecisionMarker(fetchImpl, pat, item);
+  const marker = await latestDecisionMarker(read, item);
   if (marker === null) return { ok: false, reason: "api_error" };
 
-  const runs = await ghPat(fetchImpl, "GET", `/repos/${item.repo}/commits/${item.head}/check-runs?per_page=100`, pat, undefined, "batch_check_runs");
-  const status = await ghPat(fetchImpl, "GET", `/repos/${item.repo}/commits/${item.head}/status?per_page=100`, pat, undefined, "batch_commit_status");
+  const runs = await read(`/repos/${item.repo}/commits/${item.head}/check-runs?per_page=100`, "batch_check_runs");
+  const status = await read(`/repos/${item.repo}/commits/${item.head}/status?per_page=100`, "batch_commit_status");
   if (!runs.ok || !status.ok) return { ok: false, reason: "api_error" };
   if (!evaluateLiveCi(runs.data, status.data, item.required)) return { ok: false, reason: "ci_not_green" };
   if (deploy || marker.deploy || item.deploy) return { ok: false, reason: "deploy" };
@@ -360,7 +371,7 @@ export async function maybeBatchCard(env, card, opts = {}) {
   const pat = resolveOwnerPat(env, meta.repo);
   if (!pat) return none;
   const locale = resolveLocale(opts.locale || env.TELEGRAM_LOCALE);
-  const first = await validateReadyPr(fetchImpl, pat, { repo: meta.repo, pr: meta.pr, head: meta.head_sha }, locale);
+  const first = await validateReadyPr(fetchImpl, pat, { repo: meta.repo, pr: meta.pr, head: meta.head_sha }, locale, env);
   if (first.reason === "closed") return { handled: false, closed: true };
   if (!first.ok) return none; // not READY: today's single card behaviour
   const item = batchItem(card, nowSec);
@@ -376,7 +387,7 @@ export async function maybeBatchCard(env, card, opts = {}) {
     if (other.key === item.key) continue;
     const otherPat = resolveOwnerPat(env, other.repo);
     if (!owners.includes(other.org) || !otherPat) continue;
-    const v = await validateReadyPr(fetchImpl, otherPat, other, locale);
+    const v = await validateReadyPr(fetchImpl, otherPat, other, locale, env);
     if (v.ok) ready.push(other);
     else if (v.reason === "deploy") await revokeDeploy(env, store, other, fetchImpl, nowSec);
     else if (v.reason !== "api_error") stale.push(other.key);
@@ -533,7 +544,7 @@ export async function handleBatchCallback({ cb, env, fetchImpl, nowSec, secret, 
       const pat = resolveOwnerPat(env, item.repo);
       if (!pat) { skip("no_pat"); continue; }
       // Re-read the PR and validate immediately before this item's own write.
-      const v = await validateReadyPr(fetchImpl, pat, item, locale);
+      const v = await validateReadyPr(fetchImpl, pat, item, locale, env);
       if (!v.ok) { skip(v.status || v.reason); continue; }
       const res = await addOwnerApprovedLabel(fetchImpl, pat, item.repo, item.pr);
       if (!res.ok) { skip("write_failed"); continue; }
