@@ -21,6 +21,9 @@ from gates.notification_tier import (
     TIER_GREEN,
     TIER_RED,
     TIER_YELLOW,
+    URGENCY_DAILY_DIGEST,
+    URGENCY_IMMEDIATE,
+    URGENCY_NONE,
     analyze_codeowners_change,
     analyze_policy_json_change,
     classify_pr_tier,
@@ -386,6 +389,88 @@ class NotificationTierClassifierTests(unittest.TestCase):
         # Removing an owner or pattern -> loosen -> RED!
         self.assertEqual(analyze_codeowners_change("* @owner @sec\n", "* @owner\n")[0], "loosen")
         self.assertEqual(analyze_codeowners_change("* @owner\n", "")[0], "loosen")
+
+    def test_codeowners_ownerless_exemption_and_deleted_file_cleanup(self):
+        base = "/.github/ @owner\n/.github/workflows/old.yml\n/.github/workflows/keep.yml\n"
+        # Removing an ownerless exemption tightens ownership -> tighten.
+        self.assertEqual(
+            analyze_codeowners_change(base, "/.github/ @owner\n/.github/workflows/keep.yml\n")[0],
+            "tighten",
+        )
+        # Adding a new ownerless exemption overrides `/.github/ @owner` -> loosen (RED).
+        self.assertEqual(
+            analyze_codeowners_change(base, base + "/.github/workflows/new.yml\n")[0],
+            "loosen",
+        )
+        # Removing an owned rule for a file deleted in the same PR -> tighten; otherwise -> loosen.
+        owned_base = "/.github/ @owner\n/.github/workflows/dead.yml @owner\n"
+        self.assertEqual(
+            analyze_codeowners_change(owned_base, "/.github/ @owner\n", removed_files={".github/workflows/dead.yml"})[0],
+            "tighten",
+        )
+        self.assertEqual(
+            analyze_codeowners_change(owned_base, "/.github/ @owner\n", removed_files=set())[0],
+            "loosen",
+        )
+
+    def test_static_site_merge_deploys_daily_digest_and_dependabot_trusted_sha_green(self):
+        ordinary = make_file("index.html", "@@ -1,1 +1,1 @@\n-<h1>Old</h1>\n+<h1>New</h1>\n")
+        res_static = classify_pr_tier(
+            repo=REPO,
+            pr={"changed_files": 1},
+            pr_files=[ordinary],
+            pol={"merge_deploys": True, "merge_deploys_urgency": "daily_digest"},
+        )
+        self.assertEqual(res_static["tier"], TIER_RED)
+        self.assertEqual(res_static["urgency"], URGENCY_DAILY_DIGEST)
+        self.assertIn("static_site_deploy", res_static["categories"])
+
+        # Funds-path repo ignores daily_digest and stays immediate RED.
+        res_funds = classify_pr_tier(
+            repo="acme/trading-engine",
+            pr={"changed_files": 1},
+            pr_files=[ordinary],
+            pol={"merge_deploys": True, "merge_deploys_urgency": "daily_digest"},
+        )
+        self.assertEqual(res_funds["tier"], TIER_RED)
+        self.assertEqual(res_funds["urgency"], URGENCY_IMMEDIATE)
+
+        # Repo policy PR cannot self-loosen merge_deploys_urgency to daily_digest.
+        self.assertEqual(
+            analyze_policy_json_change(
+                {"merge_deploys": True},
+                {"merge_deploys": True, "merge_deploys_urgency": "daily_digest"},
+            )[0],
+            "loosen",
+        )
+
+        # Dependabot pure trusted-action SHA pin bump on non-funds, non-deploy repo -> GREEN.
+        old_sha, new_sha = "1" * 40, "2" * 40
+        wf_text = (
+            "name: CI\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n"
+            f"      - uses: actions/checkout@{new_sha} # v7.0.2\n"
+        )
+        sha_patch = f"@@ -8,1 +8,1 @@\n-      - uses: actions/checkout@{old_sha} # v7.0.1\n+      - uses: actions/checkout@{new_sha} # v7.0.2\n"
+        res_dep = classify_pr_tier(
+            repo=REPO,
+            pr={"changed_files": 1},
+            pr_files=[make_file(".github/workflows/ci.yml", sha_patch)],
+            pol={},
+            dependabot_kind="minor",
+            head_contents={".github/workflows/ci.yml": wf_text},
+        )
+        self.assertEqual(res_dep["tier"], TIER_GREEN)
+        self.assertEqual(res_dep["urgency"], URGENCY_NONE)
+
+        # Non-Dependabot trusted-action SHA bump stays YELLOW.
+        res_manual = classify_pr_tier(
+            repo=REPO,
+            pr={"changed_files": 1},
+            pr_files=[make_file(".github/workflows/ci.yml", sha_patch)],
+            pol={},
+            head_contents={".github/workflows/ci.yml": wf_text},
+        )
+        self.assertEqual(res_manual["tier"], TIER_YELLOW)
 
     def test_governance_docs_only_yellow_vs_rule_loosening_red(self):
         doc_add = make_file(".github/governance/README.md", "@@ -1,0 +1,2 @@\n+## Notes\n+Clarified wording.\n")
