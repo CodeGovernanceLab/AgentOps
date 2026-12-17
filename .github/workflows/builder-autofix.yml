@@ -33,6 +33,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 concurrency:
   group: builder-autofix-${{ github.event.client_payload.repo || inputs.repo || 'all' }}-${{ github.event.client_payload.pr || inputs.pr || 'poll' }}
@@ -55,6 +56,7 @@ jobs:
       AGENTOPS_REVIEWER_LOGINS: ${{ vars.AGENTOPS_REVIEWER_LOGINS }}
       AGENTOPS_FIX_RUNNER: ${{ vars.AGENTOPS_FIX_RUNNER }}
       AGENTOPS_FIX_TIMEOUT: ${{ vars.AGENTOPS_FIX_TIMEOUT }}
+      AI_GATEWAY_URL: ${{ vars.AI_GATEWAY_URL }}
       OPENCODE_MODEL: ${{ vars.OPENCODE_MODEL }}
       OPENCODE_BASE_URL: ${{ vars.OPENCODE_BASE_URL }}
     steps:
@@ -116,6 +118,10 @@ jobs:
         run: |
           set -euo pipefail
           npm_config_ignore_scripts=false npm install --no-audit --no-fund -g "opencode-ai@${OPENCODE_CLI_VERSION}"
+      - name: Mint central AI gateway token
+        if: steps.guard.outputs.ready == 'true' && vars.AI_GATEWAY_URL != ''
+        continue-on-error: true
+        uses: CodeGovernanceLab/AiTaskService/.github/actions/gateway-token@8165c08952716a0ba706c45841bcb88951e52108
       - name: Run fix worker
         if: steps.guard.outputs.ready == 'true'
         env:
@@ -126,8 +132,56 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
-          # Forward OPENCODE_MODEL to opencode run automatically if not already explicit in AGENTOPS_FIX_RUNNER.
-          if [ -n "${OPENCODE_MODEL:-}" ] && [[ "${AGENTOPS_FIX_RUNNER:-}" == opencode\ run* ]] && [[ "${AGENTOPS_FIX_RUNNER}" != *"--model"* ]] && [[ "${AGENTOPS_FIX_RUNNER}" != *" -m "* ]]; then
+          # Prefer the central AI gateway via short-lived OIDC token when available.
+          if [ -n "${AI_GATEWAY_URL:-}" ] && [ -n "${AI_GATEWAY_TOKEN:-}" ] && [[ "${AGENTOPS_FIX_RUNNER:-}" == opencode\ run* ]]; then
+            gw_cfg="$RUNNER_TEMP/opencode-gateway.json"
+            python3 - "$gw_cfg" <<'PY'
+          import json, os, sys
+          base_url = os.environ["AI_GATEWAY_URL"].rstrip("/") + "/v1"
+          cfg = {
+              "$schema": "https://opencode.ai/config.json",
+              "provider": {
+                  "cgl-gateway": {
+                      "npm": "@ai-sdk/openai-compatible",
+                      "name": "Central AI Gateway",
+                      "options": {
+                          "baseURL": base_url,
+                          "apiKey": "{env:AI_GATEWAY_TOKEN}",
+                      },
+                      "models": {
+                          "coding_agent": {
+                              "name": "Coding Agent",
+                              "limit": {"context": 128000, "output": 16384},
+                          }
+                      },
+                  }
+              },
+          }
+          with open(sys.argv[1], "w", encoding="utf-8") as fh:
+              json.dump(cfg, fh, indent=2)
+          PY
+            export OPENCODE_CONFIG="$gw_cfg"
+            unset OPENCODE_API_KEY
+            export AGENTOPS_FIX_RUNNER=$(python3 - <<'PY'
+          import os, shlex
+          parts = shlex.split(os.environ.get("AGENTOPS_FIX_RUNNER", ""))
+          out = []
+          skip = False
+          for part in parts:
+              if skip:
+                  skip = False
+                  continue
+              if part in ("--model", "-m"):
+                  skip = True
+                  continue
+              if part.startswith("--model="):
+                  continue
+              out.append(part)
+          out.extend(["--model", "cgl-gateway/coding_agent"])
+          print(" ".join(shlex.quote(p) for p in out))
+          PY
+          )
+          elif [ -n "${OPENCODE_MODEL:-}" ] && [[ "${AGENTOPS_FIX_RUNNER:-}" == opencode\ run* ]] && [[ "${AGENTOPS_FIX_RUNNER}" != *"--model"* ]] && [[ "${AGENTOPS_FIX_RUNNER}" != *" -m "* ]]; then
             model_arg="$OPENCODE_MODEL"
             [[ "$model_arg" == */* ]] || model_arg="opencode-go/$model_arg"
             export AGENTOPS_FIX_RUNNER="${AGENTOPS_FIX_RUNNER} --model ${model_arg}"
