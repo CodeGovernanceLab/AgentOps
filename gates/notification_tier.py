@@ -1194,9 +1194,24 @@ def _pattern_could_override(narrow: str, broad: str) -> bool:
 
 
 def _is_removed_exact_path(pattern: str, removed_paths: set[str]) -> bool:
-    if not removed_paths or any(ch in pattern for ch in "*?[") or pattern.endswith("/"):
+    """True only for root-anchored exact file patterns whose file was deleted in this PR."""
+    if not removed_paths or not pattern.startswith("/") or pattern.endswith("/"):
+        return False
+    if any(ch in pattern for ch in "*?[]\\"):
         return False
     return pattern.lstrip("/") in removed_paths
+
+
+def _preceding_overlapping_owned_patterns(
+    rules: list[tuple[str, set[str]]],
+    target_idx: int,
+    target_pat: str,
+) -> set[str]:
+    return {
+        bpat
+        for bpat, bowners in rules[:target_idx]
+        if bowners and _pattern_could_override(target_pat, bpat)
+    }
 
 
 def analyze_codeowners_change(
@@ -1231,13 +1246,26 @@ def analyze_codeowners_change(
         if removed_owners:
             return "loosen", [f"CODEOWNERS removed owner(s) from `{pat}`"]
 
-    # Last matching rule wins in CODEOWNERS: a newly added rule must retain all owners
-    # of any broader existing rule it could override.
-    for pat, new_owners in head_rules:
+    # Last matching rule wins in CODEOWNERS:
+    # 1) A newly added rule must retain all owners of any broader existing rule it could override.
+    # 2) Any ownerless exemption cannot move below an overlapping owned rule it did not already override.
+    base_ownerless_overrides: dict[str, set[str]] = {}
+    for bi, (pat, owners) in enumerate(base_rules):
+        if not owners:
+            base_ownerless_overrides[pat] = _preceding_overlapping_owned_patterns(base_rules, bi, pat)
+
+    for hi, (pat, new_owners) in enumerate(head_rules):
         if pat not in base_by_pattern:
             for bpat, bowners in base_rules:
                 if _pattern_could_override(pat, bpat) and not bowners.issubset(new_owners):
                     return "loosen", [f"CODEOWNERS new rule `{pat}` could override `{bpat}` without retaining existing owners"]
+        if not new_owners:
+            head_overrides = _preceding_overlapping_owned_patterns(head_rules, hi, pat)
+            newly_overridden = head_overrides - base_ownerless_overrides.get(pat, set())
+            if newly_overridden:
+                return "loosen", [
+                    f"CODEOWNERS ownerless rule `{pat}` newly overrides {', '.join(sorted(newly_overridden)[:3])}"
+                ]
     return "tighten", []
 
 

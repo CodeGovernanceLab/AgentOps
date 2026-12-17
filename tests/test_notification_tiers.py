@@ -402,7 +402,7 @@ class NotificationTierClassifierTests(unittest.TestCase):
             analyze_codeowners_change(base, base + "/.github/workflows/new.yml\n")[0],
             "loosen",
         )
-        # Removing an owned rule for a file deleted in the same PR -> tighten; otherwise -> loosen.
+        # Removing an owned rule for a root-anchored deleted file -> tighten; otherwise -> loosen.
         owned_base = "/.github/ @owner\n/.github/workflows/dead.yml @owner\n"
         self.assertEqual(
             analyze_codeowners_change(owned_base, "/.github/ @owner\n", removed_files={".github/workflows/dead.yml"})[0],
@@ -412,6 +412,15 @@ class NotificationTierClassifierTests(unittest.TestCase):
             analyze_codeowners_change(owned_base, "/.github/ @owner\n", removed_files=set())[0],
             "loosen",
         )
+        # Unanchored basename pattern can still match nested files -> must fail closed as loosen!
+        self.assertEqual(
+            analyze_codeowners_change("dead.yml @owner\n", "", removed_files={"dead.yml"})[0],
+            "loosen",
+        )
+        # Reordering an existing ownerless exemption BELOW an overlapping owned rule -> loosen (RED)!
+        reordered_base = "/.github/workflows/keep.yml\n/.github/ @owner\n"
+        reordered_head = "/.github/ @owner\n/.github/workflows/keep.yml\n"
+        self.assertEqual(analyze_codeowners_change(reordered_base, reordered_head)[0], "loosen")
 
     def test_static_site_merge_deploys_daily_digest_and_dependabot_trusted_sha_green(self):
         ordinary = make_file("index.html", "@@ -1,1 +1,1 @@\n-<h1>Old</h1>\n+<h1>New</h1>\n")
