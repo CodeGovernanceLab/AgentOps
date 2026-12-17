@@ -113,6 +113,16 @@ class MonthlyAuditTests(unittest.TestCase):
         self.assertEqual([x["number"] for x in s1[:3]], [101, 102, 103])
         self.assertNotIn(999, [x["number"] for x in s1])
 
+    def test_resolve_audit_endpoints_prefers_central_gateway(self):
+        models = monthly.resolve_audit_endpoints({
+            "AI_GATEWAY_URL": "https://gateway.example.test",
+            "AI_GATEWAY_TOKEN": "tok-oidc",
+        })
+        self.assertEqual([m["slot"] for m in models], ["gateway.review", "gateway.flagship_audit"])
+        self.assertEqual([m["vendor"] for m in models], ["anthropic", "openai"])
+        self.assertEqual([m["model"] for m in models], ["review", "flagship_audit"])
+        self.assertTrue(all(m["api_url"] == "https://gateway.example.test/v1/chat/completions" for m in models))
+
     def test_multi_model_audit_reuses_quant_contract_and_respects_private_boundary(self):
         self.assertEqual(monthly.ARBITRATION_POLICY, "union_of_blockers_no_majority_override")
         models = monthly.resolve_audit_endpoints({
