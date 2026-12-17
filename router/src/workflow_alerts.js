@@ -1,6 +1,7 @@
 import {
   PRODUCTION_NON_SCHEDULE_WORKFLOW_FILES,
   lookupIgnoredWorkflow,
+  lookupImmediateScheduleWorkflow,
   lookupTradingPathWorkflow,
   normalizeWorkflowFile,
 } from "./alert_registries.js";
@@ -128,13 +129,18 @@ function orderedRuns(runs, currentRun) {
   return ordered;
 }
 
+function isImmediateScheduleWorkflow(run, repo = "", workflowPath = "") {
+  return String(run?.event || "") === "schedule" && Boolean(lookupImmediateScheduleWorkflow(repo, workflowPath));
+}
+
 function signalPolicy(currentRun, opts) {
   const repo = String(opts.repo || "");
   const workflowPath = String(currentRun.path || currentRun.workflow_path || opts.workflowPath || "");
   const tradingPath = isTradingPathWorkflow(repo, workflowPath);
+  const immediateSchedule = !tradingPath && isImmediateScheduleWorkflow(currentRun, repo, workflowPath);
   const threshold = Number.isInteger(opts.threshold) && opts.threshold >= 1
     ? opts.threshold
-    : (tradingPath ? 1 : 2);
+    : (tradingPath || immediateSchedule ? 1 : 2);
   return { threshold, tradingPath };
 }
 
@@ -261,13 +267,15 @@ export async function resolveWorkflowRunAlert(
   const conclusion = String(run.conclusion || "");
   if (conclusion !== "success" && !ALERT_WORKFLOW_CONCLUSIONS.has(conclusion)) return null;
 
-  const tradingPath = isTradingPathWorkflow(repo, run.path || run.workflow_path || "");
+  const workflowPath = run.path || run.workflow_path || "";
+  const tradingPath = isTradingPathWorkflow(repo, workflowPath);
+  const immediateSchedule = !tradingPath && isImmediateScheduleWorkflow(run, repo, workflowPath);
   const runs = await workflowHistory(env, repo, run, defaultBranch, fetchImpl);
 
   if (runs === null) {
     // Without run history (e.g. unconfigured GitHub App creds or transient API outage):
-    // alert fail-closed only for trading-path failures; never alert unverified single flakes or recoveries.
-    if (ALERT_WORKFLOW_CONCLUSIONS.has(conclusion) && tradingPath) {
+    // alert fail-closed only for threshold=1 workflows; never alert unverified single flakes or recoveries.
+    if (ALERT_WORKFLOW_CONCLUSIONS.has(conclusion) && (tradingPath || immediateSchedule)) {
       return formatWorkflowAlert(repo, run, locale, { consecutiveFailures: 1 });
     }
     return null;
