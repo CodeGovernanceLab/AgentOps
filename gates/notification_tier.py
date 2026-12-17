@@ -930,6 +930,7 @@ _MODE_RANK = {"local": 0, "report-only": 1, "enforce": 2}
 _AI_REVIEW_RANK = {"advisory": 0, "required": 1}
 _SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}  # higher blocks more severities -> stricter
 _DEP_MAJOR_RANK = {"review": 0, "owner": 1}
+_DEPLOY_URGENCY_RANK = {"daily_digest": 0, "immediate": 1}
 
 _STRICTER_WHEN_TRUE_DEFAULTS = {
     "require_owner_approval_on_r2": False,
@@ -1019,6 +1020,17 @@ def _compare_policy_dicts(base: dict, head: dict, prefix: str = "") -> tuple[boo
                 uncertain.append(f"{full_key} unknown dependabot_major transition")
             elif hr < br:
                 loosened.append(f"{full_key} loosened ({bval or 'review'} -> {hval or 'review'})")
+            elif hr > br:
+                tightened = True
+            continue
+
+        if key == "merge_deploys_urgency":
+            br = _DEPLOY_URGENCY_RANK.get(str(bval).strip().lower() if in_base else "immediate")
+            hr = _DEPLOY_URGENCY_RANK.get(str(hval).strip().lower() if in_head else "immediate")
+            if br is None or hr is None:
+                uncertain.append(f"{full_key} unknown merge_deploys_urgency transition")
+            elif hr < br:
+                loosened.append(f"{full_key} loosened ({bval or 'immediate'} -> {hval or 'immediate'})")
             elif hr > br:
                 tightened = True
             continue
@@ -1165,8 +1177,8 @@ def _parse_codeowners(text: str) -> list[tuple[str, set[str]]] | None:
         if not line or line.startswith("#"):
             continue
         parts = line.split()
-        if len(parts) < 2:
-            return None
+        if not parts:
+            continue
         pattern = parts[0]
         owners = set(parts[1:])
         rules.append((pattern, owners))
@@ -1181,8 +1193,19 @@ def _pattern_could_override(narrow: str, broad: str) -> bool:
     return n == b or n.startswith(b + "/") or "*" in broad or "*" in narrow
 
 
-def analyze_codeowners_change(base_text: str | None, head_text: str | None) -> tuple[str, list[str]]:
-    """Classify a CODEOWNERS change; accounts for last-match-wins override semantics."""
+def _is_removed_exact_path(pattern: str, removed_paths: set[str]) -> bool:
+    if not removed_paths or any(ch in pattern for ch in "*?[") or pattern.endswith("/"):
+        return False
+    return pattern.lstrip("/") in removed_paths
+
+
+def analyze_codeowners_change(
+    base_text: str | None,
+    head_text: str | None,
+    *,
+    removed_files: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> tuple[str, list[str]]:
+    """Classify a CODEOWNERS change; accounts for last-match-wins and ownerless exemptions."""
     if not isinstance(base_text, str) or not isinstance(head_text, str):
         return "uncertain", ["missing base or head CODEOWNERS content"]
     base_rules = _parse_codeowners(base_text)
@@ -1191,6 +1214,7 @@ def analyze_codeowners_change(base_text: str | None, head_text: str | None) -> t
         return "uncertain", ["unparsable CODEOWNERS syntax"]
     if base_rules == head_rules:
         return "noop", []
+    removed_paths = {str(p).lstrip("/") for p in (removed_files or ()) if str(p).strip()}
     base_by_pattern: dict[str, set[str]] = {}
     for pat, owners in base_rules:
         base_by_pattern[pat] = set(owners)
@@ -1200,6 +1224,8 @@ def analyze_codeowners_change(base_text: str | None, head_text: str | None) -> t
 
     for pat, old_owners in base_by_pattern.items():
         if pat not in head_by_pattern:
+            if not old_owners or _is_removed_exact_path(pat, removed_paths):
+                continue
             return "loosen", [f"CODEOWNERS removed pattern `{pat}`"]
         removed_owners = old_owners - head_by_pattern[pat]
         if removed_owners:
@@ -1311,7 +1337,7 @@ DOC_ONLY_EXCLUDED_RE = re.compile(
     r"(?:^|/)policy[^/]*\.json$|(?:^|/)CODEOWNERS$",
     re.I,
 )
-_DOWNGRADE_REPO_CATEGORIES = frozenset({"coordinator_self", "production_deploy"})
+_DOWNGRADE_REPO_CATEGORIES = frozenset({"coordinator_self", "production_deploy", "static_site_deploy"})
 
 
 def is_protected_path(path: str, extra_red_paths: list[str] | tuple[str, ...] = ()) -> bool:
@@ -1449,7 +1475,13 @@ def classify_pr_tier(
     if is_coordinator_repo:
         mark(TIER_RED, "changes the coordinator itself; owner approval needed", "coordinator_self")
     if pol.get("merge_deploys"):
-        mark(TIER_RED, "merging this repository deploys; owner approval needed", "production_deploy")
+        if (
+            str(pol.get("merge_deploys_urgency") or "").strip().lower() == URGENCY_DAILY_DIGEST
+            and not is_funds_path_repo(repo, pol)
+        ):
+            mark(TIER_RED, "merging this static site publishes; owner approval batched in daily digest", "static_site_deploy")
+        else:
+            mark(TIER_RED, "merging this repository deploys; owner approval needed", "production_deploy")
     repo_level_done = True
 
     if not isinstance(pr_files, list) or not pr_files:
@@ -1652,7 +1684,16 @@ def classify_pr_tier(
                     mark(TIER_RED, f"uncertain governance change in `{fname}`: {'; '.join(pol_reasons)}", "uncertain", is_uncertain=True)
                 continue
             if CODEOWNERS_PATH_RE.match(fname):
-                verdict, co_reasons = analyze_codeowners_change(base_contents.get(fname), head_contents.get(fname))
+                removed_files = {
+                    str(item.get("filename") or "")
+                    for item in pr_files
+                    if str(item.get("status") or "") == "removed"
+                }
+                verdict, co_reasons = analyze_codeowners_change(
+                    base_contents.get(fname),
+                    head_contents.get(fname),
+                    removed_files=removed_files,
+                )
                 if verdict in ("tighten", "noop"):
                     mark(TIER_YELLOW, f"CODEOWNERS tightening in `{fname}`", "governance_tighten")
                 elif verdict == "loosen":
@@ -1714,6 +1755,22 @@ def classify_pr_tier(
             categories -= _DOWNGRADE_REPO_CATEGORIES
             categories.add(f"{kind}_only_downgrade")
             reasons.append(f"{kind}-only change; RED downgraded to YELLOW")
+
+    # Quiet auto-merge (GREEN) for Dependabot pure trusted-action SHA pin bumps
+    # on non-funds, non-deploy, non-coordinator repos.
+    if (
+        tier == TIER_YELLOW
+        and not uncertain
+        and not is_coordinator_repo
+        and not pol.get("merge_deploys")
+        and not is_funds_path_repo(repo, pol)
+        and dependabot_kind is not None
+        and dependabot_kind in set(pol.get("dependabot_auto", ["patch", "minor"]))
+        and categories == {"trusted_action_sha_pin"}
+    ):
+        tier = TIER_GREEN
+        categories = {"dependabot_patch_minor", "trusted_action_sha_pin"}
+        reasons.append("Dependabot trusted-action SHA pin bump; downgraded to GREEN")
 
     if not reasons:
         if "dependabot_patch_minor" in categories:
