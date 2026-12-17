@@ -1,6 +1,7 @@
 import {
   PRODUCTION_NON_SCHEDULE_WORKFLOW_FILES,
   lookupIgnoredWorkflow,
+  lookupImmediateScheduleWorkflow,
   lookupTradingPathWorkflow,
   normalizeWorkflowFile,
 } from "./alert_registries.js";
@@ -104,12 +105,13 @@ function runKey(r) {
   return r.id != null ? String(r.id) : `${r.updated_at || r.created_at || ""}:${r.conclusion || ""}`;
 }
 
-function orderedRuns(runs, currentRun) {
+function orderedRuns(runs, currentRun, scheduleOnly = false) {
   // Merge currentRun into history, keep completed non-ignored runs with terminal conclusions, sort newest-first.
   const byId = new Map();
   const addRun = (r) => {
     if (!r || typeof r !== "object") return;
     if (IGNORED_ALERT_WORKFLOW_EVENTS.has(r.event || "")) return;
+    if (scheduleOnly && String(r.event || "") !== "schedule") return;
     const c = String(r.conclusion || "");
     if (c !== "success" && !ALERT_WORKFLOW_CONCLUSIONS.has(c)) return;
     const key = runKey(r);
@@ -128,21 +130,26 @@ function orderedRuns(runs, currentRun) {
   return ordered;
 }
 
+function isImmediateScheduleWorkflow(run, repo = "", workflowPath = "") {
+  return String(run?.event || "") === "schedule" && Boolean(lookupImmediateScheduleWorkflow(repo, workflowPath));
+}
+
 function signalPolicy(currentRun, opts) {
   const repo = String(opts.repo || "");
   const workflowPath = String(currentRun.path || currentRun.workflow_path || opts.workflowPath || "");
   const tradingPath = isTradingPathWorkflow(repo, workflowPath);
+  const immediateSchedule = !tradingPath && isImmediateScheduleWorkflow(currentRun, repo, workflowPath);
   const threshold = Number.isInteger(opts.threshold) && opts.threshold >= 1
     ? opts.threshold
-    : (tradingPath ? 1 : 2);
-  return { threshold, tradingPath };
+    : (tradingPath || immediateSchedule ? 1 : 2);
+  return { threshold, tradingPath, scheduleOnly: immediateSchedule };
 }
 
 export function evaluateRuntimeWorkflowSignal(runs, currentRun, opts = {}) {
   if (!currentRun || typeof currentRun !== "object") {
     return { action: "suppress", reason: "missing_run", threshold: 2 };
   }
-  const { threshold, tradingPath } = signalPolicy(currentRun, opts);
+  const { threshold, tradingPath, scheduleOnly } = signalPolicy(currentRun, opts);
   const curConclusion = String(currentRun.conclusion || "");
   const isFailure = ALERT_WORKFLOW_CONCLUSIONS.has(curConclusion);
   const isSuccess = curConclusion === "success";
@@ -150,7 +157,7 @@ export function evaluateRuntimeWorkflowSignal(runs, currentRun, opts = {}) {
     return { action: "suppress", reason: "non_terminal_conclusion", threshold, tradingPath };
   }
 
-  const ordered = orderedRuns(runs, currentRun);
+  const ordered = orderedRuns(runs, currentRun, scheduleOnly);
   const curKey = runKey(currentRun);
   const curIdx = ordered.findIndex(r => runKey(r) === curKey);
   if (curIdx < 0) return { action: "suppress", reason: "not_found", threshold, tradingPath };
@@ -261,13 +268,15 @@ export async function resolveWorkflowRunAlert(
   const conclusion = String(run.conclusion || "");
   if (conclusion !== "success" && !ALERT_WORKFLOW_CONCLUSIONS.has(conclusion)) return null;
 
-  const tradingPath = isTradingPathWorkflow(repo, run.path || run.workflow_path || "");
+  const workflowPath = run.path || run.workflow_path || "";
+  const tradingPath = isTradingPathWorkflow(repo, workflowPath);
+  const immediateSchedule = !tradingPath && isImmediateScheduleWorkflow(run, repo, workflowPath);
   const runs = await workflowHistory(env, repo, run, defaultBranch, fetchImpl);
 
   if (runs === null) {
     // Without run history (e.g. unconfigured GitHub App creds or transient API outage):
-    // alert fail-closed only for trading-path failures; never alert unverified single flakes or recoveries.
-    if (ALERT_WORKFLOW_CONCLUSIONS.has(conclusion) && tradingPath) {
+    // alert fail-closed only for threshold=1 workflows; never alert unverified single flakes or recoveries.
+    if (ALERT_WORKFLOW_CONCLUSIONS.has(conclusion) && (tradingPath || immediateSchedule)) {
       return formatWorkflowAlert(repo, run, locale, { consecutiveFailures: 1 });
     }
     return null;

@@ -2,12 +2,14 @@
 //
 // Policy:
 // 1. TRADING_PATH_WORKFLOWS (explicit repo + workflow file): alert on 1st failure.
-// 2. IGNORED_WORKFLOW_REGISTRY + GLOBAL_IGNORED_WORKFLOW_FILES (explicit with reasons):
+// 2. IMMEDIATE_SCHEDULE_WORKFLOWS (explicit low-frequency schedules): alert on 1st
+//    scheduled failure so multi-day cadences do not wait days for a second failure.
+// 3. IGNORED_WORKFLOW_REGISTRY + GLOBAL_IGNORED_WORKFLOW_FILES (explicit with reasons):
 //    never page Telegram (research, observation, docs, CI, audit, digest, report, autofix).
-// 3. Fail-safe default for `schedule` on the default branch: EVERY scheduled workflow NOT
+// 4. Fail-safe default for `schedule` on the default branch: EVERY scheduled workflow NOT
 //    explicitly ignored alerts after 2 consecutive failures, with per-signal UTC-day dedupe
 //    and 1 recovery notice.
-// 4. Non-schedule (`push` / `workflow_dispatch` / `repository_dispatch`) on default branch:
+// 5. Non-schedule (`push` / `workflow_dispatch` / `repository_dispatch`) on default branch:
 //    alerts only for explicit trading-path or production deploy/runtime workflow files.
 
 export function normalizeWorkflowFile(workflowPath = "") {
@@ -71,6 +73,17 @@ export const TRADING_PATH_WORKFLOW_ENTRIES = Object.freeze([
 ]);
 
 export const TRADING_PATH_WORKFLOWS = buildRegistryMap(TRADING_PATH_WORKFLOW_ENTRIES);
+
+// Explicit low-frequency scheduled workflows (threshold = 1 failure on `schedule` only).
+export const IMMEDIATE_SCHEDULE_WORKFLOW_ENTRIES = Object.freeze([
+  {
+    repo: "PigbibiGovOps/12345HotlineBots",
+    file: "guangdong-event.yml",
+    reason: "Mon/Wed/Fri recruitment event queue where threshold=2 delays alerts by 2-3 days",
+  },
+]);
+
+export const IMMEDIATE_SCHEDULE_WORKFLOWS = buildRegistryMap(IMMEDIATE_SCHEDULE_WORKFLOW_ENTRIES);
 
 // Standard governance, CI, and security scan filenames ignored across all repositories.
 export const GLOBAL_IGNORED_WORKFLOW_FILES = new Map([
@@ -170,6 +183,11 @@ export const PRODUCTION_NON_SCHEDULE_WORKFLOW_FILES = new Set([
 export function lookupTradingPathWorkflow(repo = "", workflowPath = "") {
   const key = workflowRegistryKey(repo, workflowPath);
   return key ? TRADING_PATH_WORKFLOWS.get(key) || null : null;
+}
+
+export function lookupImmediateScheduleWorkflow(repo = "", workflowPath = "") {
+  const key = workflowRegistryKey(repo, workflowPath);
+  return key ? IMMEDIATE_SCHEDULE_WORKFLOWS.get(key) || null : null;
 }
 
 export function lookupIgnoredWorkflow(repo = "", workflowPath = "") {

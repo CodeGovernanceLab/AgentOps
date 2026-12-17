@@ -2,8 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   IGNORED_WORKFLOW_ENTRIES,
+  IMMEDIATE_SCHEDULE_WORKFLOW_ENTRIES,
   TRADING_PATH_WORKFLOW_ENTRIES,
   lookupIgnoredWorkflow,
+  lookupImmediateScheduleWorkflow,
   lookupTradingPathWorkflow,
 } from "../src/alert_registries.js";
 import {
@@ -82,6 +84,7 @@ test("fail-safe schedule selection covers all required production and business s
     ["QuantStrategyLab/UsEquitySnapshotPipelines", "daily-research-schedule-watchdog.yml", "Daily Research Schedule Watchdog"],
     ["Pigbibi/GoogleVoicePulseBot", "main.yml", "Google Voice Keep Alive & Auto Log"],
     ["Pigbibi/TelecomMonthlyClaim", "monthly-claim.yml", "Monthly Beijing Telecom Claim"],
+    ["PigbibiGovOps/12345HotlineBots", "guangdong-main.yml", "广东 - 主体分类统一举报"],
     ["PigbibiGovOps/12345HotlineBots", "guangzhou-main.yml", "广州 - 12345 自动化举报任务"],
     ["PigbibiGovOps/MedicalClaimAssistant", "outpatient-claim-submit.yml", "outpatient-claim-submit"],
     ["PigbibiGovOps/RecordingArchiveAssistant", "archive-recordings.yml", "Archive Xiaomi recordings"],
@@ -127,6 +130,51 @@ test("fail-safe schedule selection covers all required production and business s
     ),
     true,
   );
+});
+
+test("IMMEDIATE_SCHEDULE_WORKFLOWS alerts on 1st scheduled failure without treating workflow_dispatch as trading-path", () => {
+  assert.ok(IMMEDIATE_SCHEDULE_WORKFLOW_ENTRIES.length >= 1);
+  assert.ok(IMMEDIATE_SCHEDULE_WORKFLOW_ENTRIES.every((e) => typeof e.reason === "string" && e.reason.trim().length >= 5));
+
+  const repo = "PigbibiGovOps/12345HotlineBots";
+  const path = ".github/workflows/guangdong-event.yml";
+  assert.ok(lookupImmediateScheduleWorkflow(repo, path));
+  assert.equal(isTradingPathWorkflow(repo, path), false);
+  assert.equal(
+    shouldAlertWorkflowRun({ name: "广东 - 招聘事件举报", path, conclusion: "failure", event: "schedule", head_branch: "main" }, "", "main", repo),
+    true,
+  );
+  assert.equal(
+    shouldAlertWorkflowRun({ name: "广东 - 招聘事件举报", path, conclusion: "failure", event: "workflow_dispatch", head_branch: "main" }, "", "main", repo),
+    false,
+  );
+
+  const first = evaluateRuntimeWorkflowSignal(
+    [],
+    { id: 10, name: "广东 - 招聘事件举报", path, conclusion: "failure", event: "schedule", updated_at: "2026-12-17T03:38:00Z" },
+    { repo },
+  );
+  assert.equal(first.action, "alert");
+  assert.equal(first.threshold, 1);
+  assert.equal(first.tradingPath, false);
+
+  // Earlier suppressed workflow_dispatch failure on the same UTC day must not consume the scheduled alert.
+  const afterManualFailure = evaluateRuntimeWorkflowSignal(
+    [{ id: 9, name: "广东 - 招聘事件举报", path, conclusion: "failure", event: "workflow_dispatch", updated_at: "2026-12-17T01:00:00Z" }],
+    { id: 10, name: "广东 - 招聘事件举报", path, conclusion: "failure", event: "schedule", updated_at: "2026-12-17T03:38:00Z" },
+    { repo },
+  );
+  assert.equal(afterManualFailure.action, "alert");
+  assert.equal(afterManualFailure.consecutiveFailures, 1);
+  assert.equal(afterManualFailure.threshold, 1);
+
+  const recovered = evaluateRuntimeWorkflowSignal(
+    [{ id: 10, name: "广东 - 招聘事件举报", path, conclusion: "failure", event: "schedule", updated_at: "2026-12-17T03:38:00Z" }],
+    { id: 11, name: "广东 - 招聘事件举报", path, conclusion: "success", event: "schedule", updated_at: "2026-12-18T09:40:00Z" },
+    { repo },
+  );
+  assert.equal(recovered.action, "recover");
+  assert.equal(recovered.threshold, 1);
 });
 
 test("IGNORED_WORKFLOW_REGISTRY suppresses research, observation, audit, docs, CI, and Run Russell Live Ledger with reasons", () => {
