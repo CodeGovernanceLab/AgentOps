@@ -126,14 +126,10 @@ in Telegram without opening GitHub:
      - Additional minimum permissions for **GitHub Environment deploy approvals**
        (`POST /repos/{owner}/{repo}/actions/runs/{run_id}/pending_deployments`):
        `Actions: Read-only`, `Deployments: Read and write`.
-3. **`coordinator` environment secrets**:
-   - `AGENTOPS_BRIEF_API_KEY`: existing API key for the read-only brief/fallback model
-   - Cross-environment secrets (`OPENCODE_API_KEY` from `builder`; `OPENAI_API_KEY`,
-     `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` from `QuantAIService` `ai-monthly-ops`) are
-     **not** copied into `coordinator` automatically. Without them, YELLOW Vendor B uses
-     existing `AGENTOPS_BRIEF_*` (priority 4), and `.github/workflows/monthly-audit.yml`
-     runs deterministic rule re-audit plus `AGENTOPS_BRIEF_*` under `QuantAIService`'s
-     `union_of_blockers_no_majority_override` contract.
+3. **Central AI gateway & zero dispersed LLM keys**:
+   - Neither `coordinator` nor `builder` environments store upstream vendor LLM API keys (`AGENTOPS_BRIEF_API_KEY` and `OPENCODE_API_KEY` are retired).
+   - `.github/workflows/autoland.yml`, `.github/workflows/monthly-audit.yml`, and `.github/workflows/builder-autofix.yml` all mint short-lived tokens from the central AI gateway (`CodeGovernanceLab/AiTaskService` / `cgl-ai-gateway`) via GitHub Actions OIDC (`id-token: write`, `refs/heads/main`, repository variable `AI_GATEWAY_URL`).
+   - `.github/workflows/monthly-audit.yml` runs deterministic rule re-audit plus multi-model gateway review under the `union_of_blockers_no_majority_override` contract.
 4. **Telegram card tiers**:
    - Every Owner Decision Card carries its tier (`🔴 RED` or `🟡 YELLOW`). Missing or
      unrecognized tiers default to `RED`. `GREEN` cards are never sent (weekly report only).

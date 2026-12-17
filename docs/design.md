@@ -210,7 +210,7 @@ unreadable policy, or unknown keys), Autoland **defaults to `RED`**.
 | Tier | Scope | Handling | Notification |
 | --- | --- | --- | --- |
 | **RED** | Money/trading (live switches, limits, approval files, frozen items `v2_policy_v1.json` / `FuseControl/goldens/`, risk tier, and any funds-path deny-list change from `docs/ai-maintenance.md` that lacks positive GitHub push-activity proof from the Builder App or Owner, or triggers any unattended signal), production deploys (`merge_deploys`, deploy workflows/infra), secrets/IAM, any change that loosens a safety or governance rule, changes to the Coordinator repository itself, or uncertain classification | Always the Owner (`owner-approved`); an independent AI pre-audit writes the plain-language brief while the decision stays human | Immediate single Owner Decision Card showing `[RED]` |
-| **YELLOW** | Governance changes that strictly tighten rules or only touch docs (without weakening mandatory rules), SHA-only pin bumps of trusted actions (`CodeGovernanceLab/PrGovernance`, `actions/*`, `github/*`, or default-branch configured `trusted_actions`), workflow version bumps, or adding an unprivileged read-only CI workflow | Auto-approve and merge without a card when CI is green **and** two independent AI reviewers from different vendors (Vendor A = Codex connector `openai`; Vendor B = first available non-OpenAI reviewer in order: OpenCode `review_cross` → OpenCode `review_primary` → Anthropic/Gemini via QuantAIService roster + budget admission → `AGENTOPS_BRIEF_*`, with runtime vendor derived from the resolved model id on every run) both report no HIGH/blocking finding on the same head. **Never loop** and **capped** (at most 1 review per vendor per `head_sha`, daily YELLOW cap, monthly budget ceiling; hitting any cap escalates immediately without queueing or retries) | No card when auto-approved (listed in weekly report); immediate single card showing `[YELLOW]` if either reviewer reports HIGH/blocking, they disagree, 2 distinct vendors cannot be verified, or a cap is hit (upgraded to `[RED]` if a reviewer flags `should_be_red`) |
+| **YELLOW** | Governance changes that strictly tighten rules or only touch docs (without weakening mandatory rules), SHA-only pin bumps of trusted actions (`CodeGovernanceLab/PrGovernance`, `actions/*`, `github/*`, or default-branch configured `trusted_actions`), workflow version bumps, or adding an unprivileged read-only CI workflow | Auto-approve and merge without a card when CI is green **and** two independent AI reviewers from different vendors (Vendor A = Codex connector `openai`; Vendor B = non-OpenAI reviewer via the central AI gateway `cgl-ai-gateway` `review` scenario authenticated with GitHub Actions OIDC, with runtime vendor derived from the resolved model id on every run) both report no HIGH/blocking finding on the same head. **Never loop** and **capped** (at most 1 review per vendor per `head_sha`, daily YELLOW cap, monthly budget ceiling; hitting any cap escalates immediately without queueing or retries) | No card when auto-approved (listed in weekly report); immediate single card showing `[YELLOW]` if either reviewer reports HIGH/blocking, they disagree, 2 distinct vendors cannot be verified, or a cap is hit (upgraded to `[RED]` if a reviewer flags `should_be_red`) |
 | **GREEN** | Ordinary code, ordinary docs, verified patch/minor dependency updates, and Coordinator-supervised business PRs (including IB/QPK funds-path code with positive GitHub push-activity proof from the Builder App or Owner and no unattended signal, which merge via `agent-approved` after CI passes; AI review remains advisory by default) | Existing Autoland auto-merge once CI and policy checks pass | No card; listed in the weekly merge report (`bin/agentops-weekly-report`, `.github/workflows/weekly-report.yml`) |
 
 Hardened funds-path supervision proof (`verify_supervised_push_proof` and
@@ -239,13 +239,12 @@ Hardened funds-path supervision proof (`verify_supervised_push_proof` and
   comment.
 
 Post-merge assurance: the **monthly multi-model audit** (`bin/agentops-monthly-audit`,
-`.github/workflows/monthly-audit.yml`) stays in `AgentOps` (to keep cross-org
-`COORDINATOR_PRIVATE_KEY` isolated and prevent private-repo diffs from crossing
-into `QuantAIService`'s public monthly issue), while reusing `QuantAIService`'s
-exact monthly audit contract: `union_of_blockers_no_majority_override`,
-`monthly-audit-models.json` roster format (`standard`/`complex` + `rate_caps`),
-verbatim quote-verified consensus/blocker grouping, `summary_markdown` without
-raw model prose, and secret/private-repo redaction rules.
+`.github/workflows/monthly-audit.yml`) runs in `AgentOps` (keeping cross-org
+`COORDINATOR_PRIVATE_KEY` isolated and private-repo diffs redacted) and calls
+the central AI gateway (`cgl-ai-gateway`) via GitHub Actions OIDC under the
+`union_of_blockers_no_majority_override` contract: verbatim quote-verified
+consensus/blocker grouping, `summary_markdown` without raw model prose, and
+secret/private-repo redaction rules.
 
 Note on strict repositories: if a repository's `risk-gate` policy strictly
 demands `owner-approved` (without `or agent-approved`) on a `YELLOW` path,
