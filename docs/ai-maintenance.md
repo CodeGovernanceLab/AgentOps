@@ -10,7 +10,7 @@ AI maintains the system; it never makes trading decisions. Orders are computed o
 ## Pipeline
 1. **Detect** — heartbeats, runtime guards, daily digest, platform health monitor, credential-expiry calendar, CI failures, Dependabot. Any anomaly opens one issue (deduplicated per signal per day).
 2. **Diagnose** — the issue triggers the matching allowlisted read-only diagnostic through `agentops-builder ops run` (e.g. heartbeat failure → `diagnose-account-facts-coverage.yml`); results are posted back to the issue, redacted.
-3. **Fix (level 1, unattended)** — the existing autofix agents (AgentOps `builder-autofix`, QuantAIService weekly `ai-fix`) may open a PR only inside the allowed scope below. The PR goes through the normal gates; Autoland merges only R0/R1 and clean R2 outside the funds-path deny-list.
+3. **Fix (level 1, unattended)** — the unattended autofix agent (`AgentOps` `builder-autofix`, authenticated to the central AI gateway `cgl-ai-gateway` via GitHub Actions OIDC) may open a PR only inside the allowed scope below. The PR goes through the normal gates; Autoland merges only R0/R1 and clean R2 outside the funds-path deny-list.
 4. **Escalate (level 2)** — anything outside the scope, any failed fix, or two consecutive failures of the same signal → `needs-human` plus a plain-language Telegram card: what happened, impact, recommended action, risk. The Owner approves or rejects.
 
 ## Scope table
@@ -35,6 +35,6 @@ Level 1 uses the cheap gateway models; the monthly cross-model audit is the only
 
 ## Implementation steps (Batch 1, no trading-code change)
 1. Adopt this document (AgentOps docs; Owner approval because it is governance).
-2. Add the funds-path deny-list to the unattended autofix agents (AgentOps `builder-autofix`, QuantAIService `ai-fix`): matching PRs → `needs-human` + risk card.
+2. Add the funds-path deny-list to the unattended autofix agent (`AgentOps` `builder-autofix`): matching PRs → `needs-human` + risk card.
 3. Wire detect → issue → allowlisted diagnostic → issue comment.
 4. Telegram card one-tap approve/reject (previously planned after Stage A; moved forward).
