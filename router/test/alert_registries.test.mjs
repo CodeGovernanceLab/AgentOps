@@ -158,6 +158,16 @@ test("IMMEDIATE_SCHEDULE_WORKFLOWS alerts on 1st scheduled failure without treat
   assert.equal(first.threshold, 1);
   assert.equal(first.tradingPath, false);
 
+  // Earlier suppressed workflow_dispatch failure on the same UTC day must not consume the scheduled alert.
+  const afterManualFailure = evaluateRuntimeWorkflowSignal(
+    [{ id: 9, name: "广东 - 招聘事件举报", path, conclusion: "failure", event: "workflow_dispatch", updated_at: "2026-12-17T01:00:00Z" }],
+    { id: 10, name: "广东 - 招聘事件举报", path, conclusion: "failure", event: "schedule", updated_at: "2026-12-17T03:38:00Z" },
+    { repo },
+  );
+  assert.equal(afterManualFailure.action, "alert");
+  assert.equal(afterManualFailure.consecutiveFailures, 1);
+  assert.equal(afterManualFailure.threshold, 1);
+
   const recovered = evaluateRuntimeWorkflowSignal(
     [{ id: 10, name: "广东 - 招聘事件举报", path, conclusion: "failure", event: "schedule", updated_at: "2026-12-17T03:38:00Z" }],
     { id: 11, name: "广东 - 招聘事件举报", path, conclusion: "success", event: "schedule", updated_at: "2026-12-18T09:40:00Z" },
