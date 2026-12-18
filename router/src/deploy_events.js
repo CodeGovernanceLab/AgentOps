@@ -11,6 +11,13 @@ function deploymentEvent(event, p) {
   if (event === "workflow_job" && p.action === "waiting") {
     return { type: "waiting", ...waitingTarget(p) };
   }
+  if (event === "workflow_job" && p.action === "in_progress") {
+    const job = p.workflow_job;
+    return {
+      type: "in_progress", repo: p.repository?.full_name,
+      runId: Number(job?.run_id), attempt: job?.run_attempt,
+    };
+  }
   if (p.action !== "completed") return null;
   const job = event === "workflow_job";
   const data = p[event];

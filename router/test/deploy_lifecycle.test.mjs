@@ -188,7 +188,7 @@ test("one approval survives racing confirms, waiting retries and stale buttons, 
   assert.equal(w.answerCallbackQuery.at(-1).show_alert, false);
 });
 
-test("cancel invalidates the confirmation and an externally reviewed first tap only toasts", async t => {
+test("cancel invalidates the confirmation and an externally reviewed tap clears stale buttons", async t => {
   const w = fixture(t);
   await w.wait();
   await w.tap(w.sendMessage[0]);
@@ -199,8 +199,25 @@ test("cancel invalidates the confirmation and an externally reviewed first tap o
   w.pending = [];
   await w.tap(w.last(), 1);
   assert.equal(w.answerCallbackQuery.at(-1).show_alert, false);
-  assert.equal(w.editMessageText.length, 2);
+  assert.equal(w.editMessageText.length, 3);
+  checkCard(w.last(), "✅ 已处理，无需操作");
+  assert.deepEqual(w.last().reply_markup.inline_keyboard, []);
   assert.equal(w.reviews.length, 0);
+});
+
+test("workflow_job in_progress automatically clears buttons when approved externally", async t => {
+  const w = fixture(t);
+  await w.wait();
+  assert.equal(w.sendMessage[0].reply_markup.inline_keyboard[0].length, 2);
+  w.pending = [];
+  await github(w.env, "workflow_job", {
+    action: "in_progress", workflow_job: { run_id: runId, run_attempt: 1 },
+  });
+  assert.equal(w.editMessageText.length, 1);
+  checkCard(w.last(), "✅ 已处理，无需操作");
+  assert.deepEqual(w.last().reply_markup.inline_keyboard, []);
+  await w.done("success");
+  checkCard(w.last(), "✅ 部署成功");
 });
 
 test("failed job names are retained until the run finishes", async t => {

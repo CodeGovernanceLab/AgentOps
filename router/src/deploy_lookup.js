@@ -96,6 +96,14 @@ export async function resolveDeploymentApprovalAlert(env, p, fetchImpl = fetch, 
 
 export const FAILED = new Set(["failure", "timed_out", "startup_failure", "action_required"]);
 
+export async function pendingEnvIds(env, { repo, runId }, fetchImpl) {
+  const token = await readToken(env, repo, fetchImpl);
+  if (!token) return null;
+  const pending = await gh(fetchImpl, "GET", `/repos/${repo}/actions/runs/${runId}/pending_deployments`, token);
+  if (!Array.isArray(pending)) return null;
+  return new Set(pending.map(p => Number(p?.environment?.id)).filter(n => Number.isSafeInteger(n) && n > 0));
+}
+
 export async function failedJob(env, { repo, runId, attempt }, fetchImpl) {
   const token = await readToken(env, repo, fetchImpl);
   if (!token) return "";
