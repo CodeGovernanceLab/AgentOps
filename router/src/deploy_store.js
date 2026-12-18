@@ -5,7 +5,7 @@ import {
   buildDeployApprovalCardPayload, buildDeployConfirmation, buildDeployInitialKeyboard,
   CONFIRM_TTL_SEC, INITIAL_TTL_SEC, renderDeployCard,
 } from "./deploy_card.js";
-import { FAILED, failedJob, pendingCards } from "./deploy_lookup.js";
+import { FAILED, failedJob, pendingCards, pendingEnvIds } from "./deploy_lookup.js";
 import { checkAndReview, stale } from "./deploy_review.js";
 
 const key = card => "env:" + card.envId;
@@ -95,7 +95,12 @@ export async function reviewDeployment(storage, env, args, fetchImpl) {
   if (current && (current.chatId !== chat(env) || !matchesButton(current, args))) return stale(args.locale);
   if (storage && !current && !args.legacy) return stale(args.locale);
   const live = await checkAndReview(env, args, current, fetchImpl);
-  if (live.error) return live.error;
+  if (live.error) {
+    if (live.resolvedState && current && (current.state === "waiting" || confirmation(current.state))) {
+      await publish(storage, env, { ...current, state: live.resolvedState }, fetchImpl);
+    }
+    return live.error;
+  }
   // Adopt a signed pre-upgrade card only after validating it against GitHub.
   const card = current || {
     ...buildDeployApprovalCardPayload({ ...args, headSha: live.head, envName: live.envName }, args.locale),
@@ -144,8 +149,28 @@ async function updateResult(storage, env, card, args, fetchImpl) {
   return true;
 }
 
+async function reconcileInProgress(storage, env, args, fetchImpl) {
+  const cards = await storage.list({ prefix: "env:" });
+  const active = [...cards.values()].filter(card =>
+    card.chatId === chat(env) && card.messageId
+    && (card.state === "waiting" || confirmation(card.state))
+    && (!args.attempt || args.attempt === card.attempt),
+  );
+  if (!active.length) return false;
+  const stillPending = await pendingEnvIds(env, args, fetchImpl).catch(() => null);
+  if (!stillPending) return false;
+  let edited = false;
+  for (const card of active) {
+    if (stillPending.has(card.envId)) continue;
+    await publish(storage, env, { ...card, state: "resolved" }, fetchImpl);
+    edited = true;
+  }
+  return edited;
+}
+
 export async function handleDeployment(storage, env, args, fetchImpl = fetch) {
   if (args.type === "review") return reviewDeployment(storage, env, args, fetchImpl);
+  if (args.type === "in_progress") return reconcileInProgress(storage, env, args, fetchImpl);
   if (args.type !== "waiting") return complete(storage, env, args, fetchImpl);
   const cards = await pendingCards(env, args, fetchImpl);
   let sent = false;

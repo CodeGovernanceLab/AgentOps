@@ -44,6 +44,7 @@ const LABELS = new Map([
 const COPY = {
   zh: {
     waiting: "🚀 部署待批", approved: "✅ 已批准，部署中", rejected: "❌ 已拒绝部署",
+    resolved: "✅ 已处理，无需操作",
     success: "✅ 部署成功", failure: "❌ 部署失败", cancelled: "⚠️ 部署已取消",
     a: "✅ 批准", r: "❌ 拒绝", A: "✅ 确认批准", R: "❌ 确认拒绝", x: "取消",
     confirmApprove: "⚠️ 确认批准部署？", confirmReject: "⚠️ 确认拒绝部署？",
@@ -51,6 +52,7 @@ const COPY = {
   },
   en: {
     waiting: "🚀 Deploy approval", approved: "✅ Approved, deploying", rejected: "❌ Deployment rejected",
+    resolved: "✅ Handled, nothing to do",
     success: "✅ Deployment succeeded", failure: "❌ Deployment failed", cancelled: "⚠️ Deployment cancelled",
     a: "✅ Approve", r: "❌ Reject", A: "✅ Confirm approval", R: "❌ Confirm rejection", x: "Cancel",
     confirmApprove: "⚠️ Approve deployment?", confirmReject: "⚠️ Reject deployment?",
