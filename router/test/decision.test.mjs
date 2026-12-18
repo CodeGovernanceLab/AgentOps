@@ -49,7 +49,7 @@ test("telegramAlert: parses the card Autoland generates, honors login and owner 
     issue: { number: 7, title: "x".repeat(500), pull_request: {}, html_url: "https://github.com/o/r/pull/7" },
     comment: { user: { login, type: "Bot" }, body: card } });
   const m = telegramAlert("issue_comment", ev(), OWNERS, undefined, "", "zh");
-  assert.match(m, /^🔴 RED · r #7/m);
+  assert.match(m, /^🔴 高风险 · r #7/m);
   assert.match(m, /^最坏情况：错误的规则可能放行未经审批的改动/m);
   assert.equal(m.split("\n").length, 7);
   assert.equal(m.split("\n")[1], "x".repeat(67) + "...");
@@ -244,7 +244,7 @@ test("a Chinese callback edits the card in place when the PR was already merged"
   assert.deepEqual(methods, ["GET"]);
   assert.deepEqual(tgCalls.map(([name]) => name), ["answerCallbackQuery", "editMessageText"]);
   assert.equal(tgCalls[0][1].text, "✅ 已合并，无需操作");
-  assert.equal(tgCalls[1][1].text, "🔴 RED · r #42\nAdjust auth\n\n✅ 已合并，无需操作");
+  assert.equal(tgCalls[1][1].text, "🔴 高风险 · r #42\nAdjust auth\n\n✅ 已合并，无需操作");
   assert.deepEqual(tgCalls[1][1].reply_markup.inline_keyboard, []);
 });
 

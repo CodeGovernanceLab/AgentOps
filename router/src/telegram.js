@@ -171,6 +171,7 @@ function cleanBriefPart(text) {
   return String(text || "")
     .replace(/^Coordinator follow-up:\s*/i, "")
     .replace(/`/g, "")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
     .replace(/^(?:\d+[)）.、]\s*)?(?:改了什么|干了什么|行为变更|改动|主要改动|最大风险|敏感边界|风险|建议|建议操作|测试\/回滚|问题|缺陷|注意|What it does|Change|Biggest risk|Risk|Recommendation|Caution|Bug|Note)\s*[:：]\s*/i, "")
     .trim();
 }
@@ -240,7 +241,7 @@ export function decisionCard({ meta, tier, repo, pr, url, title, authorNote, rea
   const { summary, risk } = decisionSummary(brief, authorNote || title, review, reason, locale, meta?.deploy);
   const buttons = interactive && meta && isPr;
   const next = decisionAction(zh, manual, canApprove, buttons);
-  const heading = prHeading({ repo, pr, title, summary, tier });
+  const heading = prHeading({ repo, pr, title, summary, tier, locale });
   const lines = zh ? [
     "改了什么：" + summary,
     "最坏情况：" + risk,

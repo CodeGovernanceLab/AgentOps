@@ -212,7 +212,7 @@ test("telegramAlert: critical workflow_run failures and Autoland decision cards 
   const m = telegramAlert("issue_comment", ev(), OWNERS, undefined, "", "zh");
   const mLines = m.split("\n");
   assert.equal(mLines.length, 7);
-  assert.deepEqual(mLines.slice(0, 4), ["🔴 RED · r #12", "Retire monitor", "", "改了什么：Tightens live risk threshold"]);
+  assert.deepEqual(mLines.slice(0, 4), ["🔴 高风险 · r #12", "Retire monitor", "", "改了什么：Tightens live risk threshold"]);
   assert.equal(mLines[4], "最坏情况：touches CODEOWNERS");
   assert.equal(mLines[5], "下一步：请核对后在 GitHub 添加 owner-approved");
   assert.equal(mLines[6], ev().issue.html_url);
