@@ -96,6 +96,18 @@ class IndependentBriefPayloadTests(unittest.TestCase):
         self.assertIs(captured[0][2]["stream"], False)
         self.assertNotIn("scenario", captured[0][2])
 
+    def test_load_config_passes_through_ai_gateway_env(self):
+        env = {
+            "AGENTOPS_CONFIG": "/nonexistent/agentops/config",
+            "AGENTOPS_OWNERS": "acme",
+            "AI_GATEWAY_URL": "https://gateway.example.invalid",
+            "AI_GATEWAY_TOKEN": "jwt-gateway-token",
+        }
+        with mock.patch.dict(al.os.environ, env, clear=True):
+            cfg = al.load_config()
+        self.assertEqual(cfg.get("AI_GATEWAY_URL"), "https://gateway.example.invalid")
+        self.assertEqual(cfg.get("AI_GATEWAY_TOKEN"), "jwt-gateway-token")
+
 
 if __name__ == "__main__":
     unittest.main()

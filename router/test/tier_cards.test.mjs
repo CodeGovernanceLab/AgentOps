@@ -47,7 +47,7 @@ test("RED card separates badge, PR title and facts in both locales and keeps the
   assert.equal(zh.canApprove, true);
   const zhLines = zh.text.split("\n");
   assert.deepEqual(zhLines, [
-    "🔴 RED · app #55",
+    "🔴 高风险 · app #55",
     "Governance or trading update",
     "",
     "改了什么：放开了实盘开关",
@@ -55,6 +55,14 @@ test("RED card separates badge, PR title and facts in both locales and keeps the
     "下一步：请核对差异后选择批准、暂缓或关闭",
   ]);
   assert.doesNotMatch(zh.text, /📌 干了什么|⚠️ 最大风险|💡 建议|📎 体检|AI提醒/);
+
+  const boldFallbackBody = body.replace(
+    "- **Independent diff brief**: 放开了实盘开关；可能导致真实下单；建议暂缓",
+    "- **Decision summary**: **B1 — hold lease.** Keeps the run lease until persisted.",
+  );
+  const boldCard = buildDecisionCardPayload(makeCommentPayload(boldFallbackBody), "cgl-agent-coordinator", "zh", true);
+  assert.match(boldCard.text, /^改了什么：B1 — hold lease$/m);
+  assert.doesNotMatch(boldCard.text, /\*\*/);
 
   const en = buildDecisionCardPayload(makeCommentPayload(body), "cgl-agent-coordinator", "en", true);
   assert.deepEqual(en.text.split("\n"), [

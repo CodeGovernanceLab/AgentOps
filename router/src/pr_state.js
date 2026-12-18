@@ -2,8 +2,12 @@ import { displayLine } from "./telegram_api.js";
 
 const KIND = { update: "🔄", renew: "🔴", review: "🔴", manual: "🔴", policy: "🔴" };
 
-export function prHeading({ repo, pr, title, summary, tier, kind }) {
-  const badge = KIND[kind] || (tier === "YELLOW" ? "🟡 YELLOW ·" : "🔴 RED ·");
+export function prHeading({ repo, pr, title, summary, tier, kind, locale = "en" }) {
+  const zh = locale === "zh";
+  const tierBadge = tier === "YELLOW"
+    ? (zh ? "🟡 中风险 ·" : "🟡 YELLOW ·")
+    : (zh ? "🔴 高风险 ·" : "🔴 RED ·");
+  const badge = KIND[kind] || tierBadge;
   const subject = displayLine(title, 70) || displayLine(summary, 70) || "PR #" + pr;
   return badge + " " + repo.split("/").pop() + " #" + pr + "\n" + subject;
 }
