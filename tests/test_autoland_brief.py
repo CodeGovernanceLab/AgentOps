@@ -50,7 +50,7 @@ class IndependentBriefPayloadTests(unittest.TestCase):
             out = coord.generate_independent_brief("acme/app", 9, "owner path", [{"filename": "a.py", "patch": "+x"}])
         self.assertEqual(out, "更新部署策略；涉及生产边界；已测")
         self.assertEqual(captured[0]["model"], "deepseek-flash")
-        self.assertEqual(captured[0]["max_tokens"], 300)
+        self.assertEqual(captured[0]["max_tokens"], 800)
         self.assertEqual(captured[0]["thinking"], {"type": "disabled"})
 
     def test_non_deepseek_endpoint_omits_deepseek_thinking_field(self):
