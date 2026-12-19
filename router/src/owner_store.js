@@ -4,6 +4,7 @@ import { prHeading } from "./pr_state.js";
 // action, shared by immediate, daily and state-driven decisions.
 function slot(item) {
   if (item.kind === "update") return "update";
+  if (item.kind === "digest_queued") return "digest_queued";
   if (["decision", "renew"].includes(item.kind)) return "decision";
   return "merge";
 }
@@ -28,7 +29,7 @@ function duplicate(old, item, chat, now) {
   // A label event can invalidate a delivered action without changing CI.
   // Do not suppress its replacement with a button the callback would reject.
   if (old.exp < now) return false;
-  if (item.kind === "decision" || old.stage === "used") return true;
+  if (["decision", "digest_queued"].includes(item.kind) || old.stage === "used") return true;
   return Boolean(old.messageId) && sameSnapshot(old, item);
 }
 
@@ -92,7 +93,7 @@ function transition(card, op, now) {
 }
 
 function pendingMessage(card) {
-  if (!card?.messageId || card.stage === "used") return;
+  if (!card?.messageId || card.stage === "used" || card.kind === "digest_queued") return;
   return { chat_id: card.chat, message_id: card.messageId, text: card.heading || prHeading(card), head: card.head };
 }
 
@@ -110,7 +111,15 @@ function invalidated(card, change) {
 export async function invalidateOwnerCards(storage, change, cards) {
   if (["synchronize", "closed"].includes(change.action)) await storage.delete("review:" + change.key);
   if (change.action === "synchronize") await storage.put("sync:" + change.key, change.head);
-  if (change.action === "closed") await storage.delete("sync:" + change.key);
+  if (change.action === "closed") {
+    await storage.delete("sync:" + change.key);
+    const qKey = "owner:digest_queued:" + change.key;
+    const queued = await storage.get(qKey);
+    if (queued) {
+      await storage.delete(qKey);
+      await storage.delete(pointer(queued.id));
+    }
+  }
   for (const action of ["decision", "merge", "update"]) {
     const key = "owner:" + action + ":" + change.key;
     const card = await storage.get(key);

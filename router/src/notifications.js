@@ -1,11 +1,67 @@
 import { batchStoreClient, MAX_BATCH_ITEMS } from "./batch_store.js";
 import { batchItem, dailyBatch, updatePrCards, validateReadyPr } from "./batch.js";
-import { buildInitialKeyboard, decisionCard, resolveLocale, resolveOwnerPat, tgApi } from "./telegram.js";
+import { buildInitialKeyboard, decisionCard, normalizeBotLogin, normalizeTier, parseDecisionMeta, resolveLocale, resolveOwnerPat, tgApi } from "./telegram.js";
 import { verifySignature } from "./signature.js";
 import { prChange } from "./pr_state.js";
 import { inspectOwnerPr, ownerApi } from "./owner_evidence.js";
-import { publishOwnerCard, reserveDecision, sendReserved } from "./owner_cards.js";
+import { publishOwnerCard, reserveDecision, reserveDelivery, sendReserved } from "./owner_cards.js";
 import { toggleReceipt, toggleSummary } from "./toggles.js";
+
+const DEFAULT_COORDINATOR_LOGIN = "cgl-agent-coordinator[bot]";
+
+function commentField(body, label) {
+  const esc = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return (String(body || "").match(new RegExp(`^- \\*\\*${esc}\\*\\*:\\s*(.+)$`, "m"))?.[1] || "").trim();
+}
+
+export function buildDigestQueueNotice(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGIN, localeRaw = "en") {
+  const c = p?.comment;
+  const issue = p?.issue;
+  if (p?.action !== "created" || !c || !issue?.pull_request || issue.state === "closed") return null;
+  if (issue.labels?.some(l => l.name === "owner-approved")) return null;
+  const expected = normalizeBotLogin(coordinatorLogin || DEFAULT_COORDINATOR_LOGIN);
+  if (normalizeBotLogin(c.user?.login) !== expected || c.user?.type !== "Bot") return null;
+  const body = String(c.body || "");
+  const head = body.match(/^@\S+ needs a human: (.+?)\.?\s*$/m);
+  if (!head || /^(no progress|waiting on CI)\b/i.test(head[1])) return null;
+  const repo = p.repository?.full_name || "";
+  const meta = parseDecisionMeta(body);
+  if (!meta || meta.repo !== repo || meta.pr !== issue.number || meta.urgency !== "daily_digest") return null;
+  const rawTier = commentField(body, "Notification tier");
+  const tier = rawTier ? normalizeTier(rawTier.split(/\s+/)[0]) : normalizeTier(meta.tier || "RED");
+  if (tier !== "RED" || meta.ci_passed === false) return null;
+  const ciChecks = commentField(body, "CI checks");
+  if (ciChecks && (/\b[1-9]\d*\s*failed\b/i.test(ciChecks) || /\b(?:pending|waiting)\b/i.test(ciChecks))) return null;
+  const locale = resolveLocale(localeRaw);
+  const text = locale === "zh"
+    ? `📋 ${repo}#${issue.number} 已加入每日汇总`
+    : `📋 ${repo}#${issue.number} queued for the daily digest`;
+  return { repo, pr: issue.number, head_sha: meta.head_sha, text };
+}
+
+export async function deliverDigestQueueNotice(payload, env, locale, fetchImpl = fetch) {
+  if (!allowed(env, payload?.repository?.full_name) || !env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return false;
+  const notice = buildDigestQueueNotice(payload, env.COORDINATOR_LOGIN || undefined, locale);
+  if (!notice) return false;
+  const item = { kind: "digest_queued", repo: notice.repo, pr: notice.pr, head: notice.head_sha };
+  const hasStore = Boolean(env.APPROVAL_BATCH_STORE);
+  const delivery = hasStore ? await reserveDelivery(env, item, fetchImpl) : null;
+  if (hasStore && !delivery) return false;
+  const send = () => tgApi(fetchImpl, env.TELEGRAM_BOT_TOKEN, "sendMessage", {
+    chat_id: env.TELEGRAM_CHAT_ID,
+    text: notice.text,
+    disable_web_page_preview: true,
+    disable_notification: true,
+  });
+  try {
+    if (delivery) await sendReserved([delivery], send);
+    else await send();
+    return true;
+  } catch {
+    console.warn("digest queue notice delivery failed");
+    return false;
+  }
+}
 
 function allowed(env, repo) {
   return /^[\w.-]+\/[\w.-]+$/.test(repo) &&
