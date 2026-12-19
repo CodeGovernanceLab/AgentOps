@@ -121,6 +121,7 @@ from gates.cross_vendor_review import (
     run_api_reviewer,
 )
 from gates.base_update import gate_base_update, only_base_outdated, update_behind_branch
+from gates.brief_sanitize import sanitize_independent_brief
 from gates.dependabot_guard import find_dependabot_rebase_rejection
 from gates.notification_tier import (
     CODEOWNERS_PATH_RE,
@@ -1940,10 +1941,8 @@ class Coordinator:
                 if parsed.scheme not in ("http", "https") or not parsed.netloc:
                     return ""
                 body = {
-                    "model": "review",
-                    "stream": False,
-                    "temperature": 0.1,
-                    "max_tokens": 300,
+                    "model": "review", "stream": False, "temperature": 0.1,
+                    "max_tokens": 800, "thinking": {"type": "disabled"},
                     "messages": [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}],
                 }
                 req = urllib.request.Request(
@@ -1965,7 +1964,7 @@ class Coordinator:
                 body = {
                     "model": self.brief_model,
                     "temperature": 0.1,
-                    "max_tokens": 300,
+                    "max_tokens": 800,
                     "messages": [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}],
                 }
                 if self.brief_model.lower().startswith("deepseek") or host == "deepseek.com" or host.endswith(".deepseek.com"):
@@ -1981,8 +1980,7 @@ class Coordinator:
                         return ""
                     data = json.loads(resp.read().decode("utf-8", "replace"))
                 raw_text = str((((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or "").strip()
-            cleaned = re.sub(r"\s+", " ", raw_text).strip()
-            return cleaned[:357] + "..." if len(cleaned) > 360 else cleaned
+            return sanitize_independent_brief(raw_text, zh=zh)
         except Exception:
             return ""
 
