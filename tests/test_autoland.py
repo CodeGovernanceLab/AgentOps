@@ -2085,6 +2085,15 @@ class AutolandTests(unittest.TestCase):
         _, _, res_after_ci = run(routes(merged_pr, [ok_run], [risk_ok], comments=[persisted_comment], extra=extra))
         self.assertTrue(res_after_ci.startswith("merged"), res_after_ci)
 
+        # If a newer review is actively running on this head, do not bypass wait with a cached summary.
+        restarted_receipt = {
+            "id": 79,
+            "user": REVIEWER,
+            "body": f'<!-- codex-review-state:v1 {{"code_review":{{"commit_sha":"{merge_sha}","status":"running"}}}} -->',
+        }
+        _, _, res_restarted = run(routes(merged_pr, [ok_run], [risk_ok], comments=[persisted_comment, restarted_receipt], extra=extra))
+        self.assertEqual(res_restarted, "wait")
+
         # If the PR diff changed during the merge, advisory review must NOT carry and must wait.
         changed_extra = dict(extra)
         changed_extra[f"/repos/{REPO}/compare/{base_sha}...{merge_sha}"] = carry_diff().replace("+new\n", "+changed\n")

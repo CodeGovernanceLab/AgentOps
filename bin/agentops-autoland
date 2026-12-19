@@ -1364,7 +1364,7 @@ class Coordinator:
             if summary is not None:
                 st["ai_reviewed_head"] = sha
                 st["ai_reviewed_summary"] = summary
-            else:
+            elif not self.head_receipt_entries(gh, repo, n, sha, comments):
                 summary = self._carried_advisory_summary(gh, repo, pr, sha, st)
             elapsed = now() - parse_iso(st["ai_since"])
             advisory_wait_min = self._advisory_wait_minutes(gh, repo, n, sha, comments, st, pol)
