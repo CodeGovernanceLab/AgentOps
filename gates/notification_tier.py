@@ -1018,6 +1018,7 @@ _UPPER_BOUND_NUM_DEFAULTS = {
 }
 _LOWER_BOUND_NUM_DEFAULTS = {
     "ai_review_wait_minutes": 30,
+    "ai_review_followup_wait_minutes": 5,
 }
 
 

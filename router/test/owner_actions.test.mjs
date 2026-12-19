@@ -696,3 +696,40 @@ test("C: force-push after non-Owner label still fails closed with no renew card"
   await w.emit();
   assert.equal(w.sendMessage.length, 0);
 });
+
+test("B: post-review blocked state shows explicit waiting copy for active advisory AI window and pending CI", async t => {
+  const futureDeadline = new Date(Date.now() + 20 * 60_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const w = fixture(t);
+  w.comments = [{
+    user: bot,
+    body: `<!-- agentops-state ${JSON.stringify({ _head: head, ai_head: head, ai_wait_noted: head, required_checks: ["ci"] })} -->\n` +
+      `**Autoland:** waiting: advisory AI review window (30m max; until ${futureDeadline})`,
+  }];
+  w.afterReview = () => { w.pr.mergeable_state = "blocked"; };
+  await confirmReview(w);
+  assert.equal(w.writes.length, 1);
+  assert.match(w.last().text, /⏳ 已审核，等待自动合并\n原因：等待 Codex 建议性回执/);
+
+  const wEn = fixture(t);
+  wEn.env.TELEGRAM_LOCALE = "en";
+  wEn.comments = [{
+    user: bot,
+    body: `<!-- agentops-state ${JSON.stringify({ _head: head, ci_waiting_head: head, required_checks: ["ci"] })} -->\n` +
+      `**Autoland:** waiting: required checks pending`,
+  }];
+  wEn.afterReview = () => { wEn.pr.mergeable_state = "blocked"; };
+  await confirmReview(wEn);
+  assert.match(wEn.last().text, /⏳ Reviewed\. Waiting for Autoland\nReason: Waiting for required checks/);
+
+  // Expired advisory window falls back to the generic blocked message.
+  const pastDeadline = new Date(Date.now() - 5 * 60_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const wExpired = fixture(t);
+  wExpired.comments = [{
+    user: bot,
+    body: `<!-- agentops-state ${JSON.stringify({ _head: head, ai_head: head, ai_wait_noted: head, required_checks: ["ci"] })} -->\n` +
+      `**Autoland:** waiting: advisory AI review window (30m max; until ${pastDeadline})`,
+  }];
+  wExpired.afterReview = () => { wExpired.pr.mergeable_state = "blocked"; };
+  await confirmReview(wExpired);
+  assert.match(wExpired.last().text, /⚠️ 已审核，未合并\n原因：合并受阻/);
+});
