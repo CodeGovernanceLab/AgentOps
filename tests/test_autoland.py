@@ -2038,6 +2038,188 @@ class AutolandTests(unittest.TestCase):
         saved = next(w[2]["body"] for w in fake.writes if w[1].endswith("/issues/comments/9"))
         self.assertIn(f'"escalated_head": "{SHA}"', saved)
 
+    def test_advisory_review_carries_across_clean_base_merge_without_waiting(self):
+        base_sha = "d" * 40
+        merge_sha = "e" * 40
+        approved_diff = carry_diff()
+        merged_diff = carry_diff(index="3333333..4444444", start=42, context="def other():")
+        st = {
+            "_head": SHA,
+            "ai_head": SHA,
+            "ai_since": al.iso(al.now() - al.timedelta(minutes=5)),
+            "ai_reviewed_head": SHA,
+            "ai_reviewed_summary": "0 条意见（建议性）",
+        }
+        state_comment = {
+            "id": 9,
+            "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+            "body": f"{al.STATE_MARK}{json.dumps(st)} -->\nx",
+        }
+        merged_pr = pr(
+            head={"sha": merge_sha, "ref": "feat/x", "repo": {"full_name": REPO}},
+            base={"ref": "main", "sha": base_sha, "repo": {"default_branch": "main"}},
+        )
+        extra = {
+            f"/repos/{REPO}/commits/{merge_sha}/check-runs": {"check_runs": [ok_run]},
+            f"/repos/{REPO}/commits/{merge_sha}/statuses": [risk_ok],
+            f"/repos/{REPO}/commits/{merge_sha}": {
+                "sha": merge_sha,
+                "parents": [{"sha": SHA}, {"sha": base_sha}],
+                "committer": {"login": "web-flow"},
+                "commit": {"verification": {"verified": True}},
+            },
+            f"/repos/{REPO}/compare/{base_sha}...{SHA}": approved_diff,
+            f"/repos/{REPO}/compare/{base_sha}...{merge_sha}": merged_diff,
+        }
+        r = routes(merged_pr, [ok_run], [risk_ok], comments=[state_comment], extra=extra)
+        _, _, res = run(r)
+        self.assertTrue(res.startswith("merged"), res)
+
+        # Carry-forward must survive a first evaluation with pending CI followed by a second with passing CI.
+        pending_extra = dict(extra)
+        pending_extra[f"/repos/{REPO}/commits/{merge_sha}/check-runs"] = {"check_runs": [dict(ok_run, status="in_progress")]}
+        _, fake_pending, res_pending = run(routes(merged_pr, [ok_run], [risk_ok], comments=[state_comment], extra=pending_extra))
+        self.assertEqual(res_pending, "wait")
+        persisted_body = next(w[2]["body"] for w in fake_pending.writes if w[0] == "PATCH" and w[1].endswith("/comments/9"))
+        persisted_comment = {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}, "body": persisted_body}
+        _, _, res_after_ci = run(routes(merged_pr, [ok_run], [risk_ok], comments=[persisted_comment], extra=extra))
+        self.assertTrue(res_after_ci.startswith("merged"), res_after_ci)
+
+        # If a newer review is actively running on this head, do not bypass wait with a cached summary.
+        restarted_receipt = {
+            "id": 79,
+            "user": REVIEWER,
+            "body": f'<!-- codex-review-state:v1 {{"code_review":{{"commit_sha":"{merge_sha}","status":"running"}}}} -->',
+        }
+        _, _, res_restarted = run(routes(merged_pr, [ok_run], [risk_ok], comments=[persisted_comment, restarted_receipt], extra=extra))
+        self.assertEqual(res_restarted, "wait")
+
+        # If the PR diff changed during the merge, advisory review must NOT carry and must wait.
+        changed_extra = dict(extra)
+        changed_extra[f"/repos/{REPO}/compare/{base_sha}...{merge_sha}"] = carry_diff().replace("+new\n", "+changed\n")
+        _, _, res_changed = run(routes(merged_pr, [ok_run], [risk_ok], comments=[state_comment], extra=changed_extra))
+        self.assertEqual(res_changed, "wait")
+
+        # Unverified merge commits must NOT carry advisory review either.
+        unverified_extra = dict(extra)
+        unverified_extra[f"/repos/{REPO}/commits/{merge_sha}"] = {
+            "sha": merge_sha,
+            "parents": [{"sha": SHA}, {"sha": base_sha}],
+            "committer": {"login": "web-flow"},
+            "commit": {"verification": {"verified": False}},
+        }
+        _, _, res_unverified = run(routes(merged_pr, [ok_run], [risk_ok], comments=[state_comment], extra=unverified_extra))
+        self.assertEqual(res_unverified, "wait")
+
+    def test_owner_approved_skips_advisory_ai_review_wait_window(self):
+        owner_timeline = [
+            {"event": "committed", "sha": SHA},
+            {"id": 99, "event": "labeled", "label": {"name": "owner-approved"},
+             "actor": {"login": "boss", "type": "User"}},
+        ]
+        r = routes(
+            pr(labels=[{"name": "owner-approved"}]),
+            [ok_run],
+            [risk_ok],
+            comments=[],
+            extra={f"/repos/{REPO}/issues/1/timeline": owner_timeline},
+        )
+        _, _, res = run(r)
+        self.assertTrue(res.startswith("merged"), res)
+
+        # A bot-applied owner-approved label is invalid and must still wait.
+        bot_timeline = [
+            {"event": "committed", "sha": SHA},
+            {"id": 99, "event": "labeled", "label": {"name": "owner-approved"},
+             "actor": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}},
+        ]
+        _, _, res_bot = run(routes(
+            pr(labels=[{"name": "owner-approved"}]),
+            [ok_run],
+            [risk_ok],
+            comments=[],
+            extra={f"/repos/{REPO}/issues/1/timeline": bot_timeline},
+        ))
+        self.assertEqual(res_bot, "wait")
+
+    def test_advisory_followup_commit_caps_idle_wait_but_keeps_full_wait_when_running(self):
+        old_sha = "b" * 40
+        st = {
+            "_head": old_sha,
+            "ai_head": old_sha,
+            "ai_since": al.iso(al.now() - al.timedelta(minutes=20)),
+        }
+        prev_comment = {
+            "id": 9,
+            "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+            "body": f"{al.STATE_MARK}{json.dumps(st)} -->\nx",
+        }
+        # First sight of a follow-up commit writes a 5m deadline (ai_review_followup_wait_minutes).
+        _, fake1, res1 = run(routes(pr(), [ok_run], [risk_ok], comments=[prev_comment]))
+        self.assertEqual(res1, "wait")
+        patch1 = next(w[2]["body"] for w in fake1.writes if w[0] == "PATCH" and w[1].endswith("/comments/9"))
+        self.assertIn("(5m max; until ", patch1)
+        self.assertIn(f'"ai_followup_head": "{SHA}"', patch1)
+
+        # After 5 minutes with no reviewer activity, follow-up commit merges without waiting 30m.
+        st_5m = {
+            "_head": SHA,
+            "ai_head": SHA,
+            "ai_followup_head": SHA,
+            "ai_since": al.iso(al.now() - al.timedelta(minutes=5)),
+        }
+        c_5m = {
+            "id": 9,
+            "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+            "body": f"{al.STATE_MARK}{json.dumps(st_5m)} -->\nx",
+        }
+        _, _, res_5m = run(routes(pr(), [ok_run], [risk_ok], comments=[c_5m]))
+        self.assertTrue(res_5m.startswith("merged"), res_5m)
+
+        # If a reviewer actually started (running receipt on this head), keep waiting up to full 30m.
+        running_receipt = {
+            "id": 78,
+            "user": REVIEWER,
+            "body": f'<!-- codex-review-state:v1 {{"code_review":{{"commit_sha":"{SHA}","status":"running"}}}} -->',
+        }
+        _, _, res_running = run(routes(pr(), [ok_run], [risk_ok], comments=[c_5m, running_receipt]))
+        self.assertEqual(res_running, "wait")
+
+    def test_escalate_skips_duplicate_decision_card_posted_concurrently_for_same_head(self):
+        existing_meta = {
+            "repo": REPO,
+            "pr": 1,
+            "head_sha": SHA,
+            "deploy": True,
+            "tier": "RED",
+            "urgency": "immediate",
+            "ci_passed": True,
+            "categories": ["production_deploy"],
+        }
+        existing_card = {
+            "id": 88,
+            "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+            "body": (
+                "@boss needs a human: merge triggers a deploy\n\n"
+                "- **Action / rollback**: Add `owner-approved` to approve; Autoland then merges.\n\n"
+                f"<!-- agentops-decision {json.dumps(existing_meta, sort_keys=True)} -->"
+            ),
+        }
+        r = routes(
+            pr(),
+            [ok_run],
+            [risk_ok],
+            comments=[receipt(), existing_card],
+            policy={"autoland": {"merge_deploys": True}},
+        )
+        _, fake, res = run(r)
+        self.assertIn("needs human", res)
+        posted_cards = [
+            w[2]["body"] for w in fake.writes
+            if w[0] == "POST" and w[1].endswith("/issues/1/comments") and "agentops-decision" in (w[2] or {}).get("body", "")
+        ]
+        self.assertEqual(len(posted_cards), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

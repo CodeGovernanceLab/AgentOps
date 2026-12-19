@@ -1,6 +1,10 @@
 import { sameSnapshot } from "./owner_store.js";
-import { eligible, inspectOwnerPr, mergeAllowed, ownerApi } from "./owner_evidence.js";
+import { eligible, inspectOwnerPr, mergeAllowed, ownerApi, trustedComment } from "./owner_evidence.js";
 import { displayLine } from "./telegram_api.js";
+
+const STATE_MARK = "<!-- agentops-state ";
+const ADVISORY_WAIT = /\*\*Autoland:\*\* waiting: advisory AI review window \(\d+m max; until (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)\)/;
+const CI_WAIT = /\*\*Autoland:\*\* waiting for checks\b/;
 
 function refusal(res, prefix = "❌ ") {
   const detail = res.data?.errors?.find?.(e => e?.message)?.message;
@@ -42,16 +46,49 @@ function mergeStopped(pr, zh) {
   return { text: zh ? "⚠️ 已审核，未合并\n原因：" + (reasons[state] || state) : "⚠️ Reviewed. Merge stopped\nReason: " + state };
 }
 
+async function waitingBlockedReason(env, api, pr, card, zh) {
+  if ((pr.mergeable_state || "") !== "blocked") return null;
+  const comments = await api.pages("issues/" + card.pr + "/comments").catch(() => []);
+  for (let i = comments.length - 1; i >= 0; i--) {
+    const c = comments[i];
+    if (!trustedComment(env, c)) continue;
+    const body = String(c.body || "");
+    if (!body.startsWith(STATE_MARK)) continue;
+    let st;
+    try { st = JSON.parse(body.slice(STATE_MARK.length, body.indexOf(" -->"))); } catch { return null; }
+    if (!st || st._head !== card.head) return null;
+    if (st.ai_head === card.head && st.ai_wait_noted === card.head) {
+      const m = ADVISORY_WAIT.exec(body);
+      if (m && Date.parse(m[1]) > Date.now()) {
+        return {
+          text: zh
+            ? "⏳ 已审核，等待自动合并\n原因：等待 Codex 建议性回执"
+            : "⏳ Reviewed. Waiting for Autoland\nReason: Advisory AI review window",
+        };
+      }
+    }
+    if (st.ci_waiting_head === card.head && !st.ci_waiting_timed_out && CI_WAIT.test(body)) {
+      return {
+        text: zh
+          ? "⏳ 已审核，等待自动合并\n原因：等待必选检查完成"
+          : "⏳ Reviewed. Waiting for Autoland\nReason: Waiting for required checks",
+      };
+    }
+    return null;
+  }
+  return null;
+}
+
 async function mergeAfterReview(env, api, card, zh) {
   const path = "pulls/" + card.pr;
   const live = await api.get(path);
-  if (!mergeAllowed(live)) return mergeStopped(live, zh);
+  if (!mergeAllowed(live)) return (await waitingBlockedReason(env, api, live, card, zh)) || mergeStopped(live, zh);
   const fresh = await inspectOwnerPr(env, api, { ...card, live }, true);
   const changed = { text: zh ? "⚠️ 已审核，状态有变，未合并" : "⚠️ Reviewed. State changed, merge stopped." };
   if (!sameSnapshot(card, fresh)) return changed;
   // GitHub can block the merge again while we are reading checks and labels.
   const latest = await api.get(path);
-  if (!mergeAllowed(latest)) return mergeStopped(latest, zh);
+  if (!mergeAllowed(latest)) return (await waitingBlockedReason(env, api, latest, card, zh)) || mergeStopped(latest, zh);
   if (!unchangedPr(latest, card, true)) return changed;
   const res = await api.call("PUT", path + "/merge", { merge_method: "squash", sha: card.head });
   if (!res.ok || res.data?.merged !== true) {

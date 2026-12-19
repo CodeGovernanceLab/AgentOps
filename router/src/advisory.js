@@ -38,7 +38,8 @@ function parseWait(body, now) {
 // as a receipt, so replayed edits cannot restart a completed or exhausted wait.
 export async function queueAdvisory(storage, wait) {
   const old = await storage.get("advisory");
-  if (old && old.since >= wait.since) return { queued: false };
+  const extended = old && old.head === wait.head && old.since === wait.since && wait.deadline > old.deadline;
+  if (old && old.since >= wait.since && !extended) return { queued: false };
   await Promise.all([
     storage.put("advisory", { ...wait, attempts: 0 }),
     storage.setAlarm(Math.max(Date.now(), wait.deadline)),
