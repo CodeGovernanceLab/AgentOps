@@ -1080,8 +1080,10 @@ class Coordinator:
         """Carry forward an advisory AI review summary across a verified base merge with an identical PR diff."""
         prev_sha = st.get("ai_reviewed_head")
         prev_summary = st.get("ai_reviewed_summary")
-        if not isinstance(prev_sha, str) or not isinstance(prev_summary, str) or not prev_summary or prev_sha == sha:
+        if not isinstance(prev_sha, str) or not isinstance(prev_summary, str) or not prev_summary:
             return None
+        if prev_sha == sha:
+            return prev_summary
         if not re.fullmatch(r"[0-9a-f]{40}", prev_sha) or not re.fullmatch(r"[0-9a-f]{40}", sha):
             return None
         base_sha = (pr.get("base") or {}).get("sha") or ""

@@ -2075,6 +2075,16 @@ class AutolandTests(unittest.TestCase):
         _, _, res = run(r)
         self.assertTrue(res.startswith("merged"), res)
 
+        # Carry-forward must survive a first evaluation with pending CI followed by a second with passing CI.
+        pending_extra = dict(extra)
+        pending_extra[f"/repos/{REPO}/commits/{merge_sha}/check-runs"] = {"check_runs": [dict(ok_run, status="in_progress")]}
+        _, fake_pending, res_pending = run(routes(merged_pr, [ok_run], [risk_ok], comments=[state_comment], extra=pending_extra))
+        self.assertEqual(res_pending, "wait")
+        persisted_body = next(w[2]["body"] for w in fake_pending.writes if w[0] == "PATCH" and w[1].endswith("/comments/9"))
+        persisted_comment = {"id": 9, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}, "body": persisted_body}
+        _, _, res_after_ci = run(routes(merged_pr, [ok_run], [risk_ok], comments=[persisted_comment], extra=extra))
+        self.assertTrue(res_after_ci.startswith("merged"), res_after_ci)
+
         # If the PR diff changed during the merge, advisory review must NOT carry and must wait.
         changed_extra = dict(extra)
         changed_extra[f"/repos/{REPO}/compare/{base_sha}...{merge_sha}"] = carry_diff().replace("+new\n", "+changed\n")

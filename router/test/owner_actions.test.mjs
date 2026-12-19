@@ -715,11 +715,22 @@ test("B: post-review blocked state shows explicit waiting copy for active adviso
   wEn.comments = [{
     user: bot,
     body: `<!-- agentops-state ${JSON.stringify({ _head: head, ci_waiting_head: head, required_checks: ["ci"] })} -->\n` +
-      `**Autoland:** waiting: required checks pending`,
+      `**Autoland:** waiting for checks (1 pending: ci)`,
   }];
   wEn.afterReview = () => { wEn.pr.mergeable_state = "blocked"; };
   await confirmReview(wEn);
   assert.match(wEn.last().text, /⏳ Reviewed\. Waiting for Autoland\nReason: Waiting for required checks/);
+
+  // Timed-out CI wait falls back to generic blocked copy.
+  const wTimedOut = fixture(t);
+  wTimedOut.comments = [{
+    user: bot,
+    body: `<!-- agentops-state ${JSON.stringify({ _head: head, ci_waiting_head: head, ci_waiting_timed_out: true, required_checks: ["ci"] })} -->\n` +
+      `**Autoland:** waiting on CI (>2h; deferred to daily digest)`,
+  }];
+  wTimedOut.afterReview = () => { wTimedOut.pr.mergeable_state = "blocked"; };
+  await confirmReview(wTimedOut);
+  assert.match(wTimedOut.last().text, /⚠️ 已审核，未合并\n原因：合并受阻/);
 
   // Expired advisory window falls back to the generic blocked message.
   const pastDeadline = new Date(Date.now() - 5 * 60_000).toISOString().replace(/\.\d{3}Z$/, "Z");

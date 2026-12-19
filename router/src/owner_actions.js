@@ -4,7 +4,7 @@ import { displayLine } from "./telegram_api.js";
 
 const STATE_MARK = "<!-- agentops-state ";
 const ADVISORY_WAIT = /\*\*Autoland:\*\* waiting: advisory AI review window \(\d+m max; until (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)\)/;
-const AUTOLAND_WAIT = /\*\*Autoland:\*\* waiting: /;
+const CI_WAIT = /\*\*Autoland:\*\* waiting for checks\b/;
 
 function refusal(res, prefix = "❌ ") {
   const detail = res.data?.errors?.find?.(e => e?.message)?.message;
@@ -67,7 +67,7 @@ async function waitingBlockedReason(env, api, pr, card, zh) {
         };
       }
     }
-    if (st.ci_waiting_head === card.head && AUTOLAND_WAIT.test(body)) {
+    if (st.ci_waiting_head === card.head && !st.ci_waiting_timed_out && CI_WAIT.test(body)) {
       return {
         text: zh
           ? "⏳ 已审核，等待自动合并\n原因：等待必选检查完成"
