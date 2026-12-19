@@ -11,6 +11,7 @@ import { flushToggles, queueToggle, toggleSummary } from "./toggles.js";
 import { prHeading } from "./pr_state.js";
 import { tgApi } from "./telegram_api.js";
 import { ownerTransition, invalidateOwnerCards } from "./owner_store.js";
+import { permitTransition } from "./permit_store.js";
 import { handleDeployment } from "./deploy_store.js";
 
 export const MAX_BATCH_ITEMS = 8;
@@ -294,6 +295,9 @@ export class ApprovalBatchStore {
     if (body.op === "deployment") {
       const result = await this.core.run(() => handleDeployment(this.core.storage, this.env, body.args));
       return Response.json(result);
+    }
+    if (body.op === "permit") {
+      return Response.json(await this.core.run(() => permitTransition(this.core.storage, body.args)));
     }
     return Response.json(await this.core.call(body.op, body.args));
   }

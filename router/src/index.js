@@ -8,6 +8,7 @@ import { closedText } from "./pr_state.js";
 import { routeOwnerEvents } from "./owner_events.js";
 import { cardReceipt } from "./telegram_api.js";
 import { buildDigestQueueNotice, daily, deliverDigestQueueNotice, remember, updateNotifications } from "./notifications.js";
+import { handlePermitConsume, handlePermitRequest } from "./permit_card.js";
 import { verifySignature } from "./signature.js";
 export { hex, verifySignature } from "./signature.js";
 import { dispatchAll, gh, installationToken } from "./github.js";
@@ -457,6 +458,8 @@ export default {
     if (request.method !== "POST") return new Response("agentops-router\n", { status: 200 });
     const url = new URL(request.url);
     if (url.pathname === "/daily") return daily(request, env);
+    if (url.pathname === "/permit/request") return handlePermitRequest(request, env);
+    if (url.pathname === "/permit/consume") return handlePermitConsume(request, env);
     if (url.pathname === "/telegram") {
       return handleTelegramWebhook(request, env);
     }
