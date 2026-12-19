@@ -7,6 +7,7 @@ import { addOwnerApprovedLabel, callbackMethods, clip, displayLine, constantTime
 export * from "./telegram_api.js";
 export { buildDeployApprovalCardPayload, buildDeployInitialKeyboard, signDeployCallback, verifyDeployCallback } from "./deploy_card.js";
 import { handleOwnerCallback } from "./owner_cards.js";
+import { handlePermitCallback } from "./permit_card.js";
 import { hex, callbackMac } from "./signature.js";
 const enc = new TextEncoder();
 
@@ -422,6 +423,9 @@ async function routeCallback({ cb, env, fetchImpl, nowSec, secret }) {
   const baseText = stripConfirmBanner(cb.message.text || "");
   const owners = String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((o) => o.toLowerCase());
 
+  if (String(cb.data || "").startsWith("t1:")) {
+    return handlePermitCallback({ cb, env, fetchImpl, nowSec, secret, locale, owners, answer, edit, t, chatId });
+  }
   if (String(cb.data || "").startsWith("p1:")) {
     return handleOwnerCallback({ cb, env, fetchImpl, nowSec, secret, locale, owners, answer, edit, t, chatId });
   }

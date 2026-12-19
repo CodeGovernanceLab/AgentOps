@@ -7,7 +7,8 @@ import { ownerApi } from "./owner_evidence.js";
 import { closedText } from "./pr_state.js";
 import { routeOwnerEvents } from "./owner_events.js";
 import { cardReceipt } from "./telegram_api.js";
-import { daily, remember, updateNotifications } from "./notifications.js";
+import { buildDigestQueueNotice, daily, deliverDigestQueueNotice, remember, updateNotifications } from "./notifications.js";
+import { handlePermitConsume, handlePermitRequest } from "./permit_card.js";
 import { verifySignature } from "./signature.js";
 export { hex, verifySignature } from "./signature.js";
 import { dispatchAll, gh, installationToken } from "./github.js";
@@ -293,6 +294,7 @@ const DEFAULT_COORDINATOR_LOGIN = "cgl-agent-coordinator[bot]";
 export {
   ApprovalBatchStore,
   buildDecisionCardPayload,
+  buildDigestQueueNotice,
   buildDeployApprovalCardPayload,
   buildDeployInitialKeyboard,
   buildInitialKeyboard,
@@ -385,8 +387,13 @@ async function deliverAlerts(event, payload, env) {
     console.warn("Owner card lookup failed");
     return payload.issue?.labels?.some(l => l.name === "owner-approved") ? false : null;
   });
-  if (handled !== null) return handled;
-  if (!card) return false;
+  if (handled !== null) {
+    if (!handled && !card && event === "issue_comment") {
+      return deliverDigestQueueNotice(payload, env, locale);
+    }
+    return handled;
+  }
+  if (!card) return event === "issue_comment" ? deliverDigestQueueNotice(payload, env, locale) : false;
   if (card.isPr) {
     const live = card.live || await ownerApi(env, card.repo, fetch)?.get("pulls/" + card.pr).catch(() => null);
     if (closedText(live || payload.issue) || (!live && payload.issue.pull_request.merged_at)) return false;
@@ -451,6 +458,8 @@ export default {
     if (request.method !== "POST") return new Response("agentops-router\n", { status: 200 });
     const url = new URL(request.url);
     if (url.pathname === "/daily") return daily(request, env);
+    if (url.pathname === "/permit/request") return handlePermitRequest(request, env);
+    if (url.pathname === "/permit/consume") return handlePermitConsume(request, env);
     if (url.pathname === "/telegram") {
       return handleTelegramWebhook(request, env);
     }
