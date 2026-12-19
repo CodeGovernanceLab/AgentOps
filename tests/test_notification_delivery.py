@@ -4,6 +4,7 @@ import hmac
 import io
 import json
 import unittest
+import urllib.error
 from unittest.mock import patch
 
 from test_autoland import Fake, SHA, REPO, al, b64, carry_diff, ok_run, risk_ok, pr
@@ -127,14 +128,31 @@ class DailyTests(unittest.TestCase):
 
     def test_delivery_signs_only_for_the_registered_router_and_falls_back_per_item(self):
         with patch("urllib.request.urlopen", return_value=io.BytesIO(
-                b'{"result":{"url":"https://router.example/telegram"}}')), patch("urllib.request.build_opener") as opener:
+                b'{"result":{"url":"https://router.example/telegram"}}')) as urlopen, patch(
+                "urllib.request.build_opener") as opener:
             opener.return_value.open.return_value = io.BytesIO(b'{"handled":[0,1]}')
             self.assertEqual(deliver_cards("example", "chat", [{}, {}, {"id": 3}]), [{"id": 3}])
+            info_req = urlopen.call_args.args[0]
+            self.assertEqual(info_req.get_header("User-agent"), "agentops-digest/1.0")
             req = opener.return_value.open.call_args.args[0]
             self.assertEqual(req.full_url, "https://router.example/daily")
+            self.assertEqual(req.get_header("User-agent"), "agentops-digest/1.0")
             mac = hmac.new(b"example", b"agentops-daily\n" + req.data, hashlib.sha256).hexdigest()
             self.assertEqual(req.get_header("X-agentops-digest"), "sha256=" + mac)
             self.assertNotIn(b"example", req.data)
+
+    def test_delivery_logs_redacted_warning_on_router_http_error(self):
+        err = urllib.error.HTTPError("https://router.example/daily", 403, "Forbidden", {}, None)
+        stderr = io.StringIO()
+        with patch("urllib.request.urlopen", return_value=io.BytesIO(
+                b'{"result":{"url":"https://router.example/telegram"}}')), patch(
+                "urllib.request.build_opener") as opener, patch("sys.stderr", stderr):
+            opener.return_value.open.side_effect = err
+            self.assertEqual(deliver_cards("secret-token-value", "chat", [{"id": 1}]), [{"id": 1}])
+        log = stderr.getvalue()
+        self.assertIn("HTTPError 403", log)
+        self.assertNotIn("secret-token-value", log)
+        self.assertNotIn("router.example", log)
 
 
 class WorkflowNotificationTests(unittest.TestCase):

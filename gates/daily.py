@@ -94,13 +94,18 @@ def deliver_cards(token, chat_id, items):
     """Use the bot's registered interactive router. Never forward a credential or follow redirects."""
     if not items:
         return []
+    ua = {"User-Agent": "agentops-digest/1.0"}
     try:
-        with urllib.request.urlopen(f"https://api.telegram.org/bot{token}/getWebhookInfo", timeout=10) as res:
+        info_req = urllib.request.Request(f"https://api.telegram.org/bot{token}/getWebhookInfo", headers=ua)
+        with urllib.request.urlopen(info_req, timeout=10) as res:
             url = urllib.parse.urlsplit(json.load(res)["result"]["url"])
         if url.scheme != "https" or not url.hostname or url.path != "/telegram" or url.username or url.query:
+            print("warning: daily interactive router webhook path unavailable; falling back to links", file=sys.stderr)
             return items
         endpoint = url._replace(path="/daily").geturl()
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        code = getattr(exc, "code", "")
+        print(f"warning: daily card router lookup failed ({type(exc).__name__} {code})".strip(), file=sys.stderr)
         return items
 
     items = sorted(items, key=lambda i: bool(i.get("stale") or i.get("deploy")))
@@ -111,12 +116,22 @@ def deliver_cards(token, chat_id, items):
         body = json.dumps(payload, separators=(",", ":")).encode()
         signature = hmac.new(token.encode(), b"agentops-daily\n" + body, hashlib.sha256).hexdigest()
         req = urllib.request.Request(endpoint, data=body, headers={
-            "Content-Type": "application/json", "X-AgentOps-Digest": "sha256=" + signature,
+            "Content-Type": "application/json",
+            "X-AgentOps-Digest": "sha256=" + signature,
+            **ua,
         })
         try:
             with urllib.request.build_opener(al._NoRedirect).open(req, timeout=45) as res:
                 handled = json.load(res)["handled"]
-            remaining.extend(it for i, it in enumerate(group) if i not in handled)
-        except (OSError, ValueError, KeyError, TypeError):
+            unhandled = [it for i, it in enumerate(group) if i not in handled]
+            if unhandled:
+                print(
+                    f"warning: daily router left {len(unhandled)}/{len(group)} card(s) unhandled; falling back to links",
+                    file=sys.stderr,
+                )
+            remaining.extend(unhandled)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            code = getattr(exc, "code", "")
+            print(f"warning: daily card delivery failed ({type(exc).__name__} {code})".strip(), file=sys.stderr)
             remaining.extend(group)
     return remaining
