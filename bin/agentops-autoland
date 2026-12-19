@@ -165,7 +165,8 @@ def is_ops_label(name: str) -> bool:
 
 # Changes to the rules themselves are evaluated for tightening vs loosening.
 GOVERNANCE_PATHS = list(_GOVERNANCE_PATHS_TUPLE)
-DEFAULTS = {"enabled": True, "ai_review_wait_minutes": 30, "ci_wait_timeout_hours": 2, "merge_deploys": False, "blocking_severity": "P2",
+DEFAULTS = {"enabled": True, "ai_review_wait_minutes": 30, "ai_review_followup_wait_minutes": 5,
+            "ci_wait_timeout_hours": 2, "merge_deploys": False, "blocking_severity": "P2",
             "owner_paths": [], "red_paths": [], "funds_paths": [], "unattended_funds_deny_paths": [],
             "required_checks": [],
             "trusted_actions": list(DEFAULT_TRUSTED_ACTIONS),
@@ -1075,6 +1076,51 @@ class Coordinator:
         status, text = gh.call("GET", f"/repos/{repo}/compare/{base_sha}...{sha}", accept="application/vnd.github.diff")
         return normalized_patch_id(text) if status == 200 else None
 
+    def _carried_advisory_summary(self, gh, repo: str, pr: dict, sha: str, st: dict) -> str | None:
+        """Carry forward an advisory AI review summary across a verified base merge with an identical PR diff."""
+        prev_sha = st.get("ai_reviewed_head")
+        prev_summary = st.get("ai_reviewed_summary")
+        if not isinstance(prev_sha, str) or not isinstance(prev_summary, str) or not prev_summary or prev_sha == sha:
+            return None
+        if not re.fullmatch(r"[0-9a-f]{40}", prev_sha) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            return None
+        base_sha = (pr.get("base") or {}).get("sha") or ""
+        if not re.fullmatch(r"[0-9a-f]{40}", base_sha):
+            return None
+        commit_obj = gh.get(f"/repos/{repo}/commits/{sha}")
+        if not isinstance(commit_obj, dict):
+            return None
+        parents = commit_obj.get("parents") or []
+        if len(parents) != 2 or (parents[0] or {}).get("sha") != prev_sha:
+            return None
+        verification = ((commit_obj.get("commit") or {}).get("verification") or {})
+        if verification.get("verified") is not True:
+            return None
+        committer_login = (commit_obj.get("committer") or {}).get("login") or ""
+        if committer_login not in ("web-flow", f"{self.coordinator}[bot]"):
+            return None
+        base_parent = (parents[1] or {}).get("sha") or ""
+        if not on_base(gh, repo, base_parent, base_sha):
+            return None
+        prev_id = self.pr_patch_id(gh, repo, base_sha, prev_sha)
+        head_id = self.pr_patch_id(gh, repo, base_sha, sha)
+        if not prev_id or prev_id != head_id:
+            return None
+        st["ai_reviewed_head"] = sha
+        return prev_summary
+
+    def _advisory_wait_minutes(self, gh, repo: str, n: int, sha: str, comments, st: dict, pol: dict) -> float:
+        """Use full wait on initial head or active review; cap idle wait on follow-up commits."""
+        full_wait = float(pol["ai_review_wait_minutes"])
+        if full_wait <= 0:
+            return 0.0
+        if st.get("ai_followup_head") != sha:
+            return full_wait
+        if self.head_receipt_entries(gh, repo, n, sha, comments):
+            return full_wait
+        followup_wait = float(pol.get("ai_review_followup_wait_minutes", 5))
+        return max(0.0, min(full_wait, followup_wait))
+
     def can_carry_owner_approval(self, repo: str, pol: dict, statuses: dict) -> bool:
         """True when updating a behind branch can safely carry forward an already-valid owner approval."""
         if repo.lower() == os.environ.get("GITHUB_REPOSITORY", "").lower():
@@ -1302,14 +1348,26 @@ class Coordinator:
         cid, st = self.state(gh, repo, n, comments=comments)
         st["_head"] = sha
         previous_summary = st.pop("ai_summary", None)
-        first = advisory and st.get("ai_head") != sha
+        prev_ai_head = st.get("ai_head")
+        first = advisory and prev_ai_head != sha
+        advisory_wait_min = float(pol["ai_review_wait_minutes"])
         if advisory:
             if first:
                 st["ai_head"], st["ai_since"] = sha, iso(now())
+                if prev_ai_head:
+                    st["ai_followup_head"] = sha
+                else:
+                    st.pop("ai_followup_head", None)
             summary = self.advisory_summary(gh, repo, n, sha, comments, pol)
+            if summary is not None:
+                st["ai_reviewed_head"] = sha
+                st["ai_reviewed_summary"] = summary
+            else:
+                summary = self._carried_advisory_summary(gh, repo, pr, sha, st)
             elapsed = now() - parse_iso(st["ai_since"])
+            advisory_wait_min = self._advisory_wait_minutes(gh, repo, n, sha, comments, st, pol)
             wait_ai = (summary is None and bool(self.reviewers) and pol.get("require_review", True)
-                       and elapsed < timedelta(minutes=pol["ai_review_wait_minutes"]))
+                       and elapsed < timedelta(minutes=advisory_wait_min))
             st["ai_summary"] = summary or ("等待回执（建议性）" if wait_ai else "无回执（建议性，未阻塞）")
             if cid and not first and NEEDS_FIX not in labels and previous_summary != st["ai_summary"]:
                 self.save_state(gh, repo, n, cid, st, f"evaluating `{sha[:7]}`")
@@ -1492,18 +1550,26 @@ class Coordinator:
         if not advisory:
             found = self.findings(gh, repo, n, sha, comments=comments, **self.review_limit(gh, repo, n, sha, labels, statuses, pol, st=st, pr=pr))
         elif wait_ai and not blockers and not (ms == "behind" and NEEDS_HUMAN in labels and OWNER_OK not in labels):
-            ai_st = statuses.get("ai-review") or {}
-            outdated = (ms == "behind" and OWNER_OK not in labels and ai_st.get("state") == "failure"
-                        and "base-outdated" in (ai_st.get("description") or ""))
-            if not outdated:
-                if first or st.get("ai_wait_noted") != sha:
-                    st["ai_wait_noted"] = sha
-                    deadline = iso(parse_iso(st["ai_since"]) + timedelta(minutes=pol["ai_review_wait_minutes"]))
-                    self.save_state(
-                        gh, repo, n, cid, st,
-                        f"waiting: advisory AI review window ({int(pol['ai_review_wait_minutes'])}m max; until {deadline})",
-                    )
-                return "wait"
+            owner_skips_wait = (
+                OWNER_OK in labels
+                and self.is_owner_approved(gh, repo, n, sha, labels, statuses, st=st, pr=pr)
+            )
+            if owner_skips_wait:
+                st["ai_summary"] = "无回执（建议性，未阻塞）"
+            else:
+                ai_st = statuses.get("ai-review") or {}
+                outdated = (ms == "behind" and OWNER_OK not in labels and ai_st.get("state") == "failure"
+                            and "base-outdated" in (ai_st.get("description") or ""))
+                if not outdated:
+                    if first or st.get("ai_wait_noted") != sha or st.get("ai_wait_noted_min") != int(advisory_wait_min):
+                        st["ai_wait_noted"] = sha
+                        st["ai_wait_noted_min"] = int(advisory_wait_min)
+                        deadline = iso(parse_iso(st["ai_since"]) + timedelta(minutes=advisory_wait_min))
+                        self.save_state(
+                            gh, repo, n, cid, st,
+                            f"waiting: advisory AI review window ({int(advisory_wait_min)}m max; until {deadline})",
+                        )
+                    return "wait"
         if ms == "behind" and not dependabot and not blockers:
             result = self._update_behind_branch(gh, repo, n, pr, labels, cid, st, pol, runs, statuses, found)
             if result is not None:
@@ -2118,6 +2184,52 @@ class Coordinator:
             lines.append(f"<!-- agentops-decision {dump_state(meta)} -->")
         return "\n".join(lines)
 
+    def _has_decision_card_for_head(
+        self,
+        gh,
+        repo: str,
+        n: int,
+        head_sha: str,
+        *,
+        tier: str,
+        urgency: str,
+        deploy: bool,
+        ci_passed: bool,
+        can_approve: bool,
+    ) -> bool:
+        """True if a concurrent run already posted an equivalent decision card for this head."""
+        if self.dry or not re.fullmatch(r"[0-9a-f]{40}", head_sha or ""):
+            return False
+        try:
+            fresh = gh.pages(f"/repos/{repo}/issues/{n}/comments") or []
+        except Exception:
+            return False
+        for c in reversed(fresh):
+            if not is_bot(c.get("user") or {}, self.coordinator):
+                continue
+            body = c.get("body") or ""
+            m = re.search(r"<!--\s*agentops-decision\s+(\{.*?\})\s*-->", body)
+            if not m:
+                continue
+            try:
+                meta = json.loads(m.group(1))
+            except ValueError:
+                continue
+            if not isinstance(meta, dict):
+                continue
+            if (
+                meta.get("repo") == repo
+                and meta.get("pr") == n
+                and meta.get("head_sha") == head_sha
+                and str(meta.get("tier") or "").upper() == tier
+                and str(meta.get("urgency") or "") == urgency
+                and bool(meta.get("deploy")) == bool(deploy)
+                and bool(meta.get("ci_passed")) == bool(ci_passed)
+                and ("Add `owner-approved`" in body) == can_approve
+            ):
+                return True
+        return False
+
     def escalate(self, gh, repo, n, labels, cid, st, reason, blockers=(), context=None):
         self.label(gh, repo, n, labels, add=[NEEDS_HUMAN], remove=[NEEDS_FIX])
         tier = TIER_RED
@@ -2178,7 +2290,22 @@ class Coordinator:
                     card_ctx["independent_brief"] = brief
             body = self.format_decision_card(self.owner_login, reason, blockers, context=card_ctx)
             can_approve = "Add `owner-approved`" in body
-            self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": body})
+            _, ci_bad, _ = self._ci_brief_counts(
+                (card_ctx or {}).get("runs") or [], (card_ctx or {}).get("statuses") or {}
+            )
+            ci_passed = (card_ctx or {}).get("ci_passed")
+            if ci_passed is None:
+                ci_passed = (ci_bad == 0)
+            dup_card = self._has_decision_card_for_head(
+                gh, repo, n, head_sha,
+                tier=tier,
+                urgency=urgency,
+                deploy=bool(card_ctx and card_ctx.get("deploy")),
+                ci_passed=bool(ci_passed),
+                can_approve=can_approve,
+            )
+            if not dup_card:
+                self.act(gh, "POST", f"/repos/{repo}/issues/{n}/comments", {"body": body})
         st["escalated"] = reason
         st["tier"] = tier
         st["card_urgency"] = urgency
