@@ -100,3 +100,28 @@ test("dispatch retries are bounded even with redelivery", async t => {
   }
   assert.equal(w.dispatches.length, 3);
 });
+
+test("extending the deadline for the same head and window rearms the alarm", async t => {
+  const w = waiting(t);
+  const { head } = w.data.pull;
+  w.setWait(head.sha, start, 5);
+  await w.emit();
+  const timer = w.timer();
+  assert.equal(timer.storage.time, start + 5 * minute);
+  w.now = start + 5 * minute;
+  await timer.alarm();
+  assert.equal(w.dispatches.length, 1);
+
+  // Reviewer started running and Autoland extended the same window from 5m to 30m.
+  w.setWait(head.sha, start, 30);
+  await w.emit();
+  assert.equal(timer.storage.time, start + 30 * minute);
+  w.now = start + 30 * minute;
+  await timer.alarm();
+  assert.equal(w.dispatches.length, 2);
+
+  // Replaying the same 30m deadline does not rearm once completed.
+  await w.emit();
+  await timer.alarm();
+  assert.equal(w.dispatches.length, 2);
+});
