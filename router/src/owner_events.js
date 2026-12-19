@@ -53,11 +53,22 @@ function newDecision(item, env) {
   });
 }
 
-async function deliverOnce(env, card, deliver, fetchImpl) {
+function logSkip(reason, target, event) {
+  const head = String(target.head || "").slice(0, 7) || "-";
+  console.info(`owner_notify_skip event=${event} repo=${target.repo} pr=${target.pr} head=${head} reason=${reason}`);
+}
+
+async function deliverOnce(env, card, deliver, fetchImpl, event) {
   const delivery = await reserveDecision(env, card.meta, card.heading, fetchImpl);
-  if (!delivery) return true;
+  if (!delivery) {
+    logSkip("deduped", { repo: card.meta.repo, pr: card.meta.pr, head: card.meta.head_sha }, event);
+    return true;
+  }
   const sent = await deliver(env, card, card.locale, true);
-  if (sent === null) return false; // Unknown receipt. Keep only the short sending reservation.
+  if (sent === null) {
+    logSkip("unknown_receipt", { repo: card.meta.repo, pr: card.meta.pr, head: card.meta.head_sha }, event);
+    return false; // Unknown receipt. Keep only the short sending reservation.
+  }
   await delivery.finish(sent ? "sent" : "release");
   return sent;
 }
@@ -68,23 +79,27 @@ function enabled(env, repo) {
   return String(env.ALLOWED_OWNERS || "").toLowerCase().split(/[\s,]+/).includes(repo.split("/")[0].toLowerCase());
 }
 
-async function notifyTarget(env, api, target, card, deliver, fetchImpl) {
+async function notifyTarget(env, api, target, card, deliver, fetchImpl, event) {
   if (!Number.isSafeInteger(target.pr) || target.pr < 1) return null;
   const live = await api.get("pulls/" + target.pr);
   if (card) card.live = live; // The single-card fallback can reuse this read.
-  if (closedText(live)) return false;
+  if (closedText(live)) { logSkip("closed", target, event); return false; }
   if (card?.canApprove && !live.labels.some(l => l.name === "owner-approved")) {
-    if (live.state !== "open" || live.head?.sha !== target.head || live.draft) return false;
-    if (live.labels.some(l => l.name === "do-not-merge/hold")) return false;
-    return deliverOnce(env, card, deliver, fetchImpl);
+    if (live.state !== "open" || live.head?.sha !== target.head || live.draft) {
+      logSkip(live.draft ? "draft" : live.head?.sha !== target.head ? "head_mismatch" : "not_open", target, event);
+      return false;
+    }
+    if (live.labels.some(l => l.name === "do-not-merge/hold")) { logSkip("hold", target, event); return false; }
+    return deliverOnce(env, card, deliver, fetchImpl, event);
   }
-  if (!eligible(live, target)) return false;
+  if (!eligible(live, target)) { logSkip("ineligible", target, event); return false; }
   const key = target.repo + "#" + target.pr;
   const { changed, retryReview } = await batchStoreClient(env).call("owner", { op: "changed", key, head: live.head.sha });
   const item = await inspectOwnerPr(env, api, { ...target, live, changed, retryReview });
-  if (!item) return false;
-  if (item.kind === "decision") return deliverOnce(env, newDecision(item, env), deliver, fetchImpl);
-  await publishOwnerCard(env, item, fetchImpl);
+  if (!item) { logSkip("no_action", { ...target, head: live.head.sha }, event); return false; }
+  if (item.kind === "decision") return deliverOnce(env, newDecision(item, env), deliver, fetchImpl, event);
+  const published = await publishOwnerCard(env, item, fetchImpl);
+  if (!published) logSkip("deduped", item, event);
   return true;
 }
 
@@ -99,7 +114,7 @@ export async function routeOwnerEvents(event, p, env, card, deliver, fetchImpl =
   if (!list.length) return null;
   let sent = false;
   for (const target of list) {
-    const handled = await notifyTarget(env, api, { repo, ...target }, card, deliver, fetchImpl);
+    const handled = await notifyTarget(env, api, { repo, ...target }, card, deliver, fetchImpl, event);
     sent ||= Boolean(handled);
   }
   if (!sent && card && !card.canApprove) return null;

@@ -2859,7 +2859,6 @@ class Coordinator:
                 if p and (p == ".github/workflows" or p.startswith(".github/workflows/"))
             ]
             if workflow_files:
-                st["escalated_head"] = sha
                 return self.escalate(gh, repo, n, labels, cid, st, workflow_reason, workflow_files[:5], context=card_ctx)
         refusals = st.setdefault("refusals", {})
         refusals[sha] = refusals.get(sha, 0) + 1

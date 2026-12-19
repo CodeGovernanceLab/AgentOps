@@ -150,3 +150,21 @@ for (const [name, change] of Object.entries({
     assert.equal(w.writes.length, 0);
   });
 }
+
+test("owner_notify_skip logs structured reason for deduped and no_action", async t => {
+  const logs = [];
+  const orig = console.info;
+  console.info = (...args) => logs.push(args.join(" "));
+  t.after(() => { console.info = orig; });
+
+  const w = replay(t, 105);
+  await w.label("needs-human");
+  await w.label("needs-human");
+  assert.ok(logs.some(line => line.includes("owner_notify_skip") && line.includes("reason=deduped")));
+
+  logs.length = 0;
+  const w2 = replay(t, 1107);
+  w2.behind = 0;
+  await w2.label();
+  assert.ok(logs.some(line => line.includes("owner_notify_skip") && line.includes("reason=no_action")));
+});

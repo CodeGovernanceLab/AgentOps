@@ -2003,6 +2003,41 @@ class AutolandTests(unittest.TestCase):
         self.assertIn('"escalated_can_approve": false', saved)
         self.assertIn("no progress", saved)
 
+    def test_workflow_403_new_head_posts_fresh_decision_card(self):
+        reason = "modifies .github/workflows (GitHub refused the merge with 403; owner must merge manually)"
+        st = {
+            "escalated": reason,
+            "escalated_head": "c" * 40,
+            "card_urgency": "daily_digest",
+            "escalated_can_approve": False,
+        }
+        state_comment = {
+            "id": 9,
+            "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+            "body": f"{al.STATE_MARK}{json.dumps(st)} -->\nx",
+        }
+        extra = {f"/repos/{REPO}/pulls/1/files": [{"filename": ".github/workflows/ci.yml"}]}
+        r = routes(
+            pr(labels=[{"name": "owner-approved"}, {"name": "needs-human"}]),
+            [ok_run],
+            [ai_ok, risk_ok,
+             {"context": "clearing-label", "state": "success",
+              "description": "owner-approved for PR 1 at event 10 on this head", "creator": GHA}],
+            comments=[receipt(), state_comment],
+            extra=extra,
+        )
+        r["merge_status"] = 403
+        _, fake, res = run(r)
+        self.assertIn("owner must merge manually", res)
+        cards = [
+            w[2]["body"] for w in fake.writes
+            if w[0] == "POST" and w[1].endswith("/issues/1/comments") and "@boss needs a human:" in (w[2] or {}).get("body", "")
+        ]
+        self.assertEqual(len(cards), 1)
+        self.assertIn(SHA, cards[0])
+        saved = next(w[2]["body"] for w in fake.writes if w[1].endswith("/issues/comments/9"))
+        self.assertIn(f'"escalated_head": "{SHA}"', saved)
+
 
 if __name__ == "__main__":
     unittest.main()
