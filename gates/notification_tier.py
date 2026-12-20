@@ -21,6 +21,14 @@ import re
 import urllib.parse
 from typing import Any
 
+# Re-exported: callers and tests import these from this module.
+from gates.codeowners_change import (  # noqa: F401
+    _is_removed_exact_path,
+    _parse_codeowners,
+    _pattern_could_override,
+    analyze_codeowners_change,
+)
+
 TIER_GREEN = "GREEN"
 TIER_YELLOW = "YELLOW"
 TIER_RED = "RED"
@@ -1223,77 +1231,6 @@ def analyze_policy_json_change(base_obj: Any, head_obj: Any) -> tuple[str, list[
     if uncertain:
         return "uncertain", uncertain
     return ("tighten" if tightened else "noop"), []
-
-
-def _parse_codeowners(text: str) -> list[tuple[str, set[str]]] | None:
-    rules: list[tuple[str, set[str]]] = []
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split()
-        if not parts:
-            continue
-        pattern = parts[0]
-        owners = set(parts[1:])
-        rules.append((pattern, owners))
-    return rules
-
-
-def _pattern_could_override(narrow: str, broad: str) -> bool:
-    if broad == "*":
-        return True
-    b = broad.lstrip("/").rstrip("/")
-    n = narrow.lstrip("/").rstrip("/")
-    return n == b or n.startswith(b + "/") or "*" in broad or "*" in narrow
-
-
-def _is_removed_exact_path(pattern: str, removed_paths: set[str]) -> bool:
-    if not removed_paths or any(ch in pattern for ch in "*?[") or pattern.endswith("/"):
-        return False
-    return pattern.lstrip("/") in removed_paths
-
-
-def analyze_codeowners_change(
-    base_text: str | None,
-    head_text: str | None,
-    *,
-    removed_files: set[str] | list[str] | tuple[str, ...] | None = None,
-) -> tuple[str, list[str]]:
-    """Classify a CODEOWNERS change; accounts for last-match-wins and ownerless exemptions."""
-    if not isinstance(base_text, str) or not isinstance(head_text, str):
-        return "uncertain", ["missing base or head CODEOWNERS content"]
-    base_rules = _parse_codeowners(base_text)
-    head_rules = _parse_codeowners(head_text)
-    if base_rules is None or head_rules is None:
-        return "uncertain", ["unparsable CODEOWNERS syntax"]
-    if base_rules == head_rules:
-        return "noop", []
-    removed_paths = {str(p).lstrip("/") for p in (removed_files or ()) if str(p).strip()}
-    base_by_pattern: dict[str, set[str]] = {}
-    for pat, owners in base_rules:
-        base_by_pattern[pat] = set(owners)
-    head_by_pattern: dict[str, set[str]] = {}
-    for pat, owners in head_rules:
-        head_by_pattern[pat] = set(owners)
-
-    for pat, old_owners in base_by_pattern.items():
-        if pat not in head_by_pattern:
-            if not old_owners or _is_removed_exact_path(pat, removed_paths):
-                continue
-            return "loosen", [f"CODEOWNERS removed pattern `{pat}`"]
-        removed_owners = old_owners - head_by_pattern[pat]
-        if removed_owners:
-            return "loosen", [f"CODEOWNERS removed owner(s) from `{pat}`"]
-
-    # Last matching rule wins in CODEOWNERS: a newly added rule must retain all owners
-    # of any broader existing rule it could override.
-    for pat, new_owners in head_rules:
-        if pat not in base_by_pattern:
-            for bpat, bowners in base_rules:
-                if _pattern_could_override(pat, bpat) and not bowners.issubset(new_owners):
-                    return "loosen", [f"CODEOWNERS new rule `{pat}` could override `{bpat}` without retaining existing owners"]
-    return "tighten", []
 
 
 def analyze_governance_doc_change(patch: str, status: str) -> tuple[str, list[str]]:
