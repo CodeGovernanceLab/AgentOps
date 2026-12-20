@@ -10,7 +10,7 @@ GitHub: CI checks + advisory AI review (e.g. Codex App)
   -> webhook (checks done, review receipt comment, labels, ops issues) -> router Worker
   -> Autoland workflow (Coordinator App): merge when green, otherwise label `agent:needs-fix` or `needs-human`
   -> Builder autofix workflow (`agentops-autofix` App): dispatched asynchronously on `agent:needs-fix` (+ 2h fallback poll)
-  -> router Cron Trigger (`7,37 * * * *`): `autoland-health` every 30m, `autoland-reconcile` fallback + watchdog every 2h (`:07` UTC even hours)
+  -> router Cron Trigger (`7,37 * * * *`): `autoland-health` every 30m, `autoland-reconcile` fallback + watchdog hourly (`:07` UTC)
 ```
 
 ## Who does what
@@ -76,6 +76,15 @@ GitHub: CI checks + advisory AI review (e.g. Codex App)
   escalates to `needs-human` (Telegram decision card).
 
 ## When a pull request does not merge
+
+Cleanup is off unless policy explicitly sets
+`autoland.closed_branch_grace_days` to a positive integer. Add `keep-branch`
+before closing to keep the head. The `agentops:branch-removed` label records
+an attempt and prevents retries even if the comment fails.
+
+If automatic restoration fails or cannot be confirmed, the PR keeps the label
+and is excluded from future cleanup. Use **Restore branch** on the PR page to
+recover the branch.
 
 | Label | Meaning | Who acts |
 | --- | --- | --- |

@@ -1,0 +1,57 @@
+name: Closed branch cleanup
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview eligible branches without making changes
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: autoland-closed-branch-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: coordinator
+    env:
+      AGENTOPS_OWNERS: ${{ vars.AGENTOPS_OWNERS }}
+      AGENTOPS_COORDINATOR_APP_ID: ${{ vars.AGENTOPS_COORDINATOR_APP_ID }}
+      AGENTOPS_COORDINATOR_LOGIN: ${{ vars.AGENTOPS_COORDINATOR_LOGIN }}
+      AGENTOPS_BUILDER_LOGIN: ${{ vars.AGENTOPS_BUILDER_LOGIN }}
+      AGENTOPS_AUTHORS: ${{ vars.AGENTOPS_AUTHORS }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure coordinator identity
+        env:
+          COORDINATOR_PRIVATE_KEY: ${{ secrets.COORDINATOR_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          for v in AGENTOPS_OWNERS AGENTOPS_COORDINATOR_APP_ID COORDINATOR_PRIVATE_KEY; do
+            [ -n "${!v}" ] || { echo "Skipping cleanup because $v is not configured"; exit 0; }
+          done
+          umask 077
+          dir="$RUNNER_TEMP/agentops"
+          mkdir -p "$dir"
+          printf '%s\n' "$COORDINATOR_PRIVATE_KEY" > "$dir/coordinator.pem"
+          echo "AGENTOPS_COORDINATOR_KEY=$dir/coordinator.pem" > "$dir/config"
+          echo "AGENTOPS_CONFIG=$dir/config" >> "$GITHUB_ENV"
+      - name: Sweep closed, unmerged heads
+        if: env.AGENTOPS_CONFIG != ''
+        env:
+          AGENTOPS_POLICY_OVERRIDES: ${{ secrets.AGENTOPS_POLICY_OVERRIDES || vars.AGENTOPS_POLICY_OVERRIDES }}
+          AGENTOPS_POLICY_OVERRIDES_REPO: ${{ secrets.AGENTOPS_POLICY_OVERRIDES_REPO }}
+          AGENTOPS_POLICY_OVERRIDES_PATH: ${{ vars.AGENTOPS_POLICY_OVERRIDES_PATH || 'autoland/policy-overrides.json' }}
+          AGENTOPS_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '1' || '' }}
+        run: bin/agentops-autoland --sweep-closed-branches

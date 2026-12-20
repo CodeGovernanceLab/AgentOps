@@ -2,6 +2,7 @@
 """Coordinator evaluator (see docs/design.md).
 
   agentops-autoland                        reconcile all open Builder PRs in AGENTOPS_OWNERS
+  agentops-autoland --sweep-closed-branches clean up opted-in closed, unmerged PR heads
   agentops-autoland <owner/repo> <n|sha>   evaluate one pull request (event-driven)
   AGENTOPS_DRY_RUN=1 ...                    decide and print, change nothing
 
@@ -34,6 +35,9 @@ API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 TELEGRAM_API = "https://api.telegram.org"
 DEFAULT_MERGEABLE_RETRY_DELAYS = (5.0, 10.0, 15.0)
 STATE_MARK = "<!-- agentops-state "
+BRANCH_REMOVED_MARK = "<!-- agentops-branch-removed -->"
+BRANCH_REMOVED = "agentops:branch-removed"
+SWEEP_MAX_OWNERS, SWEEP_PAGE_SIZE, SWEEP_MAX_PRS = 2, 2, 2
 HOLD, NEEDS_FIX, NEEDS_HUMAN, CLEAR, OWNER_OK = (
     "do-not-merge/hold", "agent:needs-fix", "needs-human", "agent-approved", "owner-approved")
 GOVERNANCE_CONTEXTS = {"risk-gate", "clearing-label", "ai-review", "pr-template"}
@@ -550,40 +554,65 @@ class Coordinator:
             self.out(f"warning: {method} {path} returned {status}")
         return status, data
 
-    def file_json(self, gh, repo, path, ref, *, strict_unique_keys=False):
-        data = gh.get(f"/repos/{repo}/contents/{path}?ref={urllib.parse.quote(ref, safe='')}")
-        if not data or "content" not in data:
-            return None
+    @staticmethod
+    def policy_json(raw, *, strict):
+        def unique_object(pairs):
+            out = {}
+            seen = set()
+            for k, v in pairs:
+                low = k.lower()
+                if low in seen:
+                    raise ValueError("duplicate JSON object key")
+                seen.add(low)
+                out[k] = v
+            return out
+
+        def invalid_constant(_):
+            raise ValueError("invalid JSON number")
+
+        value = json.loads(raw, object_pairs_hook=unique_object,
+                           parse_constant=invalid_constant if strict else None)
+        if strict and (not isinstance(value, dict) or not value):
+            raise ValueError("invalid policy")
+        return value
+
+    def file_json(self, gh, repo, path, ref, *, strict_unique_keys=False, strict=False):
+        url = f"/repos/{repo}/contents/{path}?ref={urllib.parse.quote(ref, safe='')}"
+        if strict:
+            # Only a real 404 permits probing the alternate layout.
+            status, data = gh.call("GET", url)
+            if status == 404:
+                return None
+            if status != 200 or not isinstance(data, dict) or not isinstance(data.get("content"), str):
+                raise ValueError("missing policy content")
+        else:
+            data = gh.get(url)
+            if not data or "content" not in data:
+                return None
         try:
-            raw = base64.b64decode(data["content"])
-            if not strict_unique_keys:
+            content = data["content"]
+            if strict:
+                content = "".join(content.splitlines())
+            raw = base64.b64decode(content, validate=strict)
+            if not (strict_unique_keys or strict):
                 return json.loads(raw)
-
-            def _unique_pairs(pairs):
-                out = {}
-                seen = set()
-                for k, v in pairs:
-                    low = k.lower()
-                    if low in seen:
-                        raise ValueError("duplicate JSON object key")
-                    seen.add(low)
-                    out[k] = v
-                return out
-
-            return json.loads(raw, object_pairs_hook=_unique_pairs)
+            return self.policy_json(raw, strict=strict)
         except ValueError:
+            if strict:
+                raise
             return None
 
-    def remote_overrides(self) -> dict[str, dict]:
+    def remote_overrides(self, *, strict=False) -> dict[str, dict]:
         if not self.overrides_repo:
             return {}
-        if self._remote_overrides is not None:
+        if not strict and self._remote_overrides is not None:
             return self._remote_overrides
         owner = self.overrides_repo.split("/")[0]
         gh = self.api(owner)
         if gh is None:
             raise SystemExit("AGENTOPS_POLICY_OVERRIDES_REPO configured but coordinator token unavailable")
-        data = self.file_json(gh, self.overrides_repo, self.overrides_path, "HEAD", strict_unique_keys=True)
+        data = self.file_json(gh, self.overrides_repo, self.overrides_path, "HEAD",
+                              strict_unique_keys=True, strict=strict)
         if not isinstance(data, dict):
             raise SystemExit("AGENTOPS_POLICY_OVERRIDES_REPO file missing, malformed, or has duplicate keys")
         normalized: dict[str, dict] = {}
@@ -591,34 +620,48 @@ class Coordinator:
             if not isinstance(k, str) or not isinstance(v, dict):
                 raise SystemExit("AGENTOPS_POLICY_OVERRIDES_REPO entries must map repo strings to JSON objects")
             normalized[k.lower()] = v
-        self._remote_overrides = normalized
+        if not strict:
+            self._remote_overrides = normalized
         return normalized
 
-    def policy(self, gh, repo, branch):
+    def policy(self, gh, repo, branch, *, strict=False):
+        def read(target, path, ref):
+            return self.file_json(gh, target, path, ref, strict=strict)
+
         owner = repo.split("/")[0]
         merged = json.loads(json.dumps(DEFAULTS))
         org_autoland = (
-            self.file_json(gh, f"{owner}/.github", ".github/governance/autoland.json", "HEAD")
-            or self.file_json(gh, f"{owner}/.github", "governance/autoland.json", "HEAD")
+            read(f"{owner}/.github", ".github/governance/autoland.json", "HEAD")
+            or read(f"{owner}/.github", "governance/autoland.json", "HEAD")
             or {}
         )
         layers = [org_autoland]
-        private_policy = self.file_json(gh, repo, "governance/policy.json", branch)
-        public_policy = self.file_json(gh, repo, ".github/governance/policy.json", branch)
+        private_policy = read(repo, "governance/policy.json", branch)
+        public_policy = read(repo, ".github/governance/policy.json", branch)
         repo_policy = (private_policy or public_policy) or {}
         if isinstance(repo_policy.get("blocking_severity"), str) and repo_policy["blocking_severity"].upper() in SEVERITY:
             layers.append({"blocking_severity": repo_policy["blocking_severity"].upper()})
         layers.append(repo_policy.get("autoland", {}))
         repo_autoland = (
-            self.file_json(gh, repo, "governance/autoland.json", branch)
+            read(repo, "governance/autoland.json", branch)
             if private_policy is not None
-            else self.file_json(gh, repo, ".github/governance/autoland.json", branch)
+            else read(repo, ".github/governance/autoland.json", branch)
         ) or {}
         layers.append(repo_autoland)
         owner_layer_start = len(layers)
-        layers.append(self.remote_overrides().get(repo.lower(), {}))
+        if strict:
+            if not org_autoland or not repo_policy or not repo_autoland:
+                raise ValueError("incomplete policy sources")
+            raw = self.cfg.get("AGENTOPS_POLICY_OVERRIDES")
+            if raw:
+                overrides = self.policy_json(raw, strict=True)
+                if not all(isinstance(v, dict) for v in overrides.values()):
+                    raise ValueError("invalid emergency overrides")
+        layers.append(self.remote_overrides(strict=strict).get(repo.lower(), {}))
         layers.append(self.overrides.get(repo.lower(), {}))
         for i, layer in enumerate(layers):
+            if strict and not isinstance(layer, dict):
+                raise ValueError("invalid autoland settings")
             for k, v in (layer or {}).items():
                 if k == "require_review" and i < owner_layer_start:
                     continue  # only the owner overrides may change whether review is required
@@ -3138,13 +3181,207 @@ class Coordinator:
         return self.needs_fix(gh, repo, n, pr, labels, cid, st, pol, [f"gate: {r}" for r in reasons])
 
     def say(self, repo, n, msg):
-        line = f"{repo}#{n}: {msg}"
+        self.summary_line(f"{repo}#{n}: {msg}")
+        return msg
+
+    def summary_line(self, line):
         self.out(line)
         summary = os.environ.get("GITHUB_STEP_SUMMARY")
         if summary:
             with open(summary, "a") as fh:
                 fh.write(f"- {line}\n")
-        return msg
+
+    # ---- closed, unmerged heads -----------------------------------------
+    def closed_candidates(self, gh, owner, at, cycle):
+        # Search is only for discovery. Rotate through the searchable window
+        # so already removed or deliberately kept branches don't block it.
+        q = f"is:pr is:closed is:unmerged user:{owner} closed:<={iso(at - timedelta(days=1))}"
+        path = f"/search/issues?q={urllib.parse.quote(q)}&sort=created&order=desc&per_page={SWEEP_PAGE_SIZE}"
+        data = gh.get(path)
+        if not data or data["incomplete_results"] is not False:
+            return []
+        pages = (min(data["total_count"], 1000) + SWEEP_PAGE_SIZE - 1) // SWEEP_PAGE_SIZE
+        rotation, offset = divmod(cycle, max(1, pages))
+        page = 1 + offset
+        if page != 1:
+            data = gh.get(f"{path}&page={page}")
+            if not data or data["incomplete_results"] is not False:
+                return []
+        items = data["items"][:SWEEP_PAGE_SIZE]
+        # Give both hits a turn when they belong to the same repository.
+        return items[::-1] if rotation % 2 else items
+
+    @staticmethod
+    def sweep_page(gh, path, limit):
+        # pages() treats 404 as empty and can silently truncate. Require
+        # positive evidence that the entire list fits on one bounded page.
+        sep = "&" if "?" in path else "?"
+        rows = gh.get(f"{path}{sep}per_page={limit}")
+        if not isinstance(rows, list) or len(rows) >= limit or getattr(gh, "last_link", ""):
+            raise ApiError("incomplete branch cleanup evidence")
+        return rows
+
+    @staticmethod
+    def keep_branch(pr, *, post=False):
+        labels = pr["labels"]
+        if not isinstance(labels, list) or pr["user"]["login"] == DEPENDABOT:
+            return True
+        names = {lb["name"].lower() for lb in labels}
+        return "keep-branch" in names or (not post and BRANCH_REMOVED in names)
+
+    def closed_head_idle(self, gh, repo, pr, at, days, *, post=False):
+        # Require the same, latest closure both before and after deletion.
+        base, head = pr["base"]["repo"], pr["head"]
+        query = urllib.parse.urlencode({"state": "all", "head": f"{repo.split('/')[0]}:{head['ref']}"})
+        related = self.sweep_page(gh, f"/repos/{repo}/pulls?{query}", 20)
+        found = False
+        for other in related:
+            if (other["state"] != "closed" or other["head"]["ref"] != head["ref"]
+                    or other["head"]["repo"]["node_id"] != base["node_id"]
+                    or other["base"]["repo"]["default_branch"] != base["default_branch"]
+                    or self.keep_branch(other, post=post)):
+                return False
+            if other["number"] == pr["number"]:
+                if (other["merged_at"] is not None or other["closed_at"] != pr["closed_at"]
+                        or other["head"]["sha"] != head["sha"]):
+                    return False
+                found = True
+            elif (parse_iso(other["closed_at"]) >= parse_iso(pr["closed_at"])
+                  or (at - parse_iso(other["updated_at"])).days < days):
+                return False
+        return found
+
+    def restore_closed_head(self, gh, repo, n, update):
+        sha = update["beforeOid"]
+        try:
+            status, data = self.act(gh, "POST", f"/repos/{repo}/git/refs",
+                                    {"ref": update["name"], "sha": sha})
+            restored = status == 201 and data["ref"] == update["name"] and data["object"]["sha"] == sha
+        except BaseException:
+            restored = False
+
+        if not restored:
+            self.say(repo, n, f"ERROR: branch restore failed at {sha}, use Restore branch on the PR page")
+            return "restore failed"
+        try:
+            self.label(gh, repo, n, {BRANCH_REMOVED}, remove=[BRANCH_REMOVED])
+        except BaseException:
+            self.say(repo, n, f"ERROR: could not remove {BRANCH_REMOVED} after restore attempt at {sha}")
+        self.say(repo, n, f"restored closed head at {sha}")
+        return "restored"
+
+    def sweep_closed_head(self, gh, repo, n, at):
+        path = f"/repos/{repo}"
+        pr = gh.get(f"{path}/pulls/{n}")
+        if (not pr or pr["number"] != n or pr["state"] != "closed" or pr["merged"] is not False
+                or pr["merged_at"] is not None or not self.is_author(pr["user"])):
+            return
+        base, head = pr["base"]["repo"], pr["head"]
+        ref, sha = head["ref"], head["sha"]
+        default = base["default_branch"]
+        if (not head["repo"] or head["repo"]["full_name"] != repo or base["full_name"] != repo
+                or not isinstance(base["node_id"], str) or not base["node_id"]
+                or head["repo"]["node_id"] != base["node_id"]
+                or not default or not ref or ref == default
+                or ref.lower() in ("main", "master") or ref.lower().startswith(("release/", "hotfix/", "dependabot/"))
+                or self.keep_branch(pr) or not re.fullmatch(r"[0-9a-f]{40}", sha)):
+            return
+        try:
+            pol = self.policy(gh, repo, default, strict=True)
+        except ValueError:
+            return
+        days = pol.get("closed_branch_grace_days")
+        if pol.get("enabled") is not True or type(days) is not int or days < 1:
+            return
+        closed = parse_iso(pr["closed_at"])
+        if (at - closed).days < days:
+            return
+        branch = gh.get(f"{path}/branches/{urllib.parse.quote(ref, safe='')}")
+        if (not branch or branch["name"] != ref or branch["protected"] is not False
+                or branch["commit"]["sha"] != sha):
+            return
+        comments = self.sweep_page(gh, f"{path}/issues/{n}/comments", 100)
+        # Even a marker with unverifiable authorship vetoes a second attempt.
+        if any(c["body"].startswith(BRANCH_REMOVED_MARK) for c in comments):
+            return
+        if not self.closed_head_idle(gh, repo, pr, at, days):
+            return
+
+        if self.dry:
+            self.say(repo, n, f"dry-run: would delete closed head {ref}")
+            return "previewed"
+        status, labels = self.act(gh, "POST", f"{path}/issues/{n}/labels", {"labels": [BRANCH_REMOVED]})
+        if status != 200 or not isinstance(labels, list):
+            return
+        names = {lb["name"].lower() for lb in labels}
+        if BRANCH_REMOVED not in names or "keep-branch" in names:
+            return
+
+        # REST DELETE is unconditional. Bind deletion to the recorded head
+        # on the server so a racing push cannot lose the new tip.
+        mutation = """mutation($input: UpdateRefsInput!) {
+          updateRefs(input: $input) { clientMutationId }
+        }"""
+        update = {"name": f"refs/heads/{ref}", "beforeOid": sha, "afterOid": "0" * 40}
+        variables = {"input": {"repositoryId": base["node_id"], "refUpdates": [update]}}
+        status, result = self.act(gh, "POST", "/graphql", {"query": mutation, "variables": variables})
+        if (status != 200 or not isinstance(result, dict) or result.get("errors", []) != []
+                or not isinstance(result.get("data"), dict)
+                or result["data"].get("updateRefs") != {"clientMutationId": None}):
+            self.say(repo, n, "closed branch deletion not confirmed")
+            return
+
+        # Once deletion is confirmed, any doubt goes straight to recovery.
+        try:
+            current = gh.get(f"{path}/pulls/{n}")
+            safe = (current and current["number"] == n and current["state"] == "closed"
+                    and current["merged"] is False and current["merged_at"] is None
+                    and current["closed_at"] == pr["closed_at"] and current["head"]["sha"] == sha
+                    and current["head"]["ref"] == ref and current["head"]["repo"]["node_id"] == base["node_id"]
+                    and not self.keep_branch(current, post=True)
+                    and self.closed_head_idle(gh, repo, pr, at, days, post=True))
+        except BaseException:
+            safe = False
+        if not safe:
+            return self.restore_closed_head(gh, repo, n, update)
+
+        age = (at - closed).days
+        body = (f"{BRANCH_REMOVED_MARK}\n**Autoland:** Removed the head branch after "
+                f"{age} day{'s' if age != 1 else ''} closed. Use **Restore branch** on this pull request page.")
+        self.say(repo, n, "removed closed head branch")
+        try:
+            self.act(gh, "POST", f"{path}/issues/{n}/comments", {"body": body})
+        except BaseException as err:
+            self.say(repo, n, f"removal comment not confirmed ({type(err).__name__})")
+        return "removed"
+
+    def sweep_closed_branches(self):
+        at, remaining = now(), SWEEP_MAX_PRS
+        seen = set()
+        counts = {"restored": 0, "removed": 0, "skipped": 0, "restore failed": 0, "previewed": 0}
+        # Rotate daily so a fixed UTC schedule reaches every owner and page.
+        cycle, start = divmod(at.date().toordinal(), len(self.owners) or 1)
+        owners = self.owners[start:] + self.owners[:start]
+        try:
+            for owner in owners[:SWEEP_MAX_OWNERS]:
+                if not remaining:
+                    break
+                gh = self.api(owner)
+                if not gh:
+                    continue
+                for item in self.closed_candidates(gh, owner, at, cycle)[:remaining]:
+                    remaining -= 1
+                    repo = item["repository_url"].split("/repos/")[-1]
+                    if repo.split("/")[0].lower() != owner.lower() or repo.lower() in seen:
+                        counts["skipped"] += 1
+                        continue
+                    seen.add(repo.lower())
+                    outcome = self.sweep_closed_head(gh, repo, item["number"], at)
+                    counts[outcome or "skipped"] += 1
+        finally:
+            outcomes = [f"{count} {name}" for name, count in counts.items() if count]
+            if outcomes:
+                self.summary_line("Closed branch sweep: " + ", ".join(outcomes))
 
     # ---- entry points ---------------------------------------------------
     def targeted(self, repo: str, ref: str):
@@ -3217,12 +3454,21 @@ class Coordinator:
 
 
 def main(argv):
-    cfg = load_config()
-    coord = Coordinator(cfg, dry=bool(os.environ.get("AGENTOPS_DRY_RUN")))
-    if len(argv) >= 2:
-        coord.targeted(argv[0], argv[1])
+    def coordinator():
+        return Coordinator(load_config(), dry=bool(os.environ.get("AGENTOPS_DRY_RUN")))
+
+    if argv == ["--sweep-closed-branches"]:
+        try:
+            coordinator().sweep_closed_branches()
+        except BaseException as err:
+            # Optional maintenance, including configuration and token setup.
+            print(f"closed branch sweep stopped ({type(err).__name__})")
+    elif not argv:
+        coordinator().reconcile()
+    elif len(argv) == 2 and not argv[0].startswith("--"):
+        coordinator().targeted(argv[0], argv[1])
     else:
-        coord.reconcile()
+        raise SystemExit("usage: agentops-autoland [--sweep-closed-branches | <owner/repo> <n|ops:issue|sha>]")
     return 0
 
 
