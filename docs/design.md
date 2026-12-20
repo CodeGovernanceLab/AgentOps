@@ -58,6 +58,37 @@ opened ──> checks + review ──> green ───────────�
   the Builder identity existed; that account keeps drafts or `do-not-merge/hold`
   for anything it does not want merged automatically.
 
+Closed branch cleanup is off by default. To opt in, explicitly set
+`autoland.closed_branch_grace_days` to a positive integer in policy.
+Cleanup requires readable, nonempty organization Autoland settings,
+repository policy and sibling `autoland.json`, plus any configured overrides.
+
+Run `bin/agentops-autoland --sweep-closed-branches` in a separate daily job
+with its own timeout and concurrency group. Reconcile never runs cleanup.
+Each run searches up to two owners with at most four searches and considers
+two candidates total, checking at most one PR per repository.
+Set `AGENTOPS_DRY_RUN=1` to preview without writing.
+
+Only configured authors' unmerged PRs closed for that many whole days
+qualify. The head must be unchanged, unprotected and in the same repository.
+Default, `main`, `master`, `release/*`, `hotfix/*` and dependency bot branches
+stay. An open or recently active PR on the head or `keep-branch` blocks removal.
+
+An existing `agentops:branch-removed` label or removal comment marker blocks
+another attempt. The Coordinator confirms the label before deleting at the
+recorded SHA. An unconfirmed deletion leaves the label in place. After
+confirmation, the Coordinator rechecks the PR and other PRs on that head
+before commenting.
+
+Any conflict or failed check triggers an attempt to recreate the ref at that
+SHA. The Coordinator removes the label only after confirming the restored ref
+and SHA. Otherwise the label stays on the PR and excludes it from future
+cleanup.
+
+GitHub cannot update PRs and refs atomically. A reopen can race the last
+check, and a job timeout stops cleanup immediately, even during recovery.
+If the branch is missing, use **Restore branch** on the PR page.
+
 ## Ownership and leases
 
 - The PR body names the owner agent: `Agent: <tool>@<host>`.
@@ -280,7 +311,7 @@ on the card.
   and evaluates immediately on PR, review receipt (`issue_comment`), and CI
   (`check_suite` / `status`) webhooks; the router Cron Trigger (`7,37 * * * *`)
   drives `autoland-health` every 30 minutes (`:07`/`:37`) and `autoland-reconcile`
-  fallback + watchdog every 2 hours (`:07` UTC even hours), while
+  fallback + watchdog hourly (`:07` UTC), while
   `.github/workflows/autoland-health.yml` keeps a 6-hour schedule fallback
   (`17 */6 * * *`).
 - When GitHub returns `mergeable_state=unknown`, Autoland retries with backoff

@@ -34,7 +34,7 @@ workflow in this repository holds the Coordinator and CI App keys in the
 immediately per pull request when the webhook router dispatches PR, review
 receipt, CI, or ops-issue events, plus a router Cron Trigger fallback
 (`7,37 * * * *`: `autoland-health` every 30 minutes and `autoland-reconcile` +
-watchdog every 2 hours at `:07` UTC on even hours). Each run evaluates once and
+watchdog hourly at `:07` UTC). Each run evaluates once and
 exits: it merges green Builder pull requests, labels `agent:needs-fix` for CI or
 merge blockers (never for advisory AI review findings), reruns infrastructure
 flakes, updates branches behind the base, or escalates with `needs-human`.
