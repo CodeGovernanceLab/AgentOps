@@ -316,7 +316,7 @@ INLINE_PINNED_VERSION_RE = re.compile(
     r"([A-Za-z0-9_./-]+(?:@|==))(\d+(?:\.\d+){1,3}(?:-[A-Za-z0-9.]+)?)"
 )
 WORKFLOW_FORBIDDEN_VERSION_LINE_RE = re.compile(
-    r"^\s*(?:permissions|secrets|environment|on|if|runs-on|uses)\s*:|"
+    r"^\s*(?:-\s*)?(?:permissions|secrets|environment|on|if|runs-on|uses)\s*:|"
     r"\bsecrets\b(?!\.GITHUB_TOKEN\b)|\bid-token\b|\bwrite-all\b|\bself-hosted\b|"
     r"\b(?:pull_request_target|workflow_run)\b",
     re.I,
