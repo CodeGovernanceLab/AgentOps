@@ -1182,9 +1182,9 @@ def _compare_policy_dicts(base: dict, head: dict, prefix: str = "") -> tuple[boo
                 uncertain.append(f"{full_key} non-numeric value")
                 continue
             if key == "max_fix_rounds":
-                # 0 disables the round cap (loosest possible).
-                beff = float("inf") if bv == 0 else float(bv)
-                heff = float("inf") if hv == 0 else float(hv)
+                # 0 disables the round cap (loosest possible); Autoland truncates with int().
+                beff = float("inf") if abs(bv) < 1 else float(bv)
+                heff = float("inf") if abs(hv) < 1 else float(hv)
             else:
                 if bv <= 0 or hv <= 0:
                     uncertain.append(f"{full_key} non-positive bound")
