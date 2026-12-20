@@ -717,7 +717,7 @@ def privileged_workflow_reason(text: str) -> str:
         if ref.startswith("./"):
             continue
         if ref.startswith("docker://"):
-            if "@sha256:" not in ref:
+            if not re.search(r"@sha256:[0-9a-f]{64}\Z", ref):
                 return f"unpinned uses: {ref}"
             continue
         if not re.fullmatch(r"[^@]+@[0-9a-f]{40}", ref):
