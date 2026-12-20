@@ -4,11 +4,16 @@ from __future__ import annotations
 import base64
 import importlib.machinery
 import importlib.util
+import io
 import json
 import unittest
+import urllib.error
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from gates.cross_vendor_review import (
+    estimate_review_cost_usd,
     evaluate_receipt_verdict,
     evaluate_yellow_quorum,
     parse_api_review_response,
@@ -704,6 +709,34 @@ class DocsAndTestsDowngradeTests(unittest.TestCase):
 
 
 class CrossVendorReviewTests(unittest.TestCase):
+    def test_gateway_priority_budget_and_legacy_candidates(self):
+        direct = {"GEMINI_API_KEY": "gem-key"}
+        url = {"AI_GATEWAY_URL": "https://gateway.example.invalid/"}
+        token = {"AI_GATEWAY_TOKEN": "synthetic-token"}
+        legacy = resolve_yellow_vendor_b_candidates(direct)
+        for partial in (url, token):
+            self.assertEqual(resolve_yellow_vendor_b_candidates({**direct, **partial}), legacy)
+        cfg = {**direct, **url, **token}
+        candidates, notes, blocked = resolve_yellow_vendor_b_candidates(cfg)
+        self.assertEqual((candidates[1:], notes, blocked), legacy)
+        self.assertEqual(candidates[0]["source_slot"], "gateway.review")
+        self.assertFalse(candidates[0]["vendor"])
+        cost = estimate_review_cost_usd(rate_cap=(16, 80))
+        self.assertEqual(candidates[0]["estimated_cost_usd"], cost)
+        roster = {"rate_caps": {"default": {"standard": [20, 40]}}}
+        custom, _, _ = resolve_yellow_vendor_b_candidates(cfg, api_tier_models=roster)
+        self.assertEqual(custom[0]["estimated_cost_usd"], estimate_review_cost_usd(rate_cap=(20, 80)))
+        rejected, notes, blocked = resolve_yellow_vendor_b_candidates(
+            {**url, **token}, remaining_budget_usd=cost - 0.001,
+        )
+        self.assertEqual(rejected, [])
+        self.assertTrue(blocked)
+        self.assertIn("gateway.review: monthly budget admission denied", notes[0])
+        for invalid in ("file:///gateway", "https:///missing", "https://["):
+            candidates, notes, _ = resolve_yellow_vendor_b_candidates({**cfg, "AI_GATEWAY_URL": invalid})
+            self.assertEqual(candidates, legacy[0])
+            self.assertIn("invalid gateway URL", notes[0])
+
     def test_vendor_resolution_and_parsing(self):
         vmap = parse_vendor_map("bot-a[bot]=openai,bot-b[bot]=google")
         self.assertEqual(resolve_vendor(login="chatgpt-codex-connector[bot]"), "openai")
@@ -847,6 +880,203 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
             "user": {"login": "chatgpt-codex-connector[bot]", "type": "Bot"},
             "body": f'<!-- codex-review-state:v1 {{"code_review":{{"commit_sha":"{sha}","status":"completed","has_unresolved_findings":{"true" if unresolved else "false"}{extra_sev}}}}} -->',
         }
+
+    def _gateway_evaluation(self, responses, *, cfg=None, previous=None):
+        base = {"version": "pr-governance/v3", "mode": "report-only", "r0_paths": [], "r2_paths": []}
+        comments = [self._codex_comment()]
+        if previous:
+            comments.append({"id": 99, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                             "body": f"{al.STATE_MARK}{al.dump_state(previous)} -->"})
+        fake = FakeRefGitHub(self._base_routes(
+            pr_files=[make_file(".github/governance/policy.json", '-"report-only"\n+"enforce"')],
+            comments=comments, policy_base=base, policy_head={**base, "mode": "enforce"},
+        ))
+        output = []
+        coord = al.Coordinator({
+            "AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss",
+            "AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot]",
+            "AI_GATEWAY_URL": "https://gateway.example.invalid/", "AI_GATEWAY_TOKEN": "synthetic-token",
+            **(cfg or {}),
+        }, token_fn=lambda *_: "t", client=lambda _: fake, out=output.append, brief_fn=lambda *_: "")
+        captured = io.StringIO()
+        with redirect_stderr(captured), redirect_stdout(captured), patch.object(
+            al.urllib.request, "urlopen", side_effect=responses,
+        ) as http:
+            result = coord.evaluate(REPO, 1)
+        self.assertNotIn("synthetic-token", captured.getvalue())
+        self.assertNotIn("synthetic-token", json.dumps([output, fake.writes, coord._session_yellow_reviews]))
+        states = [body["body"] for _, _, body in fake.writes if body and body.get("body", "").startswith(al.STATE_MARK)]
+        self.assertTrue(states, result)
+        state = json.loads(states[-1][len(al.STATE_MARK):states[-1].index(" -->")])
+        log = state.get("yellow_review_log", [])
+        self.assertEqual(coord._yellow_usage_snapshot(al.now(), current_st=state),
+                         (len(log), round(sum(e["cost_usd"] for e in log), 6), ""))
+        return result, state, [call.args[0] for call in http.call_args_list]
+
+    @staticmethod
+    def _gateway_response(headers, **review):
+        content = json.dumps({"verdict": "approve", "max_severity": "NONE", **review})
+        data = {"model": "deepseek-flash", "choices": [{"message": {"content": content}}]}
+        response = io.BytesIO(json.dumps(data).encode())
+        response.status = 200
+        response.headers = headers
+        return response
+
+    def test_yellow_gateway_uses_actual_hop_and_caches_approval(self):
+        for fallback, vendor, model, expected in (
+            ("false", "gemini", "gemini-2.5-pro", "google"),
+            ("true", "anthropic", "claude-sonnet-4-6", "anthropic"),
+        ):
+            with self.subTest(fallback=fallback):
+                response = self._gateway_response({
+                    "X-Gateway-Vendor": vendor, "X-Gateway-Model": model, "X-Gateway-Fallback": fallback,
+                }, summary="synthetic-token")
+                result, state, calls = self._gateway_evaluation([response], cfg={"GEMINI_API_KEY": "gem-key"})
+                self.assertIn("merged", result)
+                self.assertEqual(state["review_vendors"], [expected, "openai"])
+                self.assertEqual(len(calls), 1)
+                req = calls[0]
+                self.assertEqual(req.full_url, "https://gateway.example.invalid/v1/chat/completions")
+                self.assertEqual(req.get_method(), "POST")
+                self.assertEqual(json.loads(req.data)["model"], "review")
+                self.assertEqual(req.get_header("Authorization"), "Bearer synthetic-token")
+                self.assertNotIn("Authorization", req.headers)  # never copied to a redirect
+                verdict, = state["yellow_reviews"][SHA]
+                entry, = state["yellow_review_log"]
+                self.assertEqual((verdict["vendor"], verdict["reported_model"]), (expected, model))
+                self.assertEqual((entry["slot"], entry["vendor"], entry["model"]), ("gateway.review", expected, model))
+                self.assertEqual(entry["cost_usd"], verdict["estimated_cost_usd"])
+                self.assertGreater(entry["cost_usd"], 0)
+                self.assertEqual(self._gateway_evaluation([], previous=state)[2], [])
+
+    def test_yellow_gateway_unverified_hops_do_not_vote(self):
+        for headers in (
+            {}, {"x-gateway-vendor": "google"}, {"x-gateway-model": "gemini-2.5-pro"},
+            {"x-gateway-vendor": "anthropic", "x-gateway-model": "gemini-2.5-pro"},
+            {"x-gateway-vendor": "other", "x-gateway-model": "other/review"},
+            {"x-gateway-vendor": "codex", "x-gateway-model": "gpt-6-luna"},
+            {"x-gateway-vendor": "google", "x-gateway-model": "gemini-2.5-pro", "X-Gateway-Model": "gpt-6-luna"},
+        ):
+            with self.subTest(headers=headers):
+                response = self._gateway_response(headers, summary="private body", _reported_model="deepseek-flash")
+                result, state, calls = self._gateway_evaluation([response])
+                self.assertIn("needs human (YELLOW)", result)
+                self.assertIn("gateway.review:", result)
+                self.assertNotIn("private body", json.dumps(state))
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(state["yellow_reviews"][SHA][0]["state"], "skipped")
+                self.assertGreater(state["yellow_review_log"][0]["cost_usd"], 0)
+
+    def test_yellow_gateway_rejects_vendor_already_on_head(self):
+        previous = {"yellow_reviews": {SHA: [{"vendor": "google", "state": "expired"}]}}
+        headers = {"x-gateway-vendor": "gemini", "x-gateway-model": "gemini-2.5-pro"}
+        result, state, _ = self._gateway_evaluation([self._gateway_response(headers)], previous=previous)
+        self.assertIn("gateway.review: excluded vendor", result)
+        self.assertEqual(state["yellow_reviews"][SHA][-1]["state"], "skipped")
+
+    def test_yellow_gateway_block_does_not_fall_through(self):
+        headers = {"x-gateway-vendor": "google", "x-gateway-model": "gemini-2.5-pro"}
+        result, state, calls = self._gateway_evaluation(
+            [self._gateway_response(headers, findings=[{"severity": "HIGH"}])], cfg={"ANTHROPIC_API_KEY": "ant-key"},
+        )
+        self.assertIn("disagreed", result)
+        self.assertEqual(state["yellow_reviews"][SHA][0]["state"], "block")
+        self.assertEqual(len(calls), 1)
+
+    def test_yellow_gateway_failure_charged_once_without_retry(self):
+        for error in (TimeoutError("synthetic-token"), urllib.error.HTTPError("", 503, "synthetic-token", {}, io.BytesIO())):
+            with self.subTest(error=type(error).__name__):
+                result, state, calls = self._gateway_evaluation([error])
+                if isinstance(error, urllib.error.HTTPError):
+                    self.assertTrue(error.fp.closed)
+                self.assertIn("needs human (YELLOW)", result)
+                self.assertEqual(len(calls), 1)
+                entry, = state["yellow_review_log"]
+                self.assertEqual(entry["slot"], "gateway.review")
+                self.assertGreater(entry["cost_usd"], 0)
+                self.assertEqual(self._gateway_evaluation([], previous=state)[2], [])
+                # The cached slot alone also prevents retry when the escalation flag is absent.
+                for key in ("yellow_reviews", "yellow_review_log"):
+                    self.assertEqual(self._gateway_evaluation([], previous={key: state[key]})[2], [])
+
+    def test_yellow_gateway_skip_allows_direct_candidate_within_caps(self):
+        cfg = {"ANTHROPIC_API_KEY": "ant-key"}
+        direct = io.BytesIO(json.dumps({"content": [{"type": "text", "text": '{"verdict":"approve"}'}]}).encode())
+        direct.status = 200
+        result, state, calls = self._gateway_evaluation(
+            [self._gateway_response({}), direct], cfg=cfg,
+        )
+        self.assertIn("merged", result)
+        self.assertEqual([e["slot"] for e in state["yellow_review_log"]], ["gateway.review", "quant_api.anthropic"])
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("synthetic-token", str(calls[1].header_items()))
+        gateway_cost = state["yellow_review_log"][0]["cost_usd"]
+        for cap, message in (
+            ({"AGENTOPS_YELLOW_DAILY_CAP": "1"}, "daily review cap reached"),
+            ({"AGENTOPS_YELLOW_MONTHLY_BUDGET_USD": str(gateway_cost)}, "monthly review budget ceiling"),
+        ):
+            result, _, calls = self._gateway_evaluation([self._gateway_response({})], cfg={**cfg, **cap})
+            self.assertIn(message, result)
+            self.assertEqual(len(calls), 1)
+
+    def test_yellow_api_review_requires_same_head_after_call(self):
+        base = {"version": "pr-governance/v3", "mode": "report-only", "r0_paths": [], "r2_paths": []}
+        for slot in ("gateway.review", "quant_api.anthropic"):
+            for refreshed in ({"head": {"sha": SHA2}}, al.ApiError("unavailable"), None, {"head": {}}):
+                with self.subTest(slot=slot, refreshed=refreshed):
+                    fake = FakeRefGitHub(self._base_routes(
+                        pr_files=[make_file(".github/governance/policy.json", '-"report-only"\n+"enforce"')],
+                        comments=[self._codex_comment()], policy_base=base, policy_head={**base, "mode": "enforce"},
+                    ))
+                    cfg = {
+                        "AGENTOPS_OWNERS": "acme", "AGENTOPS_OWNER_LOGIN": "boss",
+                        "AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot]",
+                        "ANTHROPIC_API_KEY": "ant-key",
+                    }
+                    if slot == "gateway.review":
+                        cfg.update(AI_GATEWAY_URL="https://gateway.example.invalid/", AI_GATEWAY_TOKEN="synthetic-token")
+                    calls = []
+
+                    def review(ep, *_):
+                        calls.append(ep["source_slot"])
+                        approval = {"verdict": "approve", "max_severity": "NONE"}
+                        if ep["source_slot"] == "gateway.review":
+                            return json.dumps(approval), {"x-gateway-vendor": "google", "x-gateway-model": "gemini-2.5-pro"}
+                        return approval
+
+                    def get(path):
+                        if calls and path == f"/repos/{REPO}/pulls/1":
+                            if isinstance(refreshed, Exception):
+                                raise refreshed
+                            return refreshed
+                        return fake._get(path)
+
+                    coord = al.Coordinator(cfg, token_fn=lambda *_: "t", client=lambda _: fake, out=lambda *_: None,
+                                           yellow_review_fn=review, brief_fn=lambda *_: "")
+                    with patch.object(fake, "get", side_effect=get):
+                        result = coord.evaluate(REPO, 1)
+                    self.assertEqual(result, "wait")
+                    self.assertEqual(calls, [slot])
+                    # The only write is the usage state, with no approval, merge or Owner card.
+                    (method, path, body), = fake.writes
+                    self.assertEqual((method, path), ("POST", f"/repos/{REPO}/issues/1/comments"))
+                    self.assertTrue(body["body"].startswith(al.STATE_MARK))
+                    state = json.loads(body["body"][len(al.STATE_MARK):body["body"].index(" -->")])
+                    self.assertFalse(state.get("yellow_reviews"))
+                    self.assertFalse(state.get("yellow_escalated"))
+                    self.assertFalse(state.get("auto_approved"))
+                    self.assertNotIn("review_vendors", state)
+                    entry, = state["yellow_review_log"]
+                    self.assertEqual((entry["slot"], entry["sha"]), (slot, SHA[:12]))
+                    self.assertGreater(entry["cost_usd"], 0)
+                    self.assertEqual(coord._yellow_usage_snapshot(al.now()), (1, entry["cost_usd"], ""))
+                    # A failed read can leave the same head in place. The saved attempt must still veto a retry.
+                    if isinstance(refreshed, al.ApiError):
+                        fake.routes[path].append({
+                            "id": 99, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}, **body,
+                        })
+                        coord.evaluate(REPO, 1)
+                        self.assertEqual(calls.count(slot), 1)
 
     def test_yellow_policy_tightening_auto_approves_with_codex_plus_reused_vendor_b_without_card(self):
         p_base = {"version": "pr-governance/v3", "mode": "report-only", "r0_paths": [], "r2_paths": [], "dependabot_template_exemption": False, "max_evidence_age_hours": 168}

@@ -87,14 +87,12 @@ in Telegram without opening GitHub:
    - `AGENTOPS_TELEGRAM_LOCALE`: `en` (default) or `zh`
    - `AGENTOPS_TELEGRAM_OWNER_USER_ID`: numeric Telegram user ID of the owner
    - Optional `AGENTOPS_BRIEF_API_URL` and `AGENTOPS_BRIEF_MODEL`:
-     existing read-only model endpoint used by Autoland to write the plain-language
-     AI pre-audit brief on RED/escalated-YELLOW cards (fail-open; falls back to the PR author
-     note when unset), and reused as Vendor B fallback priority 4 for YELLOW reviews when its
-     runtime model id resolves to a non-OpenAI vendor
+     legacy endpoint for the pre-audit brief when the gateway is unavailable,
+     and the last direct-key fallback for YELLOW Vendor B
    - Existing OpenCode Go repository variables (`OPENCODE_BASE_URL`,
      `OPENCODE_CROSS_REVIEW_MODEL`, `OPENCODE_REVIEW_MODEL`, rotated by
-     `refresh-builder-model.yml`): reused for YELLOW Vendor B priority 1 (`review_cross`)
-     and priority 2 (`review_primary`) whenever `OPENCODE_API_KEY` is present in the
+     `refresh-builder-model.yml`): first direct-key fallbacks for YELLOW Vendor B
+     (`review_cross` then `review_primary`) whenever `OPENCODE_API_KEY` is present in the
      runtime environment and the rotated model id resolves to a distinct vendor at runtime
    - Optional `AGENTOPS_REVIEWER_VENDORS`: explicit `login=vendor` map (or JSON object) for
      GitHub reviewer bots when vendor cannot be inferred from bot login or receipt metadata
@@ -129,6 +127,8 @@ in Telegram without opening GitHub:
 3. **Central AI gateway & zero dispersed LLM keys**:
    - Neither `coordinator` nor `builder` environments store upstream vendor LLM API keys (`AGENTOPS_BRIEF_API_KEY` and `OPENCODE_API_KEY` are retired).
    - `.github/workflows/autoland.yml`, `.github/workflows/monthly-audit.yml`, and `.github/workflows/builder-autofix.yml` all mint short-lived tokens from the central AI gateway (`CodeGovernanceLab/AiTaskService` / `cgl-ai-gateway`) via GitHub Actions OIDC (`id-token: write`, `refs/heads/main`, repository variable `AI_GATEWAY_URL`).
+   - With `AI_GATEWAY_URL` and `AI_GATEWAY_TOKEN`, Autoland first requests YELLOW Vendor B
+     through `gateway.review`. The same OIDC token also authenticates pre-audit briefs.
    - `.github/workflows/monthly-audit.yml` runs deterministic rule re-audit plus multi-model gateway review under the `union_of_blockers_no_majority_override` contract.
 4. **Telegram card tiers**:
    - Every Owner Decision Card carries its tier (`🔴 RED` or `🟡 YELLOW`). Missing or

@@ -4,6 +4,7 @@ Rules:
   - Vendor A = GitHub Codex connector review on the same head commit SHA (vendor `openai`).
   - Vendor B = first available distinct-vendor reviewer from existing AI configuration
     in strict priority order (no new provider variables or copied secrets):
+      0. Central gateway `review` (vendor verified from the response)
       1. OpenCode `review_cross` (`OPENCODE_CROSS_REVIEW_MODEL` via OpenCode Go)
       2. OpenCode `review_primary` (`OPENCODE_REVIEW_MODEL` via OpenCode Go)
       3. Anthropic or Gemini through the existing QuantAIService `api-tier-models.json`
@@ -291,6 +292,23 @@ def estimate_review_cost_usd(
     return round(max(usd, 0.0001), 6)
 
 
+def _gateway_rate_cap(rate_caps: dict) -> tuple[float, float]:
+    """The hop is unknown at admission. Cover the highest input and output rates independently."""
+    rates = [0.0, 0.0]
+    for caps in (DEFAULT_API_TIER_MODELS["rate_caps"], rate_caps):
+        for tiers in caps.values():
+            if not isinstance(tiers, dict):
+                continue
+            for pair in tiers.values():
+                if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                    for i, rate in enumerate(pair):
+                        try:
+                            rates[i] = max(rates[i], float(rate))
+                        except (TypeError, ValueError):
+                            continue
+    return rates[0], rates[1]
+
+
 def resolve_yellow_vendor_b_candidates(
     cfg: dict,
     *,
@@ -304,6 +322,7 @@ def resolve_yellow_vendor_b_candidates(
     """Build ordered Vendor B candidates strictly from existing AI configuration.
 
     Priority order:
+      0. Central gateway `review` when URL and token are both available
       1. OpenCode `review_cross` (`OPENCODE_CROSS_REVIEW_MODEL`)
       2. OpenCode `review_primary` (`OPENCODE_REVIEW_MODEL`)
       3. Anthropic or Gemini through existing QuantAIService roster + budget admission
@@ -330,6 +349,27 @@ def resolve_yellow_vendor_b_candidates(
     seen_vendors: set[str] = set()
     budget_blocked = False
 
+    def _admit(slot, api_url, api_key, model, vendor, rate_cap, **extra):
+        nonlocal budget_blocked
+        est_cost = estimate_review_cost_usd(prompt_chars=prompt_chars, rate_cap=rate_cap)
+        if remaining_budget_usd is not None and est_cost > float(remaining_budget_usd) + 1e-9:
+            budget_blocked = True
+            skipped.append(
+                f"{slot}: monthly budget admission denied (est ${est_cost:.4f} > remaining ${max(0.0, float(remaining_budget_usd)):.4f})"
+            )
+            return
+        if vendor:
+            seen_vendors.add(vendor)
+        candidates.append({
+            "source_slot": slot,
+            "api_url": api_url,
+            "api_key": api_key,
+            "model": model,
+            "vendor": vendor,
+            "estimated_cost_usd": est_cost,
+            **extra,
+        })
+
     def _consider(
         slot: str,
         *,
@@ -340,7 +380,6 @@ def resolve_yellow_vendor_b_candidates(
         key_hint: str,
         allow_host_fallback: bool = False,
     ) -> None:
-        nonlocal budget_blocked
         if not model:
             return
         vendor = vendor_from_model_id(model)
@@ -360,22 +399,24 @@ def resolve_yellow_vendor_b_candidates(
         if not api_key and not allow_keyless:
             skipped.append(f"{slot}: missing {key_hint}")
             return
-        est_cost = estimate_review_cost_usd(prompt_chars=prompt_chars, rate_cap=rate_cap)
-        if remaining_budget_usd is not None and est_cost > float(remaining_budget_usd) + 1e-9:
-            budget_blocked = True
-            skipped.append(
-                f"{slot}: monthly budget admission denied (est ${est_cost:.4f} > remaining ${max(0.0, float(remaining_budget_usd)):.4f})"
+        _admit(slot, api_url, api_key, model, vendor, rate_cap)
+
+    gateway_url = _get("AI_GATEWAY_URL").rstrip("/")
+    gateway_token = _get("AI_GATEWAY_TOKEN")
+    if gateway_url and gateway_token:
+        try:
+            parsed = urllib.parse.urlparse(gateway_url)
+            valid = parsed.scheme in ("http", "https") and parsed.hostname
+        except ValueError:
+            valid = False
+        if valid:
+            _admit(
+                "gateway.review", f"{gateway_url}/v1/chat/completions", gateway_token,
+                model="review", vendor="", rate_cap=_gateway_rate_cap(rate_caps),
+                exclude_vendors=sorted(excluded | {"openai"}),
             )
-            return
-        seen_vendors.add(vendor)
-        candidates.append({
-            "source_slot": slot,
-            "api_url": api_url,
-            "api_key": api_key,
-            "model": model,
-            "vendor": vendor,
-            "estimated_cost_usd": est_cost,
-        })
+        else:
+            skipped.append("gateway.review: invalid gateway URL")
 
     # Priority 1 & 2: OpenCode Go review_cross -> review_primary
     oc_base = _get("OPENCODE_BASE_URL") or DEFAULT_OPENCODE_GO_BASE_URL
@@ -802,6 +843,76 @@ def _call_model_http(
     return text
 
 
+def call_gateway_review(
+    url: str, token: str, sys_prompt: str, user_prompt: str, *,
+    timeout: float, temperature: float = 0.0, max_tokens: int = 400,
+) -> tuple[str, dict]:
+    """Return review content and hop identity from the same gateway response."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("invalid gateway URL")
+    body = {
+        "model": "review", "stream": False, "temperature": temperature,
+        "max_tokens": max_tokens, "thinking": {"type": "disabled"},
+        "messages": [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}],
+    }
+    req = urllib.request.Request(
+        url, data=json.dumps(body).encode("utf-8"), method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": "agentops-autoland"},
+    )
+    req.add_unredirected_header("Authorization", f"Bearer {token}")
+    try:
+        response = urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as err:
+        err.close()  # ResourceWarning would otherwise include the server's reason phrase.
+        raise
+    with response as resp:
+        if not 200 <= resp.status < 300 or hasattr(req, "redirect_dict") or getattr(resp, "url", url) != url:
+            raise RuntimeError("gateway request failed")
+        headers = {}
+        for name, value in getattr(resp, "headers", {}).items():
+            key = name.lower()
+            if key in ("x-gateway-vendor", "x-gateway-model"):
+                if key in headers or "," in value:
+                    raise ValueError("ambiguous gateway headers")
+                headers[key] = value.strip()
+        data = json.loads(resp.read().decode("utf-8", "replace"))
+    content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content")
+    return content if isinstance(content, str) else "", headers
+
+
+def _gateway_verdict(endpoint: dict, sys_prompt: str, user_prompt: str, timeout: float,
+                     blocking_threshold: str, review_fn) -> dict:
+    # A skipped attempt is cached and charged but never votes in the quorum.
+    skipped = {
+        "source": "api_reviewer", "source_slot": "gateway.review", "reviewer": "gateway.review",
+        "model": "review", "vendor": "", "state": "skipped",
+        "estimated_cost_usd": endpoint["estimated_cost_usd"],
+    }
+    try:
+        if review_fn is None:
+            raw, headers = call_gateway_review(
+                endpoint["api_url"], endpoint["api_key"], sys_prompt, user_prompt, timeout=timeout,
+            )
+        else:
+            raw, headers = review_fn(endpoint, sys_prompt, user_prompt)
+        model = headers.get("x-gateway-model", "")
+        vendor = canonical_vendor(headers.get("x-gateway-vendor", ""))
+        # Both resolvers can pass through arbitrary provider prefixes. Require a known vendor.
+        if (vendor not in _VENDOR_ALIASES.values() or vendor_from_model_id(model) != vendor
+                or endpoint["api_key"] in model):
+            return {**skipped, "reason": "missing or inconsistent vendor/model headers"}
+        if vendor in endpoint["exclude_vendors"]:
+            return {**skipped, "reason": "excluded vendor"}
+        verdict = parse_api_review_response(
+            raw, reviewer=f"{vendor}:{model}", vendor=vendor, blocking_threshold=blocking_threshold,
+        )
+        verdict["reason"] = verdict["reason"].replace(endpoint["api_key"], "[redacted]")
+        return {**skipped, **verdict, "reported_model": model}
+    except Exception as err:
+        return {**skipped, "reason": f"request failed ({type(err).__name__})"}
+
+
 def run_api_reviewer(
     endpoint: dict,
     *,
@@ -821,13 +932,14 @@ def run_api_reviewer(
     model = str(endpoint.get("model") or "").strip()
     source_slot = str(endpoint.get("source_slot") or "configured").strip()
     est_cost = float(endpoint.get("estimated_cost_usd") or 0.0)
-    vendor = resolve_vendor(
+    gateway = source_slot == "gateway.review"
+    vendor = "" if gateway else resolve_vendor(
         model=model,
         api_url=api_url,
         explicit_vendor=str(endpoint.get("vendor") or ""),
     )
     reviewer = f"{vendor or 'unknown'}:{model or 'api-reviewer'}"
-    if not vendor:
+    if not vendor and not gateway:
         return {
             "source": "api_reviewer",
             "source_slot": source_slot,
@@ -870,6 +982,8 @@ def run_api_reviewer(
         f"CI status: {ci_summary or 'green'}\n\n"
         f"Diff excerpt:\n{excerpt}"
     )
+    if gateway:
+        return _gateway_verdict(endpoint, sys_prompt, user_prompt, timeout, blocking_threshold, review_fn)
     reported_model = model
     try:
         if review_fn is not None:
