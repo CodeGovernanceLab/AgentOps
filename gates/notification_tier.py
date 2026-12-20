@@ -324,7 +324,7 @@ INLINE_PINNED_VERSION_RE = re.compile(
     r"([A-Za-z0-9_./-]+(?:@|==))(\d+(?:\.\d+){1,3}(?:-[A-Za-z0-9.]+)?)"
 )
 WORKFLOW_FORBIDDEN_VERSION_LINE_RE = re.compile(
-    r"^\s*(?:permissions|secrets|environment|on|if|runs-on|uses)\s*:|"
+    r"^\s*(?:-\s*)?(?:permissions|secrets|environment|on|if|runs-on|uses)\s*:|"
     r"\bsecrets\b(?!\.GITHUB_TOKEN\b)|\bid-token\b|\bwrite-all\b|\bself-hosted\b|"
     r"\b(?:pull_request_target|workflow_run)\b",
     re.I,
@@ -725,7 +725,7 @@ def privileged_workflow_reason(text: str) -> str:
         if ref.startswith("./"):
             continue
         if ref.startswith("docker://"):
-            if "@sha256:" not in ref:
+            if not re.search(r"@sha256:[0-9a-f]{64}\Z", ref):
                 return f"unpinned uses: {ref}"
             continue
         if not re.fullmatch(r"[^@]+@[0-9a-f]{40}", ref):
@@ -1190,9 +1190,9 @@ def _compare_policy_dicts(base: dict, head: dict, prefix: str = "") -> tuple[boo
                 uncertain.append(f"{full_key} non-numeric value")
                 continue
             if key == "max_fix_rounds":
-                # 0 disables the round cap (loosest possible).
-                beff = float("inf") if bv == 0 else float(bv)
-                heff = float("inf") if hv == 0 else float(hv)
+                # 0 disables the round cap (loosest possible); Autoland truncates with int().
+                beff = float("inf") if abs(bv) < 1 else float(bv)
+                heff = float("inf") if abs(hv) < 1 else float(hv)
             else:
                 if bv <= 0 or hv <= 0:
                     uncertain.append(f"{full_key} non-positive bound")
