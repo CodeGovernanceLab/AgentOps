@@ -8,6 +8,7 @@ import { closedText } from "./pr_state.js";
 import { routeOwnerEvents } from "./owner_events.js";
 import { cardReceipt } from "./telegram_api.js";
 import { buildDigestQueueNotice, daily, deliverDigestQueueNotice, remember, updateNotifications } from "./notifications.js";
+import { buildExternalPrNotice, deliverExternalPrNotice, externalPrReviewTargets, isExternalPr } from "./external_pr.js";
 import { handlePermitConsume, handlePermitRequest } from "./permit_card.js";
 import { verifySignature } from "./signature.js";
 export { hex, verifySignature } from "./signature.js";
@@ -297,10 +298,14 @@ export {
   buildDigestQueueNotice,
   buildDeployApprovalCardPayload,
   buildDeployInitialKeyboard,
+  buildExternalPrNotice,
   buildInitialKeyboard,
+  deliverExternalPrNotice,
   evaluatePatExpiries,
+  externalPrReviewTargets,
   formatPatExpiryReminder,
   handleTelegramWebhook,
+  isExternalPr,
   normalizeBotLogin,
   resolveLocale,
   resolveOwnerPat,
@@ -381,6 +386,10 @@ async function deliverAlerts(event, payload, env) {
     });
   }
   if (!allowedNotification(payload, env.ALLOWED_OWNERS)) return false;
+  if (event === "pull_request") {
+    const extAlerted = await deliverExternalPrNotice(payload, env, locale);
+    if (extAlerted) return true;
+  }
   const interactive = Boolean(env.TELEGRAM_WEBHOOK_SECRET && env.TELEGRAM_OWNER_USER_ID);
   const card = event === "issue_comment" && buildDecisionCardPayload(payload, env.COORDINATOR_LOGIN || undefined, locale, interactive);
   const handled = await routeOwnerEvents(event, payload, env, card, deliverDecision).catch(() => {
@@ -435,10 +444,19 @@ async function dispatchEvent(event, payload, env, alerted) {
   const list = targets(event, payload, env.BUILDER_LOGIN, env.ALLOWED_OWNERS || "", reviewerLogins).filter((t) => !seen.has(t.repo + t.ref) && seen.add(t.repo + t.ref));
   const fixSeen = new Set();
   const fixList = autofixTargets(event, payload, env.BUILDER_LOGIN, env.ALLOWED_OWNERS || "").filter((t) => !fixSeen.has(t.repo + t.pr) && fixSeen.add(t.repo + t.pr));
-  if (!list.length && !fixList.length) return new Response(null, { status: alerted ? 202 : 204 });
+  const extSeen = new Set();
+  const extList = externalPrReviewTargets(
+    event,
+    payload,
+    env.BUILDER_LOGIN,
+    env.ALLOWED_OWNERS || "",
+    env.COORDINATOR_LOGIN || undefined,
+  ).filter((t) => !extSeen.has(t.repo + t.pr + t.head_sha) && extSeen.add(t.repo + t.pr + t.head_sha));
+  if (!list.length && !fixList.length && !extList.length) return new Response(null, { status: alerted ? 202 : 204 });
   try {
     if (list.length) await dispatchAll(env, list, fetch, "autoland");
     if (fixList.length) await dispatchAll(env, fixList, fetch, "builder-autofix");
+    if (extList.length) await dispatchAll(env, extList, fetch, "external-pr-review");
   } catch (err) {
     console.error(String(err));
     return new Response("dispatch failed\n", { status: 502 });

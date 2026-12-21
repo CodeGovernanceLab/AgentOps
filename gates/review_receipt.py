@@ -68,3 +68,22 @@ def parse_review_receipt(body: str) -> dict | None:
         return _normalize_codex_state(code_review) if isinstance(code_review, dict) else None
     review = payload.get("review")
     return _normalize_receipt(marker, review) if isinstance(review, dict) else None
+
+
+def ai_review_flags(mode: str) -> tuple[bool, bool]:
+    """Return (uses_advisory_wait, blocks_severe_findings) for a policy ai_review mode."""
+    return mode in ("advisory", "block-severe"), mode == "block-severe"
+
+
+def should_collect_findings(advisory: bool, block_severe: bool) -> bool:
+    """Return True when findings from a valid receipt may block landing."""
+    return (not advisory) or block_severe
+
+
+def should_wait_advisory(advisory: bool, found, wait_ai: bool, blockers: list, ms: str, labels: set[str],
+                         needs_human: str, owner_ok: str) -> bool:
+    """Return True when Autoland should wait in the advisory AI window before merging."""
+    return bool(advisory and not found and wait_ai and not blockers
+                and not (ms == "behind" and needs_human in labels and owner_ok not in labels))
+
+
