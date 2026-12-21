@@ -334,7 +334,9 @@ on the card.
   passes (subject to the positive supervision proof above).
 - Top-level `ai_review` defaults to `advisory` (`block-severe` and `required`
   also supported). In `advisory`/`block-severe` modes, the first evaluation of
-  each head starts a 30-minute wait (`ai_review_wait_minutes`). `advisory` never
+  each head starts a 30-minute wait (`ai_review_wait_minutes`) that a receipt
+  ends early. `owner-approved` does not shorten it: an approval recorded before
+  the review finishes cannot have considered its findings. `advisory` never
   blocks; `block-severe` allows missing receipts after the window but blocks on
   severe unresolved findings.
 - External contributor PRs (outside `AGENTOPS_AUTHORS`) are skipped by Autoland
