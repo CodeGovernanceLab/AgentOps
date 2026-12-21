@@ -155,10 +155,7 @@ from gates.notification_tier import (
 from gates.owner_carry import carried_note, carried_record, normalized_patch_id, on_base
 from gates.ops_notifications import OpsNotice, format_disable_alert
 from gates.private_gate import load_private_gate
-from gates.review_receipt import (
-    ai_review_flags, extract_codex_badge_severities, parse_review_receipt,
-    should_collect_findings, should_wait_advisory,
-)
+from gates.review_receipt import ai_review_flags, extract_codex_badge_severities, parse_review_receipt, should_collect_findings, should_wait_advisory
 # Issue labels asking Autoland to start, disable or enable an allowlisted default-branch workflow.
 OPS_LABEL_RE = re.compile(r"agentops:(run|disable|enable)/([\w.-]+\.ya?ml)")
 # GitHub caps label names at 50 characters, so a long file name goes in the issue body:
@@ -1401,7 +1398,7 @@ class Coordinator:
         previous_summary = st.pop("ai_summary", None)
         prev_ai_head = st.get("ai_head")
         first = advisory and prev_ai_head != sha
-        advisory_wait_min = float(pol["ai_review_wait_minutes"])
+        advisory_wait_min, wait_ai = float(pol["ai_review_wait_minutes"]), False
         if advisory:
             if first:
                 st["ai_head"], st["ai_since"] = sha, iso(now())
