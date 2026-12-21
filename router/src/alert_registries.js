@@ -81,6 +81,11 @@ export const IMMEDIATE_SCHEDULE_WORKFLOW_ENTRIES = Object.freeze([
     file: "guangdong-event.yml",
     reason: "Mon/Wed/Fri recruitment event queue where threshold=2 delays alerts by 2-3 days",
   },
+  {
+    repo: "CodeGovernanceLab/AgentOps",
+    file: "builder-autofix.yml",
+    reason: "dispatched runs succeed between polls and would hide an outage of the fix loop",
+  },
 ]);
 
 export const IMMEDIATE_SCHEDULE_WORKFLOWS = buildRegistryMap(IMMEDIATE_SCHEDULE_WORKFLOW_ENTRIES);
@@ -101,7 +106,6 @@ export const GLOBAL_IGNORED_WORKFLOW_FILES = new Map([
 // Explicit per-repo IGNORE registry (each entry carries an auditable reason).
 export const IGNORED_WORKFLOW_ENTRIES = Object.freeze([
   // CodeGovernanceLab
-  { repo: "CodeGovernanceLab/AgentOps", file: "builder-autofix.yml", reason: "background autofix worker" },
   { repo: "CodeGovernanceLab/AgentOps", file: "daily-digest.yml", reason: "daily exception digest report" },
   { repo: "CodeGovernanceLab/AgentOps", file: "entropy-sweep.yml", reason: "weekly structural entropy audit" },
   { repo: "CodeGovernanceLab/AgentOps", file: "governance-pin-audit.yml", reason: "governance pin audit" },
@@ -110,7 +114,6 @@ export const IGNORED_WORKFLOW_ENTRIES = Object.freeze([
   { repo: "CodeGovernanceLab/AgentOps", file: "weekly-report.yml", reason: "weekly merge report" },
   { repo: "CodeGovernanceLab/AgentOpsRecords", file: "autoland-overrides-ci.yml", reason: "overrides CI check" },
   { repo: "CodeGovernanceLab/AgentOpsRecords", file: "broker-policy-ci.yml", reason: "broker policy CI check" },
-  { repo: "CodeGovernanceLab/AiTaskService", file: "refresh-opencode-models.yml", reason: "model roster refresh" },
   { repo: "CodeGovernanceLab/PrGovernance", file: "weekly-org-audit.yml", reason: "weekly org drift audit" },
 
   // Pigbibi / PigbibiGovOps non-production maintenance/nudge workflows

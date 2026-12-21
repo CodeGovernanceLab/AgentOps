@@ -189,7 +189,6 @@ test("IGNORED_WORKFLOW_REGISTRY suppresses research, observation, audit, docs, C
     ["QuantStrategyLab/QuantPlatformKit", "mutation-test.yml", "schedule"],
     ["CodeGovernanceLab/AgentOps", "daily-digest.yml", "schedule"],
     ["CodeGovernanceLab/AgentOps", "weekly-report.yml", "schedule"],
-    ["CodeGovernanceLab/AgentOps", "builder-autofix.yml", "schedule"],
     ["QuantStrategyLab/InteractiveBrokersPlatform", "risk-gate.yml", "schedule"],
     ["QuantStrategyLab/CharlesSchwabPlatform", "weekly-gitleaks.yml", "schedule"],
   ]) {

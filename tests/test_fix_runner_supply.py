@@ -17,6 +17,7 @@ class FixRunnerSupplyTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop("AGENTOPS_DRY_RUN", None)
+        os.environ.pop("GITHUB_EVENT_NAME", None)
 
     def test_gateway_outage_releases_claim_and_stops_without_failing(self):
         gh = FakeGitHub({
@@ -63,6 +64,9 @@ class FixRunnerSupplyTests(unittest.TestCase):
             with mock.patch.object(fw.al, "load_config", return_value={"AGENTOPS_AGENT": "codex@host"}):
                 with mock.patch.object(fw.FixWorker, "run_once", side_effect=AssertionError("must not claim")):
                     self.assertEqual(fw.main([]), 0)
+                    # The scheduled poll turns red so the router alerts, at most once a day.
+                    with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "schedule"}):
+                        self.assertEqual(fw.main([]), 1)
 
     def test_only_a_permission_denial_turns_a_failed_claim_into_a_skip(self):
         for status, expected in ((403, "skipped"), (500, "error")):
