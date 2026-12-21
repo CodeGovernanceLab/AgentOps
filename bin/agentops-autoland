@@ -3445,7 +3445,7 @@ class Coordinator:
             items = []
             for author in self.authors:
                 who = f"app/{author[:-5]}" if author.endswith("[bot]") else author
-                q = f"is:pr is:open draft:false user:{owner} author:{who}"
+                q = f"is:pr is:open draft:false archived:false user:{owner} author:{who}"
                 try:
                     items += gh.pages(f"/search/issues?q={urllib.parse.quote(q)}", "items")
                 except (ApiError, urllib.error.URLError) as err:

@@ -12,6 +12,32 @@ loader.exec_module(health)
 
 
 class HealthCheckTests(unittest.TestCase):
+    def test_prs_autoland_already_blocked_are_not_routing_failures(self):
+        head = "a" * 40
+
+        def state(status, blocked=head[:12], login="cgl-coordinator[bot]", kind="Bot"):
+            body = f'<!-- agentops-state {{"history": [{{"head": "{blocked}", "fp": "x", "count": 1}}]}} -->\n**Autoland:** {status}'
+            return [{"user": {"login": login, "type": kind}, "body": body}]
+
+        blocked = state("`aaaaaaa` (Dependabot) is blocked:\n\n- pr-template")
+        check = lambda comments, sha=head: health.blocked_by_autoland(comments, sha, "cgl-coordinator")
+        self.assertTrue(check(blocked))
+        self.assertTrue(check(state("`aaaaaaa` needs a fix by the author agent (`agent:needs-fix`):")))
+        self.assertFalse(check(blocked, "b" * 40))  # new head: must be evaluated
+        self.assertFalse(check(state("waiting: risk-gate")))  # blocker cleared on the same head
+        self.assertFalse(check(state("`aaaaaaa` (Dependabot) is blocked:", login="mallory", kind="User")))
+        self.assertFalse(check([]))
+
+        items = [{"repo": "acme/app", "number": 1, "head_sha": head}, {"repo": "acme/app", "number": 2, "head_sha": head}]
+
+        def request(token, method, path):
+            if "/issues/2/" in path:
+                raise OSError("network")
+            return blocked
+
+        kept = health.drop_blocked_prs(items, "cgl-coordinator", request_fn=request, token_fn=lambda owner: "t")
+        self.assertEqual([i["number"] for i in kept], [2])  # an unreadable state is kept, never hidden
+
     def test_find_stale_cleared_prs_filters_threshold_and_labels(self):
         now = dt.datetime(2026, 12, 5, 20, 30, tzinfo=dt.timezone.utc)
         prs = [
