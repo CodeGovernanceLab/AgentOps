@@ -672,7 +672,7 @@ class Coordinator:
                     merged[k] = v
         merged["_review_age_hours"] = repo_policy.get("max_evidence_age_hours", 168)
         merged["ai_review"] = repo_policy.get("ai_review", "advisory")
-        if merged["ai_review"] not in ("advisory", "required"):
+        if merged["ai_review"] not in ("advisory", "block-severe", "required"):
             raise ValueError("invalid ai_review")
         merged["_private_gate"] = private_policy is not None
         merged["_merge_method"] = (private_policy or public_policy or {}).get("merge_method", "squash")
@@ -1388,7 +1388,8 @@ class Coordinator:
                 sha, ms = pr["head"]["sha"], pr.get("mergeable_state", "unknown")
                 if ms != "unknown":
                     break
-        advisory = pol["ai_review"] == "advisory"
+        ai_mode = pol["ai_review"]
+        advisory, block_severe = ai_mode in ("advisory", "block-severe"), ai_mode == "block-severe"
         if ms == "unknown" and not advisory:
             self.say(repo, n, "waiting: mergeability unknown")
             return "wait"
@@ -1594,10 +1595,8 @@ class Coordinator:
                 and only_base_outdated(pr, pol, statuses, dependabot=dependabot)):
             ms = "behind"
 
-        found = None
-        if not advisory:
-            found = self.findings(gh, repo, n, sha, comments=comments, **self.review_limit(gh, repo, n, sha, labels, statuses, pol, st=st, pr=pr))
-        elif wait_ai and not blockers and not (ms == "behind" and NEEDS_HUMAN in labels and OWNER_OK not in labels):
+        found = self.findings(gh, repo, n, sha, comments=comments, **self.review_limit(gh, repo, n, sha, labels, statuses, pol, st=st, pr=pr)) if (not advisory or block_severe) else None
+        if advisory and not found and wait_ai and not blockers and not (ms == "behind" and NEEDS_HUMAN in labels and OWNER_OK not in labels):
             owner_skips_wait = (
                 OWNER_OK in labels
                 and self.is_owner_approved(gh, repo, n, sha, labels, statuses, st=st, pr=pr)

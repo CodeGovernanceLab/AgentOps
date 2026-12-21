@@ -332,13 +332,13 @@ on the card.
 - `owner_approval_paths` in repository policies cover trust roots only; business
   and funds-path PRs outside those paths clear via `agent-approved` after CI
   passes (subject to the positive supervision proof above).
-- Top-level `ai_review` defaults to `advisory`. The first evaluation of each
-  head starts a 30-minute wait (`ai_review_wait_minutes`), including time spent
-  running checks. On the next evaluation after a receipt or the deadline,
-  Autoland follows the existing checks, risk gate and approval rules. The Owner
-  Decision Card reports the count and highest severity or flags a missing
-  receipt. AI findings alone never block or trigger fix requests in advisory
-  mode.
+- Top-level `ai_review` defaults to `advisory` (`block-severe` and `required`
+  also supported). In `advisory`/`block-severe` modes, the first evaluation of
+  each head starts a 30-minute wait (`ai_review_wait_minutes`). `advisory` never
+  blocks; `block-severe` allows missing receipts after the window but blocks on
+  severe unresolved findings.
+- External contributor PRs (outside `AGENTOPS_AUTHORS`) are skipped by Autoland
+  and `Builder autofix`; see [external-pr.md](external-pr.md).
 - Set `ai_review_wait_minutes` in organization Autoland defaults, the private
   policy-overrides repository (`AGENTOPS_POLICY_OVERRIDES_REPO`), or emergency
   Owner overrides (`0` skips the wait). The repository `autoland` block also
