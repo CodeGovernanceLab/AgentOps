@@ -2111,36 +2111,31 @@ class AutolandTests(unittest.TestCase):
         _, _, res_unverified = run(routes(merged_pr, [ok_run], [risk_ok], comments=[state_comment], extra=unverified_extra))
         self.assertEqual(res_unverified, "wait")
 
-    def test_owner_approved_skips_advisory_ai_review_wait_window(self):
-        owner_timeline = [
-            {"event": "committed", "sha": SHA},
-            {"id": 99, "event": "labeled", "label": {"name": "owner-approved"},
-             "actor": {"login": "boss", "type": "User"}},
-        ]
-        r = routes(
-            pr(labels=[{"name": "owner-approved"}]),
-            [ok_run],
-            [risk_ok],
-            comments=[],
-            extra={f"/repos/{REPO}/issues/1/timeline": owner_timeline},
-        )
-        _, _, res = run(r)
+    def test_owner_approval_does_not_shorten_the_advisory_review_window(self):
+        def timeline(labeled_at):
+            return {f"/repos/{REPO}/issues/1/timeline": [
+                {"event": "committed", "sha": SHA},
+                {"id": 99, "event": "labeled", "label": {"name": "owner-approved"}, "created_at": labeled_at,
+                 "actor": {"login": "boss", "type": "User"}},
+            ]}
+
+        approved = pr(labels=[{"name": "owner-approved"}])
+        early = timeline("2026-12-01T00:00:00Z")
+        # No receipt yet: an approval seconds after opening still waits for the review.
+        self.assertEqual(run(routes(approved, [ok_run], [risk_ok], comments=[], extra=early))[2], "wait")
+        # The window stays bounded, so a missing reviewer cannot hold an approved PR.
+        no_wait = {"autoland": {"ai_review_wait_minutes": 0}}
+        res = run(routes(approved, [ok_run], [risk_ok], comments=[], extra=early, policy=no_wait))[2]
+        self.assertTrue(res.startswith("merged"), res)
+        # A clean receipt ends the wait at once.
+        res = run(routes(approved, [ok_run], [risk_ok], comments=[receipt()], extra=early))[2]
         self.assertTrue(res.startswith("merged"), res)
 
-        # A bot-applied owner-approved label is invalid and must still wait.
-        bot_timeline = [
-            {"event": "committed", "sha": SHA},
-            {"id": 99, "event": "labeled", "label": {"name": "owner-approved"},
-             "actor": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}},
-        ]
-        _, _, res_bot = run(routes(
-            pr(labels=[{"name": "owner-approved"}]),
-            [ok_run],
-            [risk_ok],
-            comments=[],
-            extra={f"/repos/{REPO}/issues/1/timeline": bot_timeline},
-        ))
-        self.assertEqual(res_bot, "wait")
+        # block-severe: a P1 posted after the approval was never seen by the Owner, so it blocks.
+        p1 = dict(receipt(True, "- **[P1]** wrong environment check"), updated_at=al.iso(al.now()))
+        severe = {"ai_review": "block-severe"}
+        res = run(routes(approved, [ok_run], [risk_ok], comments=[p1], extra=early, policy=severe))[2]
+        self.assertIn("needs fix", res)
 
     def test_advisory_followup_commit_caps_idle_wait_but_keeps_full_wait_when_running(self):
         old_sha = "b" * 40

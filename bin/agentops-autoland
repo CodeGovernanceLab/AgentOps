@@ -1598,26 +1598,21 @@ class Coordinator:
         if should_collect_findings(advisory, block_severe):
             found = self.findings(gh, repo, n, sha, comments=comments, **self.review_limit(gh, repo, n, sha, labels, statuses, pol, st=st, pr=pr))
         if should_wait_advisory(advisory, found, wait_ai, blockers, ms, labels, NEEDS_HUMAN, OWNER_OK):
-            owner_skips_wait = (
-                OWNER_OK in labels
-                and self.is_owner_approved(gh, repo, n, sha, labels, statuses, st=st, pr=pr)
-            )
-            if owner_skips_wait:
-                st["ai_summary"] = "无回执（建议性，未阻塞）"
-            else:
-                ai_st = statuses.get("ai-review") or {}
-                outdated = (ms == "behind" and OWNER_OK not in labels and ai_st.get("state") == "failure"
-                            and "base-outdated" in (ai_st.get("description") or ""))
-                if not outdated:
-                    if first or st.get("ai_wait_noted") != sha or st.get("ai_wait_noted_min") != int(advisory_wait_min):
-                        st["ai_wait_noted"] = sha
-                        st["ai_wait_noted_min"] = int(advisory_wait_min)
-                        deadline = iso(parse_iso(st["ai_since"]) + timedelta(minutes=advisory_wait_min))
-                        self.save_state(
-                            gh, repo, n, cid, st,
-                            f"waiting: advisory AI review window ({int(advisory_wait_min)}m max; until {deadline})",
-                        )
-                    return "wait"
+            # Owner approval never shortens this window: an approval recorded before the
+            # review finishes cannot have considered its findings. The window is bounded.
+            ai_st = statuses.get("ai-review") or {}
+            outdated = (ms == "behind" and OWNER_OK not in labels and ai_st.get("state") == "failure"
+                        and "base-outdated" in (ai_st.get("description") or ""))
+            if not outdated:
+                if first or st.get("ai_wait_noted") != sha or st.get("ai_wait_noted_min") != int(advisory_wait_min):
+                    st["ai_wait_noted"] = sha
+                    st["ai_wait_noted_min"] = int(advisory_wait_min)
+                    deadline = iso(parse_iso(st["ai_since"]) + timedelta(minutes=advisory_wait_min))
+                    self.save_state(
+                        gh, repo, n, cid, st,
+                        f"waiting: advisory AI review window ({int(advisory_wait_min)}m max; until {deadline})",
+                    )
+                return "wait"
         if ms == "behind" and not dependabot and not blockers:
             result = self._update_behind_branch(gh, repo, n, pr, labels, cid, st, pol, runs, statuses, found)
             if result is not None:
