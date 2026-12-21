@@ -110,7 +110,6 @@ export const IGNORED_WORKFLOW_ENTRIES = Object.freeze([
   { repo: "CodeGovernanceLab/AgentOps", file: "entropy-sweep.yml", reason: "weekly structural entropy audit" },
   { repo: "CodeGovernanceLab/AgentOps", file: "governance-pin-audit.yml", reason: "governance pin audit" },
   { repo: "CodeGovernanceLab/AgentOps", file: "monthly-audit.yml", reason: "monthly multi-model audit report" },
-  { repo: "CodeGovernanceLab/AgentOps", file: "refresh-builder-model.yml", reason: "model roster refresh" },
   { repo: "CodeGovernanceLab/AgentOps", file: "weekly-report.yml", reason: "weekly merge report" },
   { repo: "CodeGovernanceLab/AgentOpsRecords", file: "autoland-overrides-ci.yml", reason: "overrides CI check" },
   { repo: "CodeGovernanceLab/AgentOpsRecords", file: "broker-policy-ci.yml", reason: "broker policy CI check" },

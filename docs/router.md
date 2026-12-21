@@ -90,8 +90,7 @@ in Telegram without opening GitHub:
      legacy endpoint for the pre-audit brief when the gateway is unavailable,
      and the last direct-key fallback for YELLOW Vendor B
    - Existing OpenCode Go repository variables (`OPENCODE_BASE_URL`,
-     `OPENCODE_CROSS_REVIEW_MODEL`, `OPENCODE_REVIEW_MODEL`, rotated by
-     `refresh-builder-model.yml`): first direct-key fallbacks for YELLOW Vendor B
+     `OPENCODE_CROSS_REVIEW_MODEL`, `OPENCODE_REVIEW_MODEL`): first direct-key fallbacks for YELLOW Vendor B
      (`review_cross` then `review_primary`) whenever `OPENCODE_API_KEY` is present in the
      runtime environment and the rotated model id resolves to a distinct vendor at runtime
    - Optional `AGENTOPS_REVIEWER_VENDORS`: explicit `login=vendor` map (or JSON object) for
