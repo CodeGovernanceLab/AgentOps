@@ -1,7 +1,9 @@
 """Autofix must not spend a pull request's attempts while the AI supply is down."""
 import json
+import os
 import subprocess
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from gates import fix_runner_supply as supply
@@ -9,9 +11,14 @@ from test_fix_worker import REPO, FakeGitHub, fw, make_pr
 
 
 class FixRunnerSupplyTests(unittest.TestCase):
-    def test_gateway_outage_releases_claim_and_stops_without_failing(self):
-        from unittest import mock
+    def setUp(self):
+        # tests/run.sh exports AGENTOPS_DRY_RUN=1, and a dry run skips the probe.
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("AGENTOPS_DRY_RUN", None)
 
+    def test_gateway_outage_releases_claim_and_stops_without_failing(self):
         gh = FakeGitHub({
             f"/repos/{REPO}/pulls/7": make_pr(),
             f"/repos/{REPO}/issues/7/comments": [],
@@ -39,8 +46,6 @@ class FixRunnerSupplyTests(unittest.TestCase):
     def test_gateway_preflight_blocks_claims_until_upstream_recovers(self):
         import io
         import urllib.error
-        from unittest import mock
-
         env = {"AI_GATEWAY_URL": "https://gw.example/", "AI_GATEWAY_TOKEN": "t"}
         seen = []
 
