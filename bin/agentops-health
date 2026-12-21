@@ -13,6 +13,11 @@ import urllib.request
 from pathlib import Path
 
 BIN_DIR = Path(__file__).resolve().parent
+if str(BIN_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(BIN_DIR.parent))
+
+from gates.autoland_state import blocked_by_autoland  # noqa: E402
+
 API = "https://api.github.com"
 ALERT_TITLE = "[Alert] Autoland event routing degraded"
 SKIP_LABELS = {"needs-human", "hold"}
@@ -54,6 +59,7 @@ def find_stale_cleared_prs(prs, now=None, stale_minutes=30):
             "title": (pr.get("title") or "").strip(),
             "url": pr.get("html_url") or "",
             "cleared_at": pr.get("risk_gate_updated_at") or "",
+            "head_sha": pr.get("head_sha", ""),
             "age_minutes": age_minutes,
         })
     stale.sort(key=lambda item: (-item["age_minutes"], item["repo"], item["number"] or 0))
@@ -90,6 +96,7 @@ def find_stale_advisory_wait_prs(prs, now=None, stale_minutes=30):
             "title": (pr.get("title") or "").strip(),
             "url": pr.get("html_url") or "",
             "cleared_at": ts_raw,
+            "head_sha": pr.get("head_sha", ""),
             "age_minutes": age_minutes,
             "reason": "advisory_wait_expired",
         })
@@ -225,7 +232,7 @@ def list_candidate_prs(owners, authors):
             continue
         for author in authors:
             who = f"app/{author[:-5]}" if author.endswith("[bot]") else author
-            q = f"is:pr is:open draft:false user:{owner} author:{who}"
+            q = f"is:pr is:open draft:false archived:false user:{owner} author:{who}"
             try:
                 res = gh_request(token, "GET", f"/search/issues?q={urllib.parse.quote(q)}&per_page=100")
             except urllib.error.HTTPError as exc:
@@ -260,12 +267,37 @@ def list_candidate_prs(owners, authors):
                     "state": pr.get("state") or "open",
                     "draft": bool(pr.get("draft")),
                     "labels": pr.get("labels") or [],
+                    "head_sha": sha,
                     "updated_at": pr.get("updated_at") or "",
                     "risk_gate_state": risk_state,
                     "risk_gate_description": risk_desc,
                     "risk_gate_updated_at": risk_updated,
                 })
     return candidates
+
+
+def drop_blocked_prs(stale, coordinator_login: str, request_fn=gh_request, token_fn=token_for):
+    """Remove pull requests Autoland already blocked on their current head; keep any it cannot check."""
+    kept = []
+    for item in stale:
+        try:
+            path = f"/repos/{item['repo']}/issues/{item['number']}/comments?per_page=100"
+            comments = request_fn(token_fn(item["repo"].split("/")[0]), "GET", path)
+        except Exception as exc:
+            print(f"warning: state lookup failed for one pull request: {type(exc).__name__}", file=sys.stderr)
+            comments = []
+        if not blocked_by_autoland(comments, item.get("head_sha") or "", coordinator_login):
+            kept.append(item)
+    return kept
+
+
+def find_actionable_prs(candidates, stale_minutes: int):
+    """Stale pull requests that another Autoland run could still move."""
+    coordinator = os.environ.get("AGENTOPS_COORDINATOR_LOGIN", "").strip()
+    return tuple(
+        drop_blocked_prs(find(candidates, stale_minutes=stale_minutes), coordinator)
+        for find in (find_stale_cleared_prs, find_stale_advisory_wait_prs)
+    )
 
 
 def inspect_autoland_runs(runs, now=None, lookback_minutes=130):
@@ -400,8 +432,7 @@ def main() -> int:
         return 1
 
     candidates = list_candidate_prs(owners, authors)
-    stale_prs = find_stale_cleared_prs(candidates, stale_minutes=stale_minutes)
-    stale_advisory = find_stale_advisory_wait_prs(candidates, stale_minutes=stale_minutes)
+    stale_prs, stale_advisory = find_actionable_prs(candidates, stale_minutes)
     # Normal 30m advisory wait expiry is expected when no AI reviewer posts a receipt:
     # auto-backfill it immediately every 30m, and only alert if it stays stuck >= 3x stale_minutes.
     alert_stale_prs = list(stale_prs) + [p for p in stale_advisory if p["age_minutes"] >= stale_minutes * 3]
