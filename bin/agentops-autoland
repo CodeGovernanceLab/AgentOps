@@ -125,9 +125,10 @@ from gates.cross_vendor_review import (
     resolve_yellow_vendor_b_candidates,
     run_api_reviewer,
 )
+from gates import ai_lane
 from gates.base_update import gate_base_update, only_base_outdated, update_behind_branch
 from gates.brief_sanitize import sanitize_independent_brief
-from gates.dependabot_guard import find_dependabot_rebase_rejection
+from gates.dependabot_guard import find_dependabot_rebase_rejection, parse_dependabot_entries
 from gates.notification_tier import (
     CODEOWNERS_PATH_RE,
     DEFAULT_TRUSTED_ACTIONS,
@@ -146,6 +147,7 @@ from gates.notification_tier import (
     classify_pr_tier,
     classify_red_urgency,
     collect_cursor_pages,
+    is_funds_path_repo,
     is_real_workflow_uses_line,
     is_trusted_action,
     matches_unattended_funds_deny_list,
@@ -227,8 +229,6 @@ def pr_owner_agent(body: str) -> str:
 
 
 DEPENDABOT = "dependabot[bot]"
-UPDATE_TYPE_RE = re.compile(r"^\s*update-type:\s*version-update:semver-(patch|minor|major)\s*$", re.M | re.I)
-DEP_NAME_RE = re.compile(r"^\s*-\s+dependency-name:\s*[\"']?([^\s\"']+)[\"']?\s*$", re.I)
 ZERO_MINOR_RE = re.compile(r"from v?0\.(\d+)\S* to v?0\.(\d+)", re.I)
 VERSION_TRANSITION_RE = re.compile(r"from v?\d+(?:\.\d+)*\S* to v?\d+(?:\.\d+)*\S*", re.I)
 
@@ -236,25 +236,6 @@ VERSION_TRANSITION_RE = re.compile(r"from v?\d+(?:\.\d+)*\S* to v?\d+(?:\.\d+)*\
 def _line_mentions_dependency(line: str, name: str) -> bool:
     escaped = re.escape(name)
     return bool(re.search(rf"(?<![A-Za-z0-9_./@-]){escaped}(?![A-Za-z0-9_./@-])", line, re.I))
-
-
-def _parse_dependabot_entries(block: str) -> list[tuple[str, str | None]]:
-    entries: list[list[str | None]] = []
-    cur: list[str | None] | None = None
-    for line in block.splitlines():
-        m_dep = DEP_NAME_RE.match(line)
-        if m_dep:
-            cur = [m_dep.group(1).strip(), None]
-            entries.append(cur)
-            continue
-        m_type = UPDATE_TYPE_RE.match(line)
-        if m_type:
-            if cur is None or cur[1] is not None:
-                cur = ["", m_type.group(1).lower()]
-                entries.append(cur)
-            else:
-                cur[1] = m_type.group(1).lower()
-    return [(e[0] or "", e[1]) for e in entries]
 
 
 def update_type_from_commit(message: str) -> str:
@@ -270,7 +251,7 @@ def update_type_from_commit(message: str) -> str:
     if "updated-dependencies:" not in msg:
         return "unknown"
     block = msg.split("updated-dependencies:", 1)[1]
-    entries = _parse_dependabot_entries(block)
+    entries = parse_dependabot_entries(block)
     if not entries or any(kind is None for _, kind in entries):
         return "unknown"
     found = [kind for _, kind in entries if kind is not None]
@@ -2686,6 +2667,31 @@ class Coordinator:
         )
         return tier_info, files
 
+    def _receipt_verdicts(self, gh, repo, n, sha, comments, pol, blocking_threshold="P1") -> list[dict]:
+        return [
+            evaluate_receipt_verdict(
+                login, review, body, posted, sha=sha, now_dt=now(),
+                max_age_hours=pol.get("_review_age_hours", 168),
+                blocking_threshold=blocking_threshold, vendor_map=self.reviewer_vendors,
+            )
+            for login, review, body, posted in self.head_receipt_entries(gh, repo, n, sha, comments)
+        ]
+
+    def _trial_ai_lane(self, gh, repo, n, sha, st, pol, comments, tier_info, pr_files) -> None:
+        """Record what the AI approval lane would decide on a RED head; never affects this evaluation."""
+        if tier_info["tier"] != TIER_RED or self.dry:
+            return
+        try:
+            st["ai_lane"] = ai_lane.trial_record(
+                st.get("ai_lane"), sha=sha, tier_info=tier_info, pr_files=pr_files,
+                funds_repo=is_funds_path_repo(repo, pol),
+                receipts=self._receipt_verdicts(gh, repo, n, sha, comments, pol),
+                second_review_fn=lambda: ai_lane.second_review(
+                    self.cfg, repo=repo, n=n, tier_info=tier_info, pr_files=pr_files, redact_fn=self._redact_diff),
+            )
+        except Exception as err:  # a trial must never stop a real decision
+            self.out(f"{repo}#{n}: AI lane trial skipped ({type(err).__name__})")
+
     def evaluate_yellow_review(
         self,
         gh,
@@ -2722,17 +2728,7 @@ class Coordinator:
             if SEVERITY.get(pol_thr, 1) > SEVERITY["P1"]:
                 blocking_threshold = pol_thr
 
-        gh_verdicts = [
-            evaluate_receipt_verdict(
-                login, review, body, posted,
-                sha=sha,
-                now_dt=now(),
-                max_age_hours=pol.get("_review_age_hours", 168),
-                blocking_threshold=blocking_threshold,
-                vendor_map=self.reviewer_vendors,
-            )
-            for login, review, body, posted in self.head_receipt_entries(gh, repo, n, sha, comments)
-        ]
+        gh_verdicts = self._receipt_verdicts(gh, repo, n, sha, comments, pol, blocking_threshold)
         cached_map = st.setdefault("yellow_reviews", {})
         cached_api_verdicts = list(cached_map.get(sha) or [])
 
@@ -2968,8 +2964,8 @@ class Coordinator:
                 gh, repo, n, pr, pol, statuses,
                 dependabot_kind=dependabot_kind, pr_files=pr_files, comments=comments,
             )
-        tier = tier_info["tier"]
-        tier_reasons = tier_info["reasons"]
+        self._trial_ai_lane(gh, repo, n, sha, st, pol, comments, tier_info, pr_files)
+        tier, tier_reasons = tier_info["tier"], tier_info["reasons"]
         card_ctx = {
             "pr": pr,
             "runs": runs or [],
