@@ -161,22 +161,7 @@ class ExternalReviewer:
             return "error", f"{repo}#{pr_num}: failed to post review comment (HTTP {status})"
         return "acted", f"{repo}#{pr_num}: posted read-only external pre-review for {head_sha[:12]}"
 
-    def review_pr(self, repo: str, pr_num: int) -> tuple[str, str]:
-        loaded, early = self._load_external_pr(repo, pr_num)
-        if early is not None:
-            return early
-        gh, pr, user, head_sha = loaded
-        seen = reviewed_heads(gh.pages(f"/repos/{repo}/issues/{pr_num}/comments") or [], self.coordinator)
-        if head_sha in seen:
-            return "skipped", f"{repo}#{pr_num}: already reviewed {head_sha[:12]}"
-        if len(seen) >= self.max_heads:
-            return "skipped", f"{repo}#{pr_num}: head cap reached ({len(seen)}/{self.max_heads})"
-        pr_files = gh.pages(f"/repos/{repo}/pulls/{pr_num}/files") or []
-        if not pr_files:
-            return "skipped", f"{repo}#{pr_num}: no diff files available"
-        ep, err = self._select_reviewer(repo, pr_num, pr_files)
-        if err is not None:
-            return err
+    def _run_review(self, repo: str, pr_num: int, pr: dict, user: dict, head_sha: str, ep: dict, pr_files: list[dict]):
         verdict = run_api_reviewer(
             ep,
             repo=repo,
@@ -193,7 +178,7 @@ class ExternalReviewer:
         )
         if str(verdict.get("state") or "").lower() == "skipped":
             reason = str(verdict.get("reason") or "reviewer unavailable").strip()
-            return "skipped", f"{repo}#{pr_num}: external pre-review unavailable ({reason})"
+            return None, ("skipped", f"{repo}#{pr_num}: external pre-review unavailable ({reason})")
         head_repo = (((pr.get("head") or {}).get("repo") or {}).get("full_name") or "").lower()
         model_label = str(verdict.get("reported_model") or ep.get("model") or "ai-reviewer")
         body = format_external_review_comment(
@@ -203,6 +188,27 @@ class ExternalReviewer:
             verdict=verdict,
             model_label=model_label,
         )
+        return body, None
+
+    def review_pr(self, repo: str, pr_num: int) -> tuple[str, str]:
+        loaded, early = self._load_external_pr(repo, pr_num)
+        if early is not None:
+            return early
+        gh, pr, user, head_sha = loaded
+        seen = reviewed_heads(gh.pages(f"/repos/{repo}/issues/{pr_num}/comments") or [], self.coordinator)
+        if head_sha in seen:
+            return "skipped", f"{repo}#{pr_num}: already reviewed {head_sha[:12]}"
+        if len(seen) >= self.max_heads:
+            return "skipped", f"{repo}#{pr_num}: head cap reached ({len(seen)}/{self.max_heads})"
+        pr_files = gh.pages(f"/repos/{repo}/pulls/{pr_num}/files") or []
+        if not pr_files:
+            return "skipped", f"{repo}#{pr_num}: no diff files available"
+        ep, err = self._select_reviewer(repo, pr_num, pr_files)
+        if err is not None:
+            return err
+        body, skip = self._run_review(repo, pr_num, pr, user, head_sha, ep, pr_files)
+        if skip is not None:
+            return skip
         return self._publish_comment(gh, repo, pr_num, head_sha, body)
 
 
