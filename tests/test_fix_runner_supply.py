@@ -1,0 +1,73 @@
+"""Autofix must not spend a pull request's attempts while the AI supply is down."""
+import json
+import subprocess
+import unittest
+from pathlib import Path
+
+from gates import fix_runner_supply as supply
+from test_fix_worker import REPO, FakeGitHub, fw, make_pr
+
+
+class FixRunnerSupplyTests(unittest.TestCase):
+    def test_gateway_outage_releases_claim_and_stops_without_failing(self):
+        from unittest import mock
+
+        gh = FakeGitHub({
+            f"/repos/{REPO}/pulls/7": make_pr(),
+            f"/repos/{REPO}/issues/7/comments": [],
+        })
+        w = fw.FixWorker(
+            {"AGENTOPS_AGENT": "codex@workstation", "AGENTOPS_FIX_RUNNER": "opencode run"},
+            token_fn=lambda r, o: "tok",
+            client=lambda tok: gh,
+            out=lambda *_: None,
+            err_out=lambda *_: None,
+            run_cmd=lambda cmd, **kw: subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr='Error: Bad Gateway: {"error":{"type":"upstream_unavailable"}}'),
+        )
+        with mock.patch.object(fw.FixWorker, "_prepare_worktree", return_value=(Path("/tmp/m"), Path("/tmp/w"))):
+            with mock.patch.object(fw.FixWorker, "_cleanup_worktree"):
+                res = w.run_once(repo=REPO, pr_num=7, max_prs=1)
+        self.assertEqual(res[0][0], "upstream_unavailable")
+        self.assertTrue(any(m == "DELETE" and "/issues/comments/" in p for m, p, _ in gh.writes))
+        self.assertEqual(gh.extra_comments, [])
+        with mock.patch.object(supply, "gateway_unavailable_reason", return_value=""):
+            with mock.patch.object(fw.al, "load_config", return_value={"AGENTOPS_AGENT": "codex@host"}):
+                with mock.patch.object(fw.FixWorker, "run_once", return_value=res):
+                    self.assertEqual(fw.main([]), 0)
+
+    def test_gateway_preflight_blocks_claims_until_upstream_recovers(self):
+        import io
+        import urllib.error
+        from unittest import mock
+
+        env = {"AI_GATEWAY_URL": "https://gw.example/", "AI_GATEWAY_TOKEN": "t"}
+        seen = []
+
+        def down(req, timeout):
+            seen.append(req.full_url)
+            self.assertEqual([m["role"] for m in json.loads(req.data)["messages"]], ["user", "assistant", "tool"])
+            raise urllib.error.HTTPError(req.full_url, 502, "Bad Gateway", {}, io.BytesIO(b"{}"))
+
+        self.assertEqual(supply.gateway_unavailable_reason(env, opener=down), "HTTP 502")
+        self.assertEqual(seen, ["https://gw.example/v1/chat/completions"])
+        self.assertEqual(supply.gateway_unavailable_reason(env, opener=lambda req, timeout: io.BytesIO(b"{}")), "")
+        # Direct-vendor and local runners configure no gateway and are not probed.
+        self.assertEqual(supply.gateway_unavailable_reason({}, opener=down), "")
+        with mock.patch.object(supply, "gateway_unavailable_reason", return_value="HTTP 502"):
+            with mock.patch.object(fw.al, "load_config", return_value={"AGENTOPS_AGENT": "codex@host"}):
+                with mock.patch.object(fw.FixWorker, "run_once", side_effect=AssertionError("must not claim")):
+                    self.assertEqual(fw.main([]), 0)
+
+    def test_only_a_permission_denial_turns_a_failed_claim_into_a_skip(self):
+        for status, expected in ((403, "skipped"), (500, "error")):
+            gh = FakeGitHub({f"/repos/{REPO}/pulls/7": make_pr(), f"/repos/{REPO}/issues/7/comments": []}, claim_status=status)
+            w = fw.FixWorker(
+                {"AGENTOPS_AGENT": "codex@workstation", "AGENTOPS_FIX_RUNNER": "true"},
+                token_fn=lambda r, o: "tok", client=lambda tok: gh, out=lambda *_: None, err_out=lambda *_: None,
+            )
+            self.assertEqual(w.process_pr(REPO, 7)[0], expected)
+
+
+if __name__ == "__main__":
+    unittest.main()
