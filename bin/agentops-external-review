@@ -149,6 +149,10 @@ class ExternalReviewer:
         return None, ("skipped", f"{repo}#{pr_num}: no read-only AI reviewer configured{detail}")
 
     def _publish_comment(self, gh, repo: str, pr_num: int, head_sha: str, body: str) -> tuple[str, str]:
+        latest = gh.get(f"/repos/{repo}/pulls/{pr_num}")
+        latest_sha = str(((latest or {}).get("head") or {}).get("sha") or "").lower()
+        if not latest or latest.get("state") != "open" or latest_sha != head_sha:
+            return "skipped", f"{repo}#{pr_num}: head changed during review ({head_sha[:12]} -> {latest_sha[:12] or 'closed'})"
         if self.dry:
             self.out(body)
             return "acted", f"{repo}#{pr_num}: dry-run external review ({head_sha[:12]})"
@@ -187,6 +191,9 @@ class ExternalReviewer:
             blocking_threshold="P1",
             review_fn=self.review_fn,
         )
+        if str(verdict.get("state") or "").lower() == "skipped":
+            reason = str(verdict.get("reason") or "reviewer unavailable").strip()
+            return "skipped", f"{repo}#{pr_num}: external pre-review unavailable ({reason})"
         head_repo = (((pr.get("head") or {}).get("repo") or {}).get("full_name") or "").lower()
         model_label = str(verdict.get("reported_model") or ep.get("model") or "ai-reviewer")
         body = format_external_review_comment(

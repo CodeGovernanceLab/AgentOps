@@ -148,6 +148,31 @@ class ExternalReviewTests(unittest.TestCase):
         pol = coord.policy(PolicyGh(), "acme/app", "main")
         self.assertEqual(pol["ai_review"], "block-severe")
 
+    def test_discards_review_when_head_changes_during_evaluation(self):
+        gh = FakeGitHub(self._pr(sha=HEAD), files=[{"filename": "a.py", "patch": "+1"}])
+
+        def mutate_head(ep, **kwargs):
+            gh.pr["head"]["sha"] = "b" * 40
+            return {"state": "approve", "max_severity": "NONE", "should_be_red": False, "reason": "ok"}
+
+        rev = ext_mod.ExternalReviewer(self._cfg(), token_fn=lambda *_: "t", client=lambda *_: gh, review_fn=mutate_head)
+        outcome, msg = rev.review_pr("acme/app", 12)
+        self.assertEqual(outcome, "skipped")
+        self.assertIn("head changed", msg)
+        self.assertEqual(gh.writes, [])
+
+    def test_skips_posting_when_gateway_returns_skipped_state(self):
+        gh = FakeGitHub(self._pr(sha=HEAD), files=[{"filename": "a.py", "patch": "+1"}])
+
+        def gateway_timeout(ep, **kwargs):
+            return {"state": "skipped", "max_severity": "UNKNOWN", "should_be_red": False, "reason": "gateway timeout"}
+
+        rev = ext_mod.ExternalReviewer(self._cfg(), token_fn=lambda *_: "t", client=lambda *_: gh, review_fn=gateway_timeout)
+        outcome, msg = rev.review_pr("acme/app", 12)
+        self.assertEqual(outcome, "skipped")
+        self.assertIn("unavailable", msg)
+        self.assertEqual(gh.writes, [])
+
 
 if __name__ == "__main__":
     unittest.main()
