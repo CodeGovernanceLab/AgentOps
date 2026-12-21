@@ -181,7 +181,7 @@ class FixWorkerTests(unittest.TestCase):
             st_new, _ = w.claim_pr(gh_new, REPO, 7, SHA2, 2.0)
             self.assertEqual(st_new, "claimed")
 
-            # Claim HTTP 403 returns error outcome (not skipped).
+            # HTTP 403: the App is not installed for writing there (trust roots), so skip.
             gh_403 = FakeGitHub({f"/repos/{REPO}/pulls/7": make_pr(), f"/repos/{REPO}/issues/7/comments": []}, claim_status=403)
             w_403 = fw.FixWorker(
                 {"AGENTOPS_AGENT": "codex@workstation", "AGENTOPS_OWNERS": "acme", "AGENTOPS_FIX_RUNNER": "my-runner -"},
@@ -191,8 +191,8 @@ class FixWorkerTests(unittest.TestCase):
                 err_out=lambda *_: None,
             )
             outcome_403, msg_403 = w_403.process_pr(REPO, 7)
-            self.assertEqual(outcome_403, "error")
-            self.assertIn("HTTP 403", msg_403)
+            self.assertEqual(outcome_403, "skipped")
+            self.assertIn("no write access", msg_403)
 
             # DELETE failure on race-losing claim surfaces as error instead of silently succeeding.
             gh_del_fail = FakeGitHub(
@@ -289,7 +289,7 @@ class FixWorkerTests(unittest.TestCase):
 
     def test_discover_candidates_run_once_max_prs_and_runner_failure(self):
         gh = FakeGitHub({
-            f"/search/issues?q=is%3Apr%20is%3Aopen%20user%3Aacme%20author%3Aapp/cgl-agent-builder%20label%3A%22agent%3Aneeds-fix%22": {
+            f"/search/issues?q=is%3Apr%20is%3Aopen%20archived%3Afalse%20user%3Aacme%20author%3Aapp/cgl-agent-builder%20label%3A%22agent%3Aneeds-fix%22": {
                 "items": [
                     {"repository_url": f"https://api.github.com/repos/{REPO}", "number": 7},
                     {"repository_url": f"https://api.github.com/repos/{REPO}", "number": 8},
@@ -411,7 +411,7 @@ class FixWorkerTests(unittest.TestCase):
         from unittest import mock
 
         gh = FakeGitHub({
-            f"/search/issues?q=is%3Apr%20is%3Aopen%20user%3Aacme%20author%3Aapp/cgl-agent-builder%20label%3A%22agent%3Aneeds-fix%22": {
+            f"/search/issues?q=is%3Apr%20is%3Aopen%20archived%3Afalse%20user%3Aacme%20author%3Aapp/cgl-agent-builder%20label%3A%22agent%3Aneeds-fix%22": {
                 "items": [
                     {"repository_url": f"https://api.github.com/repos/{REPO}", "number": 7},
                     {"repository_url": f"https://api.github.com/repos/{REPO}", "number": 8},

@@ -67,7 +67,10 @@ GitHub: CI checks + advisory AI review (e.g. Codex App)
   by the router whenever a Builder PR is labelled `agent:needs-fix` (with a
   2-hour scheduled poll as a safety fallback), and any development host can also
   run `bin/agentops-fix-worker` with `AGENTOPS_FIX_RUNNER` set to any local
-  coding CLI. It claims one eligible PR via `agentops-claim`, checks out the
+  coding CLI. Before claiming anything it probes the gateway's `coding_agent`
+  scenario; while no vendor answers, the run ends without a claim, so an outage
+  or an exhausted subscription never spends a PR's attempts and the loop resumes
+  by itself. It claims one eligible PR via `agentops-claim`, checks out the
   branch in an isolated worktree, feeds the blockers/review findings to the
   configured runner, and hands the new commit back to Autoland. Because
   `agentops-autofix` is a distinct GitHub App, Autoland's GitHub-native push

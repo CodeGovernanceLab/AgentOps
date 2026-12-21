@@ -33,6 +33,7 @@ if str(HERE.parent) not in sys.path:
     sys.path.insert(0, str(HERE.parent))
 
 from gates import notification_tier as nt  # noqa: E402
+from gates.fix_runner_supply import classify_runner_failure, is_quota_exhausted, paused_notice  # noqa: E402,F401
 
 
 def _load_module(name: str, path: Path):
@@ -50,16 +51,6 @@ REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SAFE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 AI_RECEIPT_MARK = "ai-review-receipt:v1"
 AI_RECEIPT_RE = re.compile(r"<!--\s*ai-review-receipt:v1\s*(\{.*?\})\s*-->", re.S)
-QUOTA_EXHAUSTED_RE = re.compile(
-    r"(?:"
-    r"\b429\b[^\n]*(?:rate[ -]?limit|too many requests|quota|credit|balance)"
-    r"|(?:rate[ -]?limit|too many requests)[^\n]*\b429\b"
-    r"|\b(?:quota|credit|credits|balance|usage limit|spending limit|monthly limit|daily limit)\s+(?:exceeded|exhausted|depleted|reached)\b"
-    r"|\b(?:insufficient|out of|no remaining)\s+(?:quota|credit|credits|balance|funds)\b"
-    r"|\b(?:exceeded your current quota|rate_limit_exceeded|insufficient_quota|quota_exceeded|billing hard limit)\b"
-    r")",
-    re.I,
-)
 MAX_INLINE_REVIEW_COMMENTS = 20
 MAX_REVIEW_COMMENT_CHARS = 1200
 MAX_REVIEW_CONTEXT_CHARS = 8000
@@ -172,11 +163,6 @@ def won_claim_race(comments: list[dict], builder, my_comment_id: int, head_sha: 
         ):
             active_ids.append(c["id"])
     return bool(active_ids) and min(active_ids) == my_comment_id
-
-
-def is_quota_exhausted(stderr: str, stdout: str = "") -> bool:
-    """Return True when runner output indicates quota/credit/rate-limit exhaustion."""
-    return any(QUOTA_EXHAUSTED_RE.search(stream[-4000:]) for stream in (stderr or "", stdout or "") if stream)
 
 
 def _matches_head_sha(commit_sha: str, head_sha: str) -> bool:
@@ -373,6 +359,7 @@ class FixWorker:
         except ValueError:
             self.max_attempts_per_head = 2
         self.gh: dict[str, object] = {}
+        self.claim_id: int | None = None
 
     def api(self, owner: str):
         key = owner.lower()
@@ -391,7 +378,7 @@ class FixWorker:
                 continue
             for author in self.authors:
                 who = f"app/{author[:-5]}" if author.endswith("[bot]") else author
-                q = f'is:pr is:open user:{owner} author:{who} label:"{al.NEEDS_FIX}"'
+                q = f'is:pr is:open archived:false user:{owner} author:{who} label:"{al.NEEDS_FIX}"'
                 items = gh.pages(f"/search/issues?q={urllib.parse.quote(q)}", "items")
                 for item in items:
                     repo = item["repository_url"].split("/repos/")[1]
@@ -408,9 +395,12 @@ class FixWorker:
         payload = {"agent": self.me, "until": until, "head": head_sha[:12]}
         body = f"{tasks_mod.CLAIM_MARK}{json.dumps(payload, sort_keys=True)} -->\nClaimed by `{self.me}` for `{head_sha[:7]}` until {until}."
         status, data = gh.call("POST", f"/repos/{repo}/issues/{n}/comments", {"body": body})
+        if status == 403:  # trust-root repositories do not install the App for writing
+            return "denied", "autofix App has no write access"
         if status != 201 or not isinstance(data, dict) or not isinstance(data.get("id"), int):
             return "error", f"claim failed (HTTP {status})"
         my_id = data["id"]
+        self.claim_id = my_id
         fresh_comments = gh.pages(f"/repos/{repo}/issues/{n}/comments")
         if not won_claim_race(fresh_comments, self.claim_bots, my_id, head_sha):
             # Delete losing claim so it neither blocks other hosts nor consumes per-head retry budget.
@@ -419,6 +409,14 @@ class FixWorker:
                 return "error", f"lost claim race; delete failed (HTTP {del_status})"
             return "lost", "lost claim race"
         return "claimed", "ok"
+
+    def _runner_failed(self, gh, repo: str, n: int, res) -> tuple[str, str]:
+        outcome, summary, tail = classify_runner_failure(res)
+        if outcome == "upstream_unavailable":  # an outage must not count as an attempt on this head
+            status, _ = gh.call("DELETE", f"/repos/{repo}/issues/comments/{self.claim_id}")
+            tail += "" if status in (200, 204, 404) else f" (claim release failed: HTTP {status})"
+        self.err_out(f"{repo}#{n}: {summary}: {tail}")
+        return outcome, f"{repo}#{n}: {summary}"
 
     def _prepare_worktree(self, repo: str, head_ref: str, head_sha: str) -> tuple[Path, Path]:
         self.agent_dir.mkdir(parents=True, exist_ok=True)
@@ -506,7 +504,7 @@ class FixWorker:
             self.err_out(f"{repo}#{n}: {claim_reason}")
             return "error", f"{repo}#{n}: {claim_reason}"
         if claim_status != "claimed":
-            return "skipped", f"{repo}#{n}: {claim_reason}"
+            return "skipped", f"{repo}#{n}: skipped ({claim_reason})"
 
         pr_review_comments: list[dict] = []
         pr_reviews: list[dict] = []
@@ -542,12 +540,7 @@ class FixWorker:
             cmd = shlex.split(self.runner)
             res = self.run_cmd(cmd, input=prompt, cwd=str(wt), env=env, timeout=self.timeout, capture_output=True, text=True)
             if res.returncode != 0:
-                tail = ((res.stderr or res.stdout or "").strip().splitlines() or [""])[-1][:200]
-                if is_quota_exhausted(res.stderr or "", res.stdout or ""):
-                    self.err_out(f"{repo}#{n}: runner quota exhausted (skipped; no fallback): {tail}")
-                    return "quota_exhausted", f"{repo}#{n}: skipped (runner quota exhausted)"
-                self.err_out(f"{repo}#{n}: runner exited {res.returncode}: {tail}")
-                return "error", f"{repo}#{n}: runner exited {res.returncode}"
+                return self._runner_failed(gh, repo, n, res)
             refreshed = gh.get(f"/repos/{repo}/pulls/{n}") or {}
             new_sha = ((refreshed.get("head") or {}).get("sha")) or head_sha
             if new_sha != head_sha:
@@ -583,7 +576,7 @@ class FixWorker:
             outcome, msg = self.process_pr(r, n, lease_hours=lease_hours)
             self.out(msg)
             results.append((outcome, msg))
-            if outcome == "quota_exhausted":
+            if outcome in ("quota_exhausted", "upstream_unavailable"):
                 break
             if outcome in ("acted", "error", "timeout"):
                 acted += 1
@@ -604,6 +597,10 @@ def main(argv: list[str]) -> int:
         parser.error("--max-prs must be positive")
     cfg = al.load_config()
     dry = args.dry_run or bool(os.environ.get("AGENTOPS_DRY_RUN"))
+    notice = "" if dry else paused_notice()
+    if notice:
+        print(notice)
+        return 0
     worker = FixWorker(cfg, dry=dry)
     results = worker.run_once(repo=args.repo, pr_num=args.pr, max_prs=args.max_prs, lease_hours=args.lease_hours)
     if any(outcome == "error" for outcome, _ in results):
