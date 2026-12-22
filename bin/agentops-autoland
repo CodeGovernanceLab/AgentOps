@@ -128,6 +128,7 @@ from gates.cross_vendor_review import (
 from gates import ai_lane
 from gates.base_update import gate_base_update, only_base_outdated, update_behind_branch
 from gates.ci_wait import wait_for_ci
+from gates.clearing_label import clear_label
 from gates.brief_sanitize import sanitize_independent_brief
 from gates.dependabot_guard import find_dependabot_rebase_rejection, parse_dependabot_entries
 from gates.notification_tier import (
@@ -2977,8 +2978,7 @@ class Coordinator:
             desc = risk.get("description") or ""
             if "needs owner-approved" in desc and "or agent-approved" not in desc:
                 return self.escalate(gh, repo, n, labels, cid, st, f"risk-gate: {desc}", context=card_ctx)
-            if "agent-approved" in desc and CLEAR not in labels:
-                self.label(gh, repo, n, labels, add=[CLEAR])
+            if "agent-approved" in desc and clear_label(self, gh, repo, n, labels, cid, st, sha, statuses):
                 return self.say(repo, n, "labeled agent-approved")
             return self.waiting(gh, repo, n, labels, cid, st, pol, f"risk-gate: {desc}")
         workflow_reason = (
