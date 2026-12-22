@@ -87,7 +87,7 @@ test("a decision that is not urgent is a silent card, never an immediate one", (
     assert.equal(buildDecisionCardPayload(payload, "cgl-agent-coordinator", "en", true), null);
     const card = buildSilentCard(payload, "cgl-agent-coordinator", "en", true);
     assert.deepEqual([card.repo, card.pr, card.meta.head_sha, card.canApprove], ["acme/app", 127, HEAD_A, true]);
-    assert.match(card.text, /governance script update/i);
+    assert.match(card.text, /Non-urgent RED PR/);
   }
 });
 
