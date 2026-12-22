@@ -127,6 +127,7 @@ from gates.cross_vendor_review import (
 )
 from gates import ai_lane
 from gates.base_update import gate_base_update, only_base_outdated, update_behind_branch
+from gates.ci_wait import wait_for_ci
 from gates.brief_sanitize import sanitize_independent_brief
 from gates.dependabot_guard import find_dependabot_rebase_rejection, parse_dependabot_entries
 from gates.notification_tier import (
@@ -1413,35 +1414,9 @@ class Coordinator:
         req_checks = self.required_checks(gh, repo, base_ref, pol)
         st["required_checks"] = req_checks
         ci_state = self.evaluate_ci_state(runs, statuses, req_checks)
-        if ci_state["pending"]:
-            if NEEDS_FIX in labels and st.get("last_head") and st.get("last_head") != sha:
-                self.label(gh, repo, n, labels, remove=[NEEDS_FIX])
-                labels.discard(NEEDS_FIX)
-            first_ci_wait = st.get("ci_waiting_head") != sha
-            if first_ci_wait:
-                st["ci_waiting_head"] = sha
-                st["ci_waiting_since"] = iso(now())
-                st.pop("ci_waiting_timed_out", None)
-                st.pop("ci_waiting_reason", None)
-            timeout_hours = float(pol.get("ci_wait_timeout_hours", self.ci_wait_timeout_hours))
-            wait_elapsed = now() - parse_iso(st["ci_waiting_since"])
-            wait_desc = ci_state["pending_summary"]
-            if timeout_hours > 0 and wait_elapsed >= timedelta(hours=timeout_hours):
-                already_marked = bool(st.get("ci_waiting_timed_out")) and st.get("ci_waiting_head") == sha
-                st["ci_waiting_timed_out"] = True
-                st["ci_waiting_reason"] = f"waiting on CI ({wait_desc})" if wait_desc else "waiting on CI"
-                if not already_marked or first:
-                    self.save_state(gh, repo, n, cid, st, f"waiting on CI (>{timeout_hours:g}h; deferred to daily digest)")
-                self.say(repo, n, "waiting on CI (timed out; deferred to daily digest)")
-                return "wait"
-            if first or first_ci_wait:
-                self.save_state(gh, repo, n, cid, st, f"waiting for checks ({wait_desc})" if wait_desc else "waiting for checks")
-            return "wait"
-
-        st.pop("ci_waiting_head", None)
-        st.pop("ci_waiting_since", None)
-        st.pop("ci_waiting_timed_out", None)
-        st.pop("ci_waiting_reason", None)
+        ci_wait = wait_for_ci(self, gh, repo, n, pr, labels, cid, st, pol, runs, statuses, ci_state, first=first)
+        if ci_wait is not None:
+            return ci_wait
 
         latest_runs = ci_state["latest_runs"]
         failed = [
