@@ -117,7 +117,6 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from gates.cross_vendor_review import (
     build_diff_excerpt,
-    call_gateway_review,
     evaluate_receipt_verdict,
     evaluate_yellow_quorum,
     parse_vendor_map,
@@ -156,6 +155,7 @@ from gates.notification_tier import (
 )
 from gates.owner_carry import carried_note, carried_record, normalized_patch_id, on_base
 from gates.ops_notifications import OpsNotice, format_disable_alert
+from gates.gateway_client import brief_scenario, call_gateway_review
 from gates.private_gate import load_private_gate
 from gates.review_receipt import ai_review_flags, extract_codex_badge_severities, parse_review_receipt, should_collect_findings, should_wait_advisory
 # Issue labels asking Autoland to start, disable or enable an allowlisted default-branch workflow.
@@ -1975,7 +1975,7 @@ class Coordinator:
         pr_files: list[dict],
         ci_summary: str = "",
         tier: str = "",
-        tier_reasons: list[str] | None = None,
+        tier_reasons: list[str] | None = None, scenario: str = "cheap_text",
     ) -> str:
         """Ask an independent read-only model to write the plain-language pre-audit brief (fail-open)."""
         if self.dry:
@@ -2028,7 +2028,7 @@ class Coordinator:
             elif has_gateway:
                 raw_text, _ = call_gateway_review(
                     f"{self.ai_gateway_url}/v1/chat/completions", self.ai_gateway_token,
-                    sys_prompt, user_prompt, temperature=0.1, max_tokens=800, timeout=15,
+                    sys_prompt, user_prompt, temperature=0.1, max_tokens=800, timeout=20, scenario=scenario,
                 )
                 raw_text = raw_text.replace(self.ai_gateway_token, "[redacted]")
             else:
@@ -2293,7 +2293,7 @@ class Coordinator:
                 ci_txt = self._ci_brief_summary(card_ctx.get("runs") or [], card_ctx.get("statuses") or {})
                 brief = self.generate_independent_brief(
                     repo, n, reason, pr_files, ci_summary=ci_txt,
-                    tier=tier, tier_reasons=card_ctx.get("tier_reasons"),
+                    tier=tier, tier_reasons=card_ctx.get("tier_reasons"), scenario=brief_scenario(card_ctx.get("pr")),
                 )
                 if brief:
                     card_ctx["independent_brief"] = brief

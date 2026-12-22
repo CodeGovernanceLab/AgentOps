@@ -73,7 +73,7 @@ class IndependentBriefPayloadTests(unittest.TestCase):
         self.assertIn("CodeGovernanceLab", captured[0]["messages"][0]["content"])
         self.assertIn("AiTaskService", captured[0]["messages"][0]["content"])
 
-    def test_prefers_central_ai_gateway_with_review_scenario(self):
+    def test_prefers_central_ai_gateway_and_keeps_private_code_from_deepseek(self):
         captured: list[tuple[str, str, dict]] = []
 
         def fake_urlopen(req, timeout=15):
@@ -92,9 +92,14 @@ class IndependentBriefPayloadTests(unittest.TestCase):
         self.assertEqual(out, "Gateway brief; low risk")
         self.assertEqual(captured[0][0], "https://gateway.example.invalid/v1/chat/completions")
         self.assertEqual(captured[0][1], "Bearer jwt-gateway-token")
-        self.assertEqual(captured[0][2]["model"], "review")
+        self.assertEqual(captured[0][2]["model"], "cheap_text")
         self.assertIs(captured[0][2]["stream"], False)
         self.assertNotIn("scenario", captured[0][2])
+        for pull, scenario in (
+            ({"base": {"repo": {"private": False}}}, "brief"), ({"base": {"repo": {"private": True}}}, "cheap_text"),
+            ({"base": {"repo": {}}}, "cheap_text"), ({}, "cheap_text"), (None, "cheap_text"),
+        ):
+            self.assertEqual(al.brief_scenario(pull), scenario)
 
     def test_load_config_passes_through_ai_gateway_env(self):
         env = {

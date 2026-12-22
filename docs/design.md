@@ -252,7 +252,8 @@ files that define approval rules always stay with the Owner. The second review r
 gateway caller has more than $5 left this month. The weekly report counts the
 results. Turning the lane into a real approval needs a separate Owner decision.
 
-For YELLOW, the gateway response must identify a known, distinct vendor.
+For YELLOW, the gateway response must identify a known, distinct vendor
+(a model served by OpenCode counts as the lab that made it).
 The canonical `x-gateway-vendor` must match the vendor derived from
 `x-gateway-model` on that call, including on fallback. Failed or unverifiable
 attempts consume both caps and are never retried on that head. Autoland tries
@@ -286,7 +287,8 @@ Hardened funds-path supervision proof (`verify_supervised_push_proof` and
 Post-merge assurance: the **monthly multi-model audit** (`bin/agentops-monthly-audit`,
 `.github/workflows/monthly-audit.yml`) runs in `AgentOps` (keeping cross-org
 `COORDINATOR_PRIVATE_KEY` isolated and private-repo diffs redacted) and calls
-the central AI gateway (`cgl-ai-gateway`) via GitHub Actions OIDC under the
+the central AI gateway (`cgl-ai-gateway`) via GitHub Actions OIDC, asking the
+strongest Claude, OpenAI and Gemini model for one vote each, under the
 `union_of_blockers_no_majority_override` contract: verbatim quote-verified
 consensus/blocker grouping, `summary_markdown` without raw model prose, and
 secret/private-repo redaction rules.
