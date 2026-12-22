@@ -9,13 +9,13 @@ NEED = {"context": "risk-gate", "state": "failure", "creator": GHA,
         "description": "R2: needs owner-approved or agent-approved"}
 
 
-def evaluate(statuses, state=None):
+def evaluate(statuses, state=None, extra=None):
     comments = [receipt()]
     if state is not None:
         comments.append({"id": 5, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
                          "body": f"{al.STATE_MARK}{json.dumps(state)} -->\nx"})
     pull = pr(labels=[{"name": "agent-approved"}])
-    _, fake, result = run(routes(pull, [ok_run], statuses, comments=comments),
+    _, fake, result = run(routes(pull, [ok_run], statuses, comments=comments, extra=extra),
                           cfg={"AGENTOPS_COORDINATOR_LOGIN": "cgl-agent-coordinator"})
     return result, [w for w in fake.writes if w[1].startswith(LABELS) and w[0] in ("POST", "DELETE")], fake
 
@@ -29,6 +29,12 @@ class ClearingLabelTests(unittest.TestCase):
         self.assertTrue(any(SHA in str(body) and "label_renewed_head" in str(body) for _, _, body in fake.writes))
         result, writes, _ = evaluate([ai_ok, NEED], state={"label_renewed_head": SHA})
         self.assertEqual((result, writes), ("wait", []))
+
+    def test_a_failed_renewal_is_not_recorded(self):
+        for method, path in (("DELETE", LABELS + "/agent-approved"), ("POST", LABELS)):
+            result, _, fake = evaluate([ai_ok, NEED], extra={("status", method, path): 503})
+            self.assertEqual(result, "wait")
+            self.assertFalse(any("label_renewed_head" in str(body) for _, _, body in fake.writes))
 
     def test_a_label_recorded_for_this_head_is_left_alone(self):
         recorded = {"context": "clearing-label", "state": "success", "creator": GHA, "description": "x"}
