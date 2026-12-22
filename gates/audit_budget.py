@@ -4,8 +4,10 @@ from __future__ import annotations
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 
-# monthly-audit.yml allows 20 minutes; the last item may still need 90 seconds for its models.
-AUDIT_SECONDS = 15 * 60
+# monthly-audit.yml allows 20 minutes. Looking up the candidates takes a few of them, and the
+# last item may still need 90 seconds for its models.
+AUDIT_SECONDS = 13 * 60
+CANDIDATES_PER_OWNER = 60
 # Two independent opinions. These gateway scenarios have a fixed vendor and no fallback.
 GATEWAY_FLAGSHIPS = (("flagship_audit", "openai"), ("flagship_second", "anthropic"))
 
