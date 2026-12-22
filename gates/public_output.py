@@ -5,9 +5,9 @@ AgentOps is a public repository, so its run logs, step summaries and issues are 
 from __future__ import annotations
 
 
-def private_repositories(repositories: list[dict]) -> set[str]:
-    """Names of repositories that are not known to be public."""
-    return {str(r.get("full_name") or "") for r in repositories if r.get("private") is not False}
+def private_repositories(items: list[dict]) -> set[str]:
+    """Repositories of these items that are not known to be public."""
+    return {str(item.get("repo") or "") for item in items if item.get("private") is not False}
 
 
 def without_private(private: set[str], *lists: list[dict]) -> list[list[dict]]:

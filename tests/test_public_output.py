@@ -26,7 +26,7 @@ def load(name):
 class PublicOutputTests(unittest.TestCase):
     def test_only_a_repository_known_to_be_public_is_shown(self):
         private = private_repositories([
-            {"full_name": "acme/open", "private": False}, {"full_name": "acme/closed", "private": True}, {"full_name": "acme/unknown"}])
+            {"repo": "acme/open", "private": False}, {"repo": "acme/closed", "private": True}, {"repo": "acme/unknown"}])
         items = [{"repo": "acme/open"}, {"repo": "acme/closed"}, {"repo": "acme/unknown"}]
         self.assertEqual(without_private(private, items), [[{"repo": "acme/open"}]])
         self.assertEqual(hidden_count(private, items), 2)
@@ -53,6 +53,34 @@ class PublicOutputTests(unittest.TestCase):
         self.assertNotIn("Secret title", public)
         self.assertNotIn("acme/closed", public)
         self.assertIn("Secret title", telegram.call_args.args[2])
+
+    def test_daily_digest_runs_end_to_end_without_private_titles(self):
+        digest = load("agentops-digest")
+        repos = [{"full_name": "acme/open", "private": False, "owner": {"login": "acme"}},
+                 {"full_name": "acme/closed", "private": True, "owner": {"login": "acme"}}]
+
+        def pages(token, path, key=None):
+            if path.startswith("/installation/repositories"):
+                return repos
+            if "/pulls?" in path:
+                name = "Open title" if "acme/open" in path else "Secret title"
+                return [{"number": 5, "title": name, "html_url": f"https://example.test{path}", "state": "open", "user": {"login": "x"},
+                         "labels": [{"name": "needs-human"}], "head": {"sha": "b" * 40}, "updated_at": "2026-12-20T00:00:00Z",
+                         "created_at": "2026-12-20T00:00:00Z"}]
+            return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary.md"
+            env = {"AGENTOPS_OWNERS": "acme", "GITHUB_STEP_SUMMARY": str(summary), "AGENTOPS_DRY_RUN": "1"}
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, env), mock.patch.object(digest, "token_for", return_value="t"), \
+                    mock.patch.object(digest, "gh_get_pages", side_effect=pages), contextlib.redirect_stdout(out):
+                digest.main()
+            public = out.getvalue() + summary.read_text(encoding="utf-8")
+        self.assertIn("Open title", public)
+        self.assertIn("1 item(s) in private", public)
+        self.assertNotIn("Secret title", public)
+        self.assertNotIn("acme/closed", public)
 
     def test_yellow_reaches_the_daily_digest_whatever_urgency_was_stored(self):
         digest = load("agentops-digest")

@@ -388,7 +388,7 @@ def list_owner_open_prs(owner, token, repositories):
             raise
         repositories.append(full)
         for pr in open_prs:
-            pr["repo"] = full
+            pr["repo"], pr["private"] = full, repo.get("private") is not False
             prs.append(pr)
     return prs
 
@@ -500,7 +500,7 @@ def main() -> int:
         all_prs.extend(list_owner_open_prs(owner, owner_tokens[owner.lower()], repositories))
     needs_human, stalled = classify_prs(all_prs, stalled_hours=stalled_hours)
     # Run logs and summaries of this repository are public; Telegram gets the full list.
-    private = private_repositories(repositories)
+    private = private_repositories(all_prs)
     body = public_note(format_digest(*without_private(private, needs_human, stalled), stalled_hours=stalled_hours),
                        hidden_count(private, needs_human, stalled))
 
