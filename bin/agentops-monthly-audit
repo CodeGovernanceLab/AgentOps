@@ -42,6 +42,7 @@ if str(ROOT) not in sys.path:
 
 from gates.audit_budget import CANDIDATES_PER_OWNER, answer_lines, call_in_parallel, gateway_flagships, within_budget  # noqa: E402
 from gates.github_read import audit_candidates, read_json
+from gates.owner_scope import opt_ins
 from gates.cross_vendor_review import (
     ANTHROPIC_MESSAGES_URL,
     DEFAULT_OPENCODE_GO_BASE_URL,
@@ -812,9 +813,8 @@ def main() -> int:
         chosen_models = models_complex if excerpt_bytes >= COMPLEX_EVIDENCE_BYTES else models_standard
         results.append(audit_pr_item(
             item, pr_files, chosen_models, pr_obj=item.get("_pr"), comments=item.get("_comments"),
-            builder_login=builder_login, owner_login=owner_login, autofix_login=autofix_login,
-            push_activity=push_activity, base_contents=base_contents, head_contents=head_contents,
-        ))
+            builder_login=builder_login, owner_login=owner_login, autofix_login=autofix_login, push_activity=push_activity,
+            base_contents=base_contents, head_contents=head_contents, pol=opt_ins(lambda *a: gh_file_text(tokens[owner], *a), item["repo"])))
 
     summary_md = format_audit_report(
         results, total_auto_approved=len(all_auto), models=models_standard, days=days, include_private_details=False
