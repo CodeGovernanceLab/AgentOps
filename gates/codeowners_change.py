@@ -28,7 +28,8 @@ def _pattern_could_override(narrow: str, broad: str) -> bool:
 def _is_removed_exact_path(pattern: str, removed_paths: set[str]) -> bool:
     if not removed_paths or any(ch in pattern for ch in "*?[") or pattern.endswith("/"):
         return False
-    return pattern.lstrip("/") in removed_paths
+    # Without a slash a pattern also matches files of that name in every other directory.
+    return "/" in pattern and pattern.lstrip("/") in removed_paths
 
 
 def _index_codeowners(
@@ -95,13 +96,16 @@ def _codeowners_new_rule_loosening(
     """Why a newly added rule loosens review, or '' when none does.
 
     Last matching rule wins in CODEOWNERS: a newly added rule must retain all owners
-    of any broader existing rule it could override.
+    of any broader existing rule it could override, and of any narrower one listed above it.
     """
+    listed_above: set[str] = set()
     for pat, new_owners in head_rules:
         if pat in base_by_pattern:
+            listed_above.add(pat)
             continue
         for bpat, bowners in base_rules:
-            if _pattern_could_override(pat, bpat) and not bowners.issubset(new_owners):
+            covers = _pattern_could_override(pat, bpat) or (bpat in listed_above and _pattern_could_override(bpat, pat))
+            if covers and not bowners.issubset(new_owners):
                 return f"CODEOWNERS new rule `{pat}` could override `{bpat}` without retaining existing owners"
     return ""
 

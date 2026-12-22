@@ -17,6 +17,7 @@ BIN_DIR = Path(__file__).resolve().parent
 if str(BIN_DIR.parent) not in sys.path:
     sys.path.insert(0, str(BIN_DIR.parent))
 
+from gates.public_output import hidden_count, private_repositories, public_note, without_private  # noqa: E402
 from gates.ai_lane import lane_decision, trial_lines, trial_suffix  # noqa: E402
 
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
@@ -281,7 +282,7 @@ def collect_weekly_entries(
             if merged_dt is None or merged_dt < cutoff:
                 continue
             pr["repo"] = repo
-            pr["private"] = bool(((pr.get("base") or {}).get("repo") or {}).get("private"))
+            pr["private"] = ((pr.get("base") or {}).get("repo") or {}).get("private") is not False
             try:
                 comments = get_pages_fn(token, f"/repos/{repo}/issues/{num}/comments")
             except urllib.error.HTTPError:
@@ -309,6 +310,10 @@ def main() -> int:
     if not md:
         print(f"No Autoland merges in the past {days} days.")
         return 0
+    # Run logs and summaries of this repository are public; Telegram gets the full list.
+    private = private_repositories(entries)
+    shown = {name: without_private(private, items)[0] for name, items in groups.items()}
+    md = public_note(format_weekly_markdown(shown, days=days, locale=locale), hidden_count(private, entries))
     print(md)
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:

@@ -13,6 +13,7 @@ import { tgApi } from "./telegram_api.js";
 import { ownerTransition, invalidateOwnerCards } from "./owner_store.js";
 import { permitTransition } from "./permit_store.js";
 import { handleDeployment } from "./deploy_store.js";
+import { stepSignal } from "./signal_step.js";
 
 export const MAX_BATCH_ITEMS = 8;
 const POOL_PREFIX = "pool:";
@@ -35,6 +36,12 @@ export class BatchStoreCore {
   async call(op, args = {}) {
     const a = args || {};
     switch (op) {
+      case "signal": return this.run(async () => {
+        const key = "signal:" + a.key;
+        const { state, result } = stepSignal(await this.storage.get(key), a.failed, a.nowMs, a.threshold);
+        await this.storage.put(key, state);
+        return result;
+      });
       case "ops": return this.run(() => queueToggle(this.storage, a.receipt, Date.now()));
       case "daily_skips": return this.run(async () => {
         const skipped = [];
