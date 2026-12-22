@@ -1,18 +1,19 @@
 """Weekly repair of severe review findings that were merged without being handled.
 
 Reviews are advice and never block a merge, so a finding can outlive its pull request.
-Once a week this collects the P0 and P1 findings the reviewers left on merged pull
-requests, and gives each one a single repair attempt:
+This collects the P0 and P1 findings the reviewers left on merged pull requests, and
+gives each one a single repair attempt:
 
 1. A finding gets an "eyes" reaction before anything runs. That reaction is the record
    of the attempt; a finding that has it, or a thumbs-down, is never picked again.
-2. Findings of one repository go into one small pull request, which passes the normal
-   checks. This module commits and pushes; the coding agent only edits files.
+2. Findings of one repository go into one small pull request, at most one a week, which
+   passes the normal checks. This module commits and pushes; the agent only edits files.
 3. What must not be repaired unattended, or could not be, goes into one issue labelled
    `needs-human` for a supervised session.
 
-It runs inside the scheduled `Builder autofix` poll, one repository per poll on Mondays
-(UTC), after the gateway quota check. Without quota nothing is marked, so nothing is lost.
+It runs inside the scheduled `Builder autofix` poll, one repository per poll, after the
+gateway quota check. GitHub starts only a few of those polls a day, so the work is spread
+over the week. Without quota nothing is marked, so nothing is lost.
 """
 from __future__ import annotations
 
@@ -31,7 +32,7 @@ from gates.tier_patterns import matches_unattended_funds_deny_list
 BRANCH_PREFIX = "chore/weekly-cleanup-"
 PR_LABEL, HUMAN_LABEL = "batch-hygiene", "needs-human"
 ISSUE_TITLE = "Review findings that need a supervised session"
-LOOKBACK_DAYS = 30
+LOOKBACK_DAYS, REPAIR_INTERVAL_DAYS = 30, 7
 MAX_FINDINGS, MAX_FILES, MAX_LINES = 5, 5, 200
 MAX_FINDING_CHARS = 1500
 # Same limits as the approved design: no governance, workflow, dependency or data changes.
@@ -64,8 +65,11 @@ def accepts_author(coordinator, pr: dict) -> bool:
     return coordinator.is_author(pr.get("user") or {}) or is_weekly_pr(pr, coordinator.autofix)
 
 
-def is_due(env, now: datetime) -> bool:
-    return env.get("GITHUB_EVENT_NAME") == "schedule" and now.weekday() == 0
+def repaired_recently(gh, repo: str, autofix_slug: str, now: datetime) -> bool:
+    """True when this repository already got its repair pull request for the week, merged or not."""
+    since = (now - timedelta(days=REPAIR_INTERVAL_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    recent = gh.get(f"/repos/{repo}/pulls?state=all&sort=created&direction=desc&per_page=100") or []
+    return any(str(pull.get("created_at") or "") > since and is_weekly_pr(pull, autofix_slug) for pull in recent)
 
 
 def _is_open(comment: dict) -> bool:
@@ -142,15 +146,19 @@ def _bullet(finding: dict) -> str:
 
 
 def hand_over(gh, repo: str, findings: list[dict], reason: str, me: str) -> None:
-    """Add the findings to the open hand-over issue, or open one."""
+    """Add the findings to the open hand-over issue, or open one; release them if that fails."""
     if not findings:
         return
+    if _deliver(gh, repo, findings, reason, me) not in DONE:
+        _unmark(gh, repo, findings)
+
+
+def _deliver(gh, repo: str, findings: list[dict], reason: str, me: str) -> int:
     text = "\n".join([reason, "", *map(_bullet, findings)])
     for issue in gh.pages(f"/repos/{repo}/issues?state=open&labels={HUMAN_LABEL}"):
         if issue.get("title") == ISSUE_TITLE and (issue.get("user") or {}).get("login") == f"{me}[bot]":
-            gh.call("POST", f"/repos/{repo}/issues/{issue['number']}/comments", {"body": text})
-            return
-    gh.call("POST", f"/repos/{repo}/issues", {"title": ISSUE_TITLE, "body": text, "labels": [HUMAN_LABEL]})
+            return gh.call("POST", f"/repos/{repo}/issues/{issue['number']}/comments", {"body": text})[0]
+    return gh.call("POST", f"/repos/{repo}/issues", {"title": ISSUE_TITLE, "body": text, "labels": [HUMAN_LABEL]})[0]
 
 
 def build_prompt(repo: str, findings: list[dict]) -> str:
@@ -284,7 +292,7 @@ def run(worker, *, env=None, now: datetime | None = None) -> None:
     """Handle the repository with the most severe finding; in a dry run only report."""
     env = os.environ if env is None else env
     now = now or datetime.now(timezone.utc)
-    if not worker.dry and (not is_due(env, now) or not worker.runner):
+    if not worker.dry and (env.get("GITHUB_EVENT_NAME") != "schedule" or not worker.runner):
         return
     branch = f"{BRANCH_PREFIX}{now:%Y-%m-%d}"
     queue = []
@@ -301,8 +309,8 @@ def run(worker, *, env=None, now: datetime | None = None) -> None:
         if worker.dry:
             worker.out(f"weekly review fix: {repo}: {len(findings)} open finding(s)")
             continue
-        if gh.get(f"/repos/{repo}/git/ref/heads/{branch}"):
-            continue  # today's repair is still open; the rest waits for next week
+        if repaired_recently(gh, repo, worker.autofix, now):
+            continue
         message = repair(worker, gh, repo, base, branch, findings)
         worker.out(f"weekly review fix: {message}")
         if "no write access" not in message:

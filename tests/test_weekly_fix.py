@@ -9,7 +9,7 @@ from pathlib import Path
 from gates import weekly_fix as wf
 
 REPO = "acme/app"
-MONDAY = datetime(2027, 1, 4, 6, tzinfo=timezone.utc)
+NOW = datetime(2027, 1, 4, 6, tzinfo=timezone.utc)
 SCHEDULED = {"GITHUB_EVENT_NAME": "schedule"}
 BRANCH = "chore/weekly-cleanup-2027-01-04"
 
@@ -22,13 +22,13 @@ def comment(cid, path="src/a.py", severity="P1", pr=7, **over):
 
 
 class FakeGitHub:
-    def __init__(self, comments, *, reaction_status=201, refs=(), head="feat/x"):
-        self.writes, self.reaction_status, self.issues = [], reaction_status, []
+    def __init__(self, comments, *, reaction_status=201, issue_status=201, pulls=(), head="feat/x"):
+        self.writes, self.reaction_status, self.issue_status, self.issues = [], reaction_status, issue_status, []
         self.routes = {
             f"/repos/{REPO}/pulls/7": {"merged_at": "2027-01-01T00:00:00Z", "base": {"ref": "main"}, "head": {"ref": head}},
             f"/repos/{REPO}/pulls/8": {"merged_at": None, "base": {"ref": "main"}, "head": {"ref": "feat/y"}},
             f"/repos/{REPO}/commits/main": {"sha": "SHA"},
-            **{f"/repos/{REPO}/git/ref/heads/{ref}": {"ref": ref} for ref in refs},
+            f"/repos/{REPO}/pulls?state=all&sort=created&direction=desc&per_page=100": list(pulls),
         }
         self.comments = comments
 
@@ -47,6 +47,8 @@ class FakeGitHub:
         self.writes.append((method, path, body))
         if path.endswith("/reactions"):
             return self.reaction_status, {"id": 55}
+        if path.endswith("/issues"):
+            return self.issue_status, None
         return 201, {"number": 40}
 
     def sent(self, method, end):
@@ -86,7 +88,7 @@ class WeeklyFixTests(unittest.TestCase):
             _prepare_worktree=lambda repo, ref, sha, branch: (self.tree, self.tree), _cleanup_worktree=lambda *a: None)
 
     def run_week(self, gh, edit=lambda tree: None, **kw):
-        wf.run(self.worker(gh, edit, **kw), env=SCHEDULED, now=MONDAY)
+        wf.run(self.worker(gh, edit, **kw), env=SCHEDULED, now=NOW)
 
     def test_only_open_severe_findings_on_merged_pull_requests_count(self):
         skipped = [
@@ -95,7 +97,7 @@ class WeeklyFixTests(unittest.TestCase):
             comment(8, user={"login": "codex-reviewer", "type": "User"}),
         ]
         found = wf.collect(FakeGitHub([comment(9), comment(1), *skipped, comment(10, severity="P0")]),
-                           REPO, "main", {"codex-reviewer"}, MONDAY)
+                           REPO, "main", {"codex-reviewer"}, NOW)
         self.assertEqual([f["id"] for f in found], [10, 1, 9])
 
     def test_one_small_pull_request_with_the_attempt_recorded_first(self):
@@ -151,17 +153,30 @@ class WeeklyFixTests(unittest.TestCase):
         self.assertEqual([gh.sent("POST", "/pulls"), gh.sent("POST", "/issues")], [[], []])
         self.assertIn("nothing to change", self.lines[-1])
 
-    def test_nothing_runs_without_write_access_or_while_a_repair_is_open(self):
-        for gh in (FakeGitHub([comment(1)], reaction_status=403), FakeGitHub([comment(1)], refs=[BRANCH])):
-            self.run_week(gh)
+    def test_nothing_runs_without_write_access(self):
+        self.run_week(FakeGitHub([comment(1)], reaction_status=403))
         self.assertEqual(self.prompts, [])
 
-    def test_runs_on_the_monday_schedule_only_and_a_dry_run_only_reports(self):
+    def test_one_repair_pull_request_a_week_even_after_it_merged(self):
+        def pull(created, login="agentops-autofix[bot]"):
+            return {"created_at": created, "state": "closed", "user": {"login": login, "type": "Bot"}, "head": {"ref": BRANCH}}
+
+        self.run_week(FakeGitHub([comment(1)], pulls=[pull("2027-01-01T00:00:00Z")]))
+        self.assertEqual(self.prompts, [])
+        self.run_week(FakeGitHub([comment(1)], pulls=[pull("2026-12-20T00:00:00Z"), pull("2027-01-03T00:00:00Z", "x[bot]")]))
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_a_hand_over_that_was_not_delivered_releases_the_findings(self):
+        for path, returncode in ((".github/x.yml", 0), ("src/a.py", 1)):
+            gh = FakeGitHub([comment(1, path=path)], issue_status=503)
+            self.run_week(gh, returncode=returncode, stderr="crash")
+            self.assertEqual(len(gh.sent("DELETE", "/reactions/55")), 1)
+
+    def test_runs_on_the_schedule_only_and_a_dry_run_only_reports(self):
         gh = FakeGitHub([comment(1)])
-        wf.run(self.worker(gh), env=SCHEDULED, now=MONDAY.replace(day=5))
-        wf.run(self.worker(gh), env={"GITHUB_EVENT_NAME": "repository_dispatch"}, now=MONDAY)
+        wf.run(self.worker(gh), env={"GITHUB_EVENT_NAME": "repository_dispatch"}, now=NOW)
         self.assertEqual((self.lines, gh.writes), ([], []))
-        wf.run(self.worker(gh, dry=True), env={}, now=MONDAY.replace(day=5))
+        wf.run(self.worker(gh, dry=True), env={}, now=NOW)
         self.assertEqual((len(self.lines), gh.writes), (1, []))
 
     def test_autoland_accepts_the_app_only_on_its_weekly_branches(self):
