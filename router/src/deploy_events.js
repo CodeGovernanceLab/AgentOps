@@ -70,7 +70,8 @@ export async function handleDeployCallback({ cb, env, fetchImpl, nowSec, secret,
   const result = store
     ? await store.call("deployment", args)
     : await reviewDeployment(null, env, args, fetchImpl);
-  const restored = verified.restored && !result.alert;
+  // A refused or stale card was not redrawn, so its own reason is shown.
+  const restored = Boolean(verified.restored && result.published);
   await answer(restored ? restoredText(locale) : result.text, restored || result.alert);
   return ok();
 }

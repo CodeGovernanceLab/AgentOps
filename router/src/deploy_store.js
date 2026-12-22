@@ -107,7 +107,7 @@ export async function reviewDeployment(storage, env, args, fetchImpl) {
     chatId: chat(env), messageId: args.messageId, attempt: live.attempt,
   };
   await publish(storage, env, { ...card, state: NEXT[args.op], issued: args.nowSec }, fetchImpl);
-  return { text: toast(args.op, args.locale) };
+  return { text: toast(args.op, args.locale), published: true };
 }
 
 function finalState(conclusion) {
