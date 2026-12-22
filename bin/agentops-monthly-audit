@@ -40,7 +40,6 @@ ROOT = BIN_DIR.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from gates.audit_budget import call_in_parallel, within_budget  # noqa: E402
 from gates.cross_vendor_review import (
     ANTHROPIC_MESSAGES_URL,
     DEFAULT_OPENCODE_GO_BASE_URL,
@@ -252,14 +251,8 @@ def resolve_audit_endpoints(
             "model": model,
         })
 
-    # 0. Central AI gateway (short-lived OIDC token; preferred over any direct static keys)
-    gw_url = str(env.get("AI_GATEWAY_URL") or "").strip().rstrip("/")
-    gw_token = str(env.get("AI_GATEWAY_TOKEN") or "").strip()
-    if gw_url and gw_token:
-        _add("gateway.audit_claude", f"{gw_url}/v1/chat/completions", gw_token, "audit_claude", explicit_vendor="anthropic")
-        _add("gateway.flagship_audit", f"{gw_url}/v1/chat/completions", gw_token, "flagship_audit", explicit_vendor="openai")
-        _add("gateway.audit_gemini", f"{gw_url}/v1/chat/completions", gw_token, "audit_gemini", explicit_vendor="google")
-
+    # The gateway is not used here: code is reviewed before the merge by Codex and OpenCode,
+    # and the multi-vendor audit belongs to the quant monthly report (Owner, 2026-12-22).
     # 1. QuantAIService monthly-audit-models.json roster providers (when keys exist in env)
     for prov, key_names, url_fn in (
         ("openai", ("OPENAI_API_KEY",), lambda _m: "https://api.openai.com/v1/chat/completions"),
@@ -472,10 +465,6 @@ def audit_pr_item(
         "Return an empty findings array if no missed RED issue exists."
     )
 
-    calls = {} if audit_model_fn is not None else call_in_parallel(models, lambda cfg: _call_model_http_with_meta(
-        cfg["api_url"], cfg["api_key"], cfg["model"], sys_prompt, evidence,
-        timeout=90.0, max_tokens=1200,  # a flagship model thinks before it answers
-    ))
     reviews_by_vendor: dict[str, dict] = {}
     for cfg in models:
         model_name = str(cfg.get("model") or "").strip()
@@ -496,7 +485,17 @@ def audit_pr_item(
                         raw = {k: v for k, v in raw.items() if k != "_reported_model"}
                     raw = json.dumps(raw)
             else:
-                raw, reported_model = calls[id(cfg)].result()
+                if not cfg.get("api_key"):
+                    raise ValueError("missing API key")
+                raw, reported_model = _call_model_http_with_meta(
+                    cfg["api_url"],
+                    cfg["api_key"],
+                    model_name,
+                    sys_prompt,
+                    evidence,
+                    timeout=25.0,
+                    max_tokens=1200,
+                )
             runtime_vendor = vendor_from_model_id(reported_model) or vendor
             parsed = parse_review(str(raw or ""), evidence)
             if parsed is None:
@@ -565,10 +564,10 @@ def format_audit_report(
         f"- Arbitration policy: `{ARBITRATION_POLICY}` (shared with QuantAIService monthly audit)",
         f"- Auto-approved merges observed: **{total_auto_approved}**",
         f"- Sampled & audited: **{len(results)}**",
-        f"- Audit model vendors: **{', '.join(distinct_vendors) or 'rule-only (configure >=2 distinct vendors)'}**",
+        f"- Audit model vendors: **{', '.join(distinct_vendors) or 'none (rule check only)'}**",
         f"- Flagged as potential missed RED: **{len(flagged)}**",
     ]
-    if len(distinct_vendors) < 2:
+    if len(distinct_vendors) == 1:
         lines.append(
             "- Warning: fewer than 2 distinct audit model vendors configured in `coordinator`; "
             "multi-model coverage is incomplete."
@@ -794,9 +793,10 @@ def main() -> int:
     models_complex = resolve_audit_endpoints(tier="complex", roster=roster)
 
     all_auto = collect_auto_approved(owners, days=days, coordinator_login=coordinator_login)
+    sampled = sample_auto_approved(all_auto, sample_size=sample_size, seed=seed)
     tokens: dict[str, str] = {}
     results: list[dict] = []
-    for item in within_budget(sample_auto_approved(all_auto, sample_size=sample_size, seed=seed)):
+    for item in sampled:
         owner = item["owner"]
         if owner not in tokens:
             tokens[owner] = token_for(owner)

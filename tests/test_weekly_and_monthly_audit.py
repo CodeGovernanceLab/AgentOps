@@ -6,7 +6,6 @@ import importlib.util
 import json
 import unittest
 from pathlib import Path
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -114,32 +113,13 @@ class MonthlyAuditTests(unittest.TestCase):
         self.assertEqual([x["number"] for x in s1[:3]], [101, 102, 103])
         self.assertNotIn(999, [x["number"] for x in s1])
 
-    def test_resolve_audit_endpoints_prefers_central_gateway(self):
+    def test_the_gateway_is_not_asked_for_a_second_code_audit(self):
         models = monthly.resolve_audit_endpoints({
             "AI_GATEWAY_URL": "https://gateway.example.test",
             "AI_GATEWAY_TOKEN": "tok-oidc",
         })
-        self.assertEqual([m["slot"] for m in models], ["gateway.audit_claude", "gateway.flagship_audit", "gateway.audit_gemini"])
-        self.assertEqual([m["vendor"] for m in models], ["anthropic", "openai", "google"])
-        self.assertEqual([m["model"] for m in models], ["audit_claude", "flagship_audit", "audit_gemini"])
-        self.assertTrue(all(m["api_url"] == "https://gateway.example.test/v1/chat/completions" for m in models))
-
-    def test_gateway_votes_are_counted_per_vendor(self):
-        models = monthly.resolve_audit_endpoints({"AI_GATEWAY_URL": "https://gw.example.test", "AI_GATEWAY_TOKEN": "t"})
-        item = {"repo": "acme/app", "number": 1, "title": "Fix typo", "tier": "GREEN"}
-        files = [{"filename": "README.md", "status": "modified", "patch": "+x"}]
-        clean = json.dumps({"summary": "ok", "findings": []})
-
-        def answer(url, key, model, *args, **kwargs):
-            if model == "audit_gemini" and gemini_down:
-                raise TimeoutError
-            return clean, model  # the gateway reports the scenario name
-
-        for gemini_down, mode, errors in ((False, "triple_ai", 0), (True, "dual_ai", 1)):
-            with mock.patch.object(monthly, "_call_model_http_with_meta", side_effect=answer):
-                result = monthly.audit_pr_item(item, files, models)
-            self.assertEqual(result["consensus_report"]["audit_mode"], mode)
-            self.assertEqual(len(result["audit_errors"]), errors)
+        self.assertEqual(models, [])
+        self.assertNotIn("Warning", monthly.format_audit_report([], total_auto_approved=0, models=models))
 
     def test_multi_model_audit_reuses_quant_contract_and_respects_private_boundary(self):
         self.assertEqual(monthly.ARBITRATION_POLICY, "union_of_blockers_no_majority_override")

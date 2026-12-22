@@ -46,13 +46,3 @@ def call_gateway_review(
         data = json.loads(resp.read().decode("utf-8", "replace"))
     content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content")
     return content if isinstance(content, str) else "", headers
-
-
-def brief_scenario(pull_request: dict | None) -> str:
-    """Pick the scenario for a plain-language brief.
-
-    `brief` may use DeepSeek, which must not receive private code (Owner decision,
-    2026-12-22). Anything not known to be public counts as private.
-    """
-    repo = ((pull_request or {}).get("base") or {}).get("repo") or {}
-    return "brief" if repo.get("private") is False else "cheap_text"

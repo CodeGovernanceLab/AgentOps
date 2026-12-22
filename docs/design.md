@@ -284,14 +284,12 @@ Hardened funds-path supervision proof (`verify_supervised_push_proof` and
   Builder/Autofix-bot-authored `<!-- agentops-claim {"agent":"actions-autofix@github",...} -->`
   comment.
 
-Post-merge assurance: the **monthly multi-model audit** (`bin/agentops-monthly-audit`,
-`.github/workflows/monthly-audit.yml`) runs in `AgentOps` (keeping cross-org
-`COORDINATOR_PRIVATE_KEY` isolated and private-repo diffs redacted) and calls
-the central AI gateway (`cgl-ai-gateway`) via GitHub Actions OIDC, asking the
-strongest Claude, OpenAI and Gemini model for one vote each, under the
-`union_of_blockers_no_majority_override` contract: verbatim quote-verified
-consensus/blocker grouping, `summary_markdown` without raw model prose, and
-secret/private-repo redaction rules.
+Post-merge assurance: a **monthly rule check** (`bin/agentops-monthly-audit`,
+`.github/workflows/monthly-audit.yml`) samples auto-approved merges and runs the
+tier classifier on them again, to find one that should have been RED. It asks no
+model through the gateway: code is reviewed before the merge by Codex and OpenCode,
+and the multi-vendor audit belongs to the quant monthly report. The optional
+direct-key reviewers stay supported and unconfigured.
 
 Note on strict repositories: if a repository's `risk-gate` policy strictly
 demands `owner-approved` (without `or agent-approved`) on a `YELLOW` path,
