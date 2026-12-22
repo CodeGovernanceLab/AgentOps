@@ -597,10 +597,10 @@ def main(argv: list[str]) -> int:
         parser.error("--max-prs must be positive")
     cfg = al.load_config()
     dry = args.dry_run or bool(os.environ.get("AGENTOPS_DRY_RUN"))
-    notice = "" if dry else paused_notice()
+    notice, needs_attention = ("", False) if dry else paused_notice()
     if notice:
         print(notice)
-        return int(os.environ.get("GITHUB_EVENT_NAME") == "schedule")  # red poll: alerts at most once a day
+        return int(needs_attention and os.environ.get("GITHUB_EVENT_NAME") == "schedule")  # red poll: alerts at most once a day
     worker = FixWorker(cfg, dry=dry)
     results = worker.run_once(repo=args.repo, pr_num=args.pr, max_prs=args.max_prs, lease_hours=args.lease_hours)
     if any(outcome == "error" for outcome, _ in results):

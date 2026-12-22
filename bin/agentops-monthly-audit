@@ -499,7 +499,7 @@ def audit_pr_item(
                     model_name,
                     sys_prompt,
                     evidence,
-                    timeout=25.0,
+                    timeout=90.0,  # a flagship model thinks before it answers
                     max_tokens=1200,
                 )
             runtime_vendor = vendor_from_model_id(reported_model) or vendor
