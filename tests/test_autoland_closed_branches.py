@@ -109,7 +109,7 @@ class ClosedBranchTests(unittest.TestCase):
               patch.object(self.gh, "pages", return_value=[]) as pages):
             self.assertEqual(al.main([]), 0)
             sweep.assert_not_called()
-            self.assertEqual(len(pages.call_args_list), 2)
+            self.assertEqual(len(pages.call_args_list), 3)  # builder PRs, weekly repairs, builder issues
             self.assertFalse(self.gh.reads or self.gh.writes)
 
     def test_targeted_mode_never_sweeps(self):
