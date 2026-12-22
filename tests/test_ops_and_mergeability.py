@@ -238,7 +238,7 @@ class OpsAndMergeabilityTests(unittest.TestCase):
         pol_app = coord.policy(fake, REPO, "main")
         pol_dep = coord.policy(fake, "acme/deploy-svc", "main")
         self.assertEqual(fetches["count"], 1)
-        self.assertEqual(pol_app["ops_dispatch"], ["cloud.yml"])
+        self.assertEqual(pol_app["ops_dispatch"], ["local.yml", "cloud.yml"])
         self.assertIs(pol_app["require_review"], False)
         self.assertTrue(pol_dep["merge_deploys"])
         self.assertFalse(pol_dep["enabled"])
