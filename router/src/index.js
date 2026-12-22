@@ -7,7 +7,7 @@ import { ownerApi } from "./owner_evidence.js";
 import { closedText } from "./pr_state.js";
 import { routeOwnerEvents } from "./owner_events.js";
 import { cardReceipt } from "./telegram_api.js";
-import { buildDigestQueueNotice, daily, deliverDigestQueueNotice, remember, updateNotifications } from "./notifications.js";
+import { buildSilentCard, daily, deliverSilentCard, remember, updateNotifications } from "./notifications.js";
 import { buildExternalPrNotice, deliverExternalPrNotice, externalPrReviewTargets, isExternalPr } from "./external_pr.js";
 import { handlePermitConsume, handlePermitRequest } from "./permit_card.js";
 import { verifySignature } from "./signature.js";
@@ -269,7 +269,7 @@ const DEFAULT_COORDINATOR_LOGIN = "cgl-agent-coordinator[bot]";
 export {
   ApprovalBatchStore,
   buildDecisionCardPayload,
-  buildDigestQueueNotice,
+  buildSilentCard,
   buildDeployApprovalCardPayload,
   buildDeployInitialKeyboard,
   buildExternalPrNotice,
@@ -371,12 +371,12 @@ async function deliverAlerts(event, payload, env) {
     return payload.issue?.labels?.some(l => l.name === "owner-approved") ? false : null;
   });
   if (handled !== null) {
-    if (!handled && !card && event === "issue_comment") {
-      return deliverDigestQueueNotice(payload, env, locale);
+    if (handled === false && !card && event === "issue_comment") {
+      return deliverSilentCard(payload, env, locale);
     }
     return handled;
   }
-  if (!card) return event === "issue_comment" ? deliverDigestQueueNotice(payload, env, locale) : false;
+  if (!card) return event === "issue_comment" ? deliverSilentCard(payload, env, locale) : false;
   if (card.isPr) {
     const live = card.live || await ownerApi(env, card.repo, fetch)?.get("pulls/" + card.pr).catch(() => null);
     if (closedText(live || payload.issue) || (!live && payload.issue.pull_request.merged_at)) return false;

@@ -208,6 +208,8 @@ track evaluation. Neither proves that Telegram delivered a decision. A head chan
 invalidates the old buttons. When checks finish, a PR that still needs approval
 gets a fresh decision even if Autoland posts no new decision comment. Immediate
 delivery and the daily digest share a Durable Object reservation per PR and head.
+A silent card (non-urgent RED, or YELLOW) has its own reservation, so the digest can
+remind the Owner once of a decision that is still open.
 A delivered action only suppresses another actionable card while its approval
 event, labels and other callback evidence still match. If no Coordinator login
 is configured, the router can verify the bot against GitHub's App attribution

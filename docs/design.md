@@ -50,7 +50,9 @@ opened ──> checks + review ──> green ───────────�
 - `needs-human` sends stalled fixes to the Coordinator daily digest. For Owner decisions, Autoland assigns the PR to the Owner and posts a
   Decision Card comment tagged `[RED]` or `[YELLOW]`. `agentops-router` forwards
   that comment as a Telegram decision card (and also alerts Telegram on critical
-  non-PR workflow failures and watchdog alarms). `GREEN` PRs never send a card
+  non-PR workflow failures and watchdog alarms). Urgent `RED` cards make a sound;
+  other `RED` and all `YELLOW` cards arrive at once without one, with the same buttons,
+  and the daily digest repeats those still open. `GREEN` PRs never send a card
   and appear only in the weekly report.
 - `do-not-merge/hold`: set by a person; the Coordinator never merges a held PR.
 - Autoland acts for the authors in `AGENTOPS_AUTHORS` (default: the Builder

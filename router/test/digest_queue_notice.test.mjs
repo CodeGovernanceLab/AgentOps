@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ApprovalBatchStore, buildDecisionCardPayload, buildDigestQueueNotice } from "../src/index.js";
-import { deliverDigestQueueNotice } from "../src/notifications.js";
+import { ApprovalBatchStore, buildDecisionCardPayload, buildSilentCard } from "../src/index.js";
+import { deliverSilentCard } from "../src/notifications.js";
 
 const HEAD_A = "a".repeat(40);
 const HEAD_B = "b".repeat(40);
@@ -27,6 +27,8 @@ function makeEnv(store) {
     COORDINATOR_LOGIN: "cgl-agent-coordinator",
     TELEGRAM_BOT_TOKEN: "bot-token",
     TELEGRAM_CHAT_ID: "1001",
+    TELEGRAM_WEBHOOK_SECRET: "hook-secret",
+    TELEGRAM_OWNER_USER_ID: "42",
     APPROVAL_BATCH_STORE: ns,
   };
 }
@@ -79,51 +81,39 @@ function makeComment(opts = {}) {
   };
 }
 
-test("RED daily_digest decision builds a one-line notice and suppresses immediate card", () => {
-  const payload = makeComment();
-  assert.equal(buildDecisionCardPayload(payload, "cgl-agent-coordinator", "en", true), null);
-
-  const en = buildDigestQueueNotice(payload, "cgl-agent-coordinator", "en");
-  assert.deepEqual(en, {
-    repo: "acme/app",
-    pr: 127,
-    head_sha: HEAD_A,
-    text: "📋 acme/app#127 queued for the daily digest",
-  });
-
-  const zh = buildDigestQueueNotice(payload, "cgl-agent-coordinator", "zh");
-  assert.equal(zh.text, "📋 acme/app#127 已加入每日汇总");
+test("a decision that is not urgent is a silent card, never an immediate one", () => {
+  for (const options of [{}, { tier: "YELLOW" }, { tier: "YELLOW", urgency: "immediate" }]) {
+    const payload = makeComment(options);
+    assert.equal(buildDecisionCardPayload(payload, "cgl-agent-coordinator", "en", true), null);
+    const card = buildSilentCard(payload, "cgl-agent-coordinator", "en", true);
+    assert.deepEqual([card.repo, card.pr, card.meta.head_sha, card.canApprove], ["acme/app", 127, HEAD_A, true]);
+    assert.match(card.text, /governance script update/i);
+  }
 });
 
-test("digest queue notice ignores immediate RED, YELLOW, failing CI, and already-approved PRs", () => {
-  assert.equal(buildDigestQueueNotice(makeComment({ urgency: "immediate" })), null);
-  assert.equal(buildDigestQueueNotice(makeComment({ tier: "YELLOW" })), null);
-  assert.equal(buildDigestQueueNotice(makeComment({ ciPassed: false })), null);
-  assert.equal(buildDigestQueueNotice(makeComment({ ciChecks: "2 passed, 1 failed" })), null);
-  assert.equal(buildDigestQueueNotice(makeComment({ labels: [{ name: "owner-approved" }] })), null);
-  assert.equal(buildDigestQueueNotice(makeComment({ state: "closed" })), null);
+test("no silent card for urgent RED, GREEN, failing checks, or approved and closed pull requests", () => {
+  const urgent = makeComment({ urgency: "immediate" });
+  assert.ok(buildDecisionCardPayload(urgent, "cgl-agent-coordinator", "en", true));
+  for (const payload of [urgent, makeComment({ tier: "GREEN" }), makeComment({ ciPassed: false }), makeComment({ ciChecks: "2 passed, 1 failed" }),
+    makeComment({ labels: [{ name: "owner-approved" }] }), makeComment({ state: "closed" })]) {
+    assert.equal(buildSilentCard(payload, "cgl-agent-coordinator", "en", true), null);
+  }
 });
 
-test("deliverDigestQueueNotice sends one silent Telegram message per PR head", async () => {
+test("one silent card with approval buttons per pull request head", async () => {
   const store = new ApprovalBatchStore({ storage: makeStorage() }, {});
   const env = makeEnv(store);
   const sent = [];
   const fetchMock = async (url, init) => {
-    sent.push({ url, body: JSON.parse(init.body) });
-    return new Response(JSON.stringify({ ok: true, result: { message_id: 500 + sent.length } }), { status: 200 });
+    sent.push(JSON.parse(init.body));
+    return Response.json({ ok: true, result: { message_id: 500 + sent.length } });
   };
-
-  assert.equal(await deliverDigestQueueNotice(makeComment({ head: HEAD_A }), env, "en", fetchMock), true);
-  // Duplicate event for the same PR head is deduped.
-  assert.equal(await deliverDigestQueueNotice(makeComment({ head: HEAD_A }), env, "en", fetchMock), false);
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].body.disable_notification, true);
-  assert.equal(sent[0].body.disable_web_page_preview, true);
-  assert.equal(sent[0].body.text, "📋 acme/app#127 queued for the daily digest");
-
-  // A new head SHA is allowed to send one fresh silent notice.
-  assert.equal(await deliverDigestQueueNotice(makeComment({ head: HEAD_B }), env, "zh", fetchMock), true);
+  assert.equal(await deliverSilentCard(makeComment({ head: HEAD_A }), env, "en", fetchMock), true);
+  assert.equal(await deliverSilentCard(makeComment({ head: HEAD_A }), env, "en", fetchMock), false);
+  assert.equal(await deliverSilentCard(makeComment({ head: HEAD_B }), env, "zh", fetchMock), true);
   assert.equal(sent.length, 2);
-  assert.equal(sent[1].body.disable_notification, true);
-  assert.equal(sent[1].body.text, "📋 acme/app#127 已加入每日汇总");
+  for (const message of sent) {
+    assert.equal(message.disable_notification, true);
+    assert.match(message.reply_markup.inline_keyboard[0][0].callback_data, /^a2:a:/);
+  }
 });
