@@ -191,7 +191,7 @@ class WeeklyFixTests(unittest.TestCase):
 
         from test_fix_worker import fw
         with mock.patch.object(fw.al, "load_config", return_value={"AGENTOPS_AGENT": "a@b"}), \
-                mock.patch.object(fw, "paused_notice", return_value=""), mock.patch.object(fw.weekly_fix, "run") as weekly:
+                mock.patch.object(fw, "paused_notice", return_value=("", False)), mock.patch.object(fw.weekly_fix, "run") as weekly:
             for outcome, calls in (("error", 0), ("acted", 0), ("timeout", 0), ("skipped", 1)):
                 with mock.patch.object(fw.FixWorker, "run_once", return_value=[(outcome, "x")]):
                     fw.main([])

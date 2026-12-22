@@ -70,7 +70,8 @@ GitHub: CI checks + advisory AI review (e.g. Codex App)
   coding CLI. Before claiming anything it probes the gateway's `coding_agent`
   scenario; while no vendor answers, the run ends without a claim, so an outage
   or an exhausted subscription never spends a PR's attempts and the loop resumes
-  by itself. It claims one eligible PR via `agentops-claim`, checks out the
+  by itself. A used-up subscription is a quiet pause (autofix is optional and has
+  no paid fallback); any other refusal turns the scheduled poll red. It claims one eligible PR via `agentops-claim`, checks out the
   branch in an isolated worktree, feeds the blockers/review findings to the
   configured runner, and hands the new commit back to Autoland. Because
   `agentops-autofix` is a distinct GitHub App, Autoland's GitHub-native push

@@ -28,6 +28,8 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from gates.gateway_client import REVIEW_TIMEOUT_SECONDS, call_gateway_review
+
 DEFAULT_OPENCODE_GO_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
 ANTHROPIC_MESSAGES_URL = "https://api.anthropic.com/v1/messages"
 GEMINI_MODELS_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -843,44 +845,6 @@ def _call_model_http(
     return text
 
 
-def call_gateway_review(
-    url: str, token: str, sys_prompt: str, user_prompt: str, *,
-    timeout: float, temperature: float = 0.0, max_tokens: int = 400,
-) -> tuple[str, dict]:
-    """Return review content and hop identity from the same gateway response."""
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError("invalid gateway URL")
-    body = {
-        "model": "review", "stream": False, "temperature": temperature,
-        "max_tokens": max_tokens, "thinking": {"type": "disabled"},
-        "messages": [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}],
-    }
-    req = urllib.request.Request(
-        url, data=json.dumps(body).encode("utf-8"), method="POST",
-        headers={"Content-Type": "application/json", "User-Agent": "agentops-autoland"},
-    )
-    req.add_unredirected_header("Authorization", f"Bearer {token}")
-    try:
-        response = urllib.request.urlopen(req, timeout=timeout)
-    except urllib.error.HTTPError as err:
-        err.close()  # ResourceWarning would otherwise include the server's reason phrase.
-        raise
-    with response as resp:
-        if not 200 <= resp.status < 300 or hasattr(req, "redirect_dict") or getattr(resp, "url", url) != url:
-            raise RuntimeError("gateway request failed")
-        headers = {}
-        for name, value in getattr(resp, "headers", {}).items():
-            key = name.lower()
-            if key in ("x-gateway-vendor", "x-gateway-model"):
-                if key in headers or "," in value:
-                    raise ValueError("ambiguous gateway headers")
-                headers[key] = value.strip()
-        data = json.loads(resp.read().decode("utf-8", "replace"))
-    content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content")
-    return content if isinstance(content, str) else "", headers
-
-
 def _gateway_verdict(endpoint: dict, sys_prompt: str, user_prompt: str, timeout: float,
                      blocking_threshold: str, review_fn) -> dict:
     # A skipped attempt is cached and charged but never votes in the quorum.
@@ -892,12 +856,15 @@ def _gateway_verdict(endpoint: dict, sys_prompt: str, user_prompt: str, timeout:
     try:
         if review_fn is None:
             raw, headers = call_gateway_review(
-                endpoint["api_url"], endpoint["api_key"], sys_prompt, user_prompt, timeout=timeout,
+                endpoint["api_url"], endpoint["api_key"], sys_prompt, user_prompt,
+                timeout=max(timeout, REVIEW_TIMEOUT_SECONDS),
             )
         else:
             raw, headers = review_fn(endpoint, sys_prompt, user_prompt)
         model = headers.get("x-gateway-model", "")
-        vendor = canonical_vendor(headers.get("x-gateway-vendor", ""))
+        served_by = headers.get("x-gateway-vendor", "")
+        # OpenCode sells models of many labs, so there the model id names the vendor.
+        vendor = vendor_from_model_id(model) if served_by == "opencode_go" else canonical_vendor(served_by)
         # Both resolvers can pass through arbitrary provider prefixes. Require a known vendor.
         if (vendor not in _VENDOR_ALIASES.values() or vendor_from_model_id(model) != vendor
                 or endpoint["api_key"] in model):

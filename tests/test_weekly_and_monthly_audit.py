@@ -6,6 +6,7 @@ import importlib.util
 import json
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -118,10 +119,27 @@ class MonthlyAuditTests(unittest.TestCase):
             "AI_GATEWAY_URL": "https://gateway.example.test",
             "AI_GATEWAY_TOKEN": "tok-oidc",
         })
-        self.assertEqual([m["slot"] for m in models], ["gateway.review", "gateway.flagship_audit"])
-        self.assertEqual([m["vendor"] for m in models], ["anthropic", "openai"])
-        self.assertEqual([m["model"] for m in models], ["review", "flagship_audit"])
+        self.assertEqual([m["slot"] for m in models], ["gateway.flagship_audit", "gateway.flagship_second"])
+        self.assertEqual([m["vendor"] for m in models], ["openai", "anthropic"])
+        self.assertEqual([m["model"] for m in models], ["flagship_audit", "flagship_second"])
         self.assertTrue(all(m["api_url"] == "https://gateway.example.test/v1/chat/completions" for m in models))
+
+    def test_gateway_votes_are_counted_per_vendor(self):
+        models = monthly.resolve_audit_endpoints({"AI_GATEWAY_URL": "https://gw.example.test", "AI_GATEWAY_TOKEN": "t"})
+        item = {"repo": "acme/app", "number": 1, "title": "Fix typo", "tier": "GREEN"}
+        files = [{"filename": "README.md", "status": "modified", "patch": "+x"}]
+        clean = json.dumps({"summary": "ok", "findings": []})
+
+        def answer(url, key, model, *args, **kwargs):
+            if model == "flagship_second" and second_down:
+                raise TimeoutError
+            return clean, model  # the gateway reports the scenario name
+
+        for second_down, mode, errors in ((False, "dual_ai", 0), (True, "single_ai", 1)):
+            with mock.patch.object(monthly, "_call_model_http_with_meta", side_effect=answer):
+                result = monthly.audit_pr_item(item, files, models)
+            self.assertEqual(result["consensus_report"]["audit_mode"], mode)
+            self.assertEqual(len(result["audit_errors"]), errors)
 
     def test_multi_model_audit_reuses_quant_contract_and_respects_private_boundary(self):
         self.assertEqual(monthly.ARBITRATION_POLICY, "union_of_blockers_no_majority_override")
