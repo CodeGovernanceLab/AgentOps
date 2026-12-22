@@ -32,7 +32,8 @@ from gates.tier_patterns import _is_governance_path, matches_unattended_funds_de
 BRANCH_PREFIX = "chore/weekly-cleanup-"
 PR_LABEL, HUMAN_LABEL = "batch-hygiene", "needs-human"
 ISSUE_TITLE = "Review findings that need a supervised session"
-LOOKBACK_DAYS, REPAIR_INTERVAL_DAYS = 30, 7
+# Long enough to keep findings through a month without AI quota.
+LOOKBACK_DAYS, REPAIR_INTERVAL_DAYS = 90, 7
 MAX_FINDINGS, MAX_FILES, MAX_LINES = 5, 5, 200
 MAX_FINDING_CHARS = 1500
 # Same limits as the approved design: no governance, workflow, dependency or data changes.
@@ -115,13 +116,19 @@ def collect(gh, repo: str, default_branch: str, reviewers: set[str], now: dateti
     return sorted(out, key=lambda f: (f["severity"], f["id"]))
 
 
-def repositories(worker) -> list[tuple[object, str, str]]:
+def _public_name(repo: dict) -> str:
+    """Run logs are public, so a private repository is not named there."""
+    return repo["full_name"] if repo.get("private") is False else "a private repository"
+
+
+def repositories(worker) -> list[tuple[object, str, str, str]]:
+    """Return (client, name, default branch, name for the log)."""
     found = []
     for owner in worker.owners:
         gh = worker.api(owner)
         for repo in (gh.pages("/installation/repositories", "repositories") if gh else []):
             if not repo.get("archived") and not repo.get("disabled") and repo.get("default_branch"):
-                found.append((gh, repo["full_name"], repo["default_branch"]))
+                found.append((gh, repo["full_name"], repo["default_branch"], _public_name(repo)))
     return found
 
 
@@ -277,7 +284,7 @@ def repair(worker, gh, repo: str, base: str, branch: str, findings: list[dict]) 
     hand_over(gh, repo, reserved, "An unattended agent must not repair these.", worker.autofix)
     batch = _mark(gh, repo, [f for f in findings if not f["reserved"]][:MAX_FINDINGS])
     if not batch:
-        return f"{repo}: {len(reserved)} finding(s) handed over" if reserved else f"{repo}: no write access, findings left"
+        return f"{len(reserved)} finding(s) handed over" if reserved else "no write access, findings left"
     try:
         result, detail = _attempt(worker, gh, repo, base, branch, batch)
     except (RuntimeError, OSError) as err:  # the checkout failed before the agent ran
@@ -286,7 +293,7 @@ def repair(worker, gh, repo: str, base: str, branch: str, findings: list[dict]) 
         _unmark(gh, repo, batch)
     elif result == "failed":
         hand_over(gh, repo, batch, f"The weekly repair failed: {detail}. It is not tried again.", worker.autofix)
-    return f"{repo}: {len(batch)} finding(s), {detail}"
+    return f"{len(batch)} finding(s), {detail}"
 
 
 def run(worker, *, env=None, now: datetime | None = None) -> None:
@@ -297,22 +304,22 @@ def run(worker, *, env=None, now: datetime | None = None) -> None:
         return
     branch = f"{BRANCH_PREFIX}{now:%Y-%m-%d}"
     queue = []
-    for gh, repo, base in repositories(worker):
+    for gh, repo, base, shown in repositories(worker):
         try:
             findings = collect(gh, repo, base, worker.reviewers, now)
         except Exception as err:  # one unreadable repository must not stop the others
-            worker.out(f"weekly review fix: {repo}: not read ({type(err).__name__})")
+            worker.out(f"weekly review fix: {shown}: not read ({type(err).__name__})")
             continue
         if findings:
-            queue.append((findings[0]["severity"], -len(findings), repo, gh, base, findings))
+            queue.append((findings[0]["severity"], -len(findings), repo, gh, base, shown, findings))
     queue.sort(key=lambda row: row[:3])
-    for _, _, repo, gh, base, findings in queue:
+    for _, _, repo, gh, base, shown, findings in queue:
         if worker.dry:
-            worker.out(f"weekly review fix: {repo}: {len(findings)} open finding(s)")
+            worker.out(f"weekly review fix: {shown}: {len(findings)} open finding(s)")
             continue
         if repaired_recently(gh, repo, worker.autofix, now):
             continue
         message = repair(worker, gh, repo, base, branch, findings)
-        worker.out(f"weekly review fix: {message}")
+        worker.out(f"weekly review fix: {shown}: {message if shown == repo else 'handled'}")
         if "no write access" not in message:
             return

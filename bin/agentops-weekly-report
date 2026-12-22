@@ -17,6 +17,7 @@ BIN_DIR = Path(__file__).resolve().parent
 if str(BIN_DIR.parent) not in sys.path:
     sys.path.insert(0, str(BIN_DIR.parent))
 
+from gates.github_read import read_json  # noqa: E402
 from gates.public_output import hidden_count, private_repositories, public_note, without_private  # noqa: E402
 from gates.ai_lane import lane_decision, trial_lines, trial_suffix  # noqa: E402
 
@@ -212,9 +213,7 @@ def gh_get_json(token: str, path: str):
             "User-Agent": "agentops-weekly-report/1.0",
         },
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        raw = resp.read().decode("utf-8")
-        return json.loads(raw) if raw else None
+    return read_json(req)[1]
 
 
 def gh_get_pages(token: str, path: str, key: str | None = None) -> list:

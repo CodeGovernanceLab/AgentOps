@@ -80,7 +80,7 @@ GitHub: CI checks + advisory AI review (e.g. Codex App)
   escalates to `needs-human` (Telegram decision card).
 - Weekly review follow-up (`gates/weekly_fix.py`): reviews are advice and never block
   a merge, so the same scheduled worker also collects P0 and P1 findings that the
-  configured reviewers left on pull requests merged in the last 30 days. It handles
+  configured reviewers left on pull requests merged in the last 90 days. It handles
   one repository per poll, most severe first, and opens at most one repair pull
   request per repository a week. Each finding gets one attempt,
   recorded as an "eyes" reaction on the review comment; a thumbs-down dismisses it.

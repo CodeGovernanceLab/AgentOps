@@ -22,7 +22,8 @@ def comment(cid, path="src/a.py", severity="P1", pr=7, **over):
 
 
 class FakeGitHub:
-    def __init__(self, comments, *, reaction_status=201, issue_status=201, pulls=(), head="feat/x"):
+    def __init__(self, comments, *, reaction_status=201, issue_status=201, pulls=(), head="feat/x", private=False):
+        self.private = private
         self.writes, self.reaction_status, self.issue_status, self.issues = [], reaction_status, issue_status, []
         self.routes = {
             f"/repos/{REPO}/pulls/7": {"merged_at": "2027-01-01T00:00:00Z", "base": {"ref": "main"}, "head": {"ref": head}},
@@ -37,7 +38,7 @@ class FakeGitHub:
 
     def pages(self, path, key=None):
         if path == "/installation/repositories":
-            return [{"full_name": REPO, "default_branch": "main"},
+            return [{"full_name": REPO, "default_branch": "main", "private": self.private},
                     {"full_name": "acme/old", "default_branch": "main", "archived": True}]
         if "/pulls/comments?" in path:
             return self.comments
@@ -196,6 +197,14 @@ class WeeklyFixTests(unittest.TestCase):
                 with mock.patch.object(fw.FixWorker, "run_once", return_value=[(outcome, "x")]):
                     fw.main([])
                 self.assertEqual(weekly.call_count, calls, outcome)
+
+    def test_the_public_log_does_not_name_a_private_repository(self):
+        for dry in (True, False):
+            self.run_week(FakeGitHub([comment(1, path="src/secret_name.py")], private=True), dry=dry)
+        self.assertEqual(len(self.lines), 2)
+        for line in self.lines:
+            self.assertIn("a private repository", line)
+            self.assertNotIn(REPO, line)
 
     def test_autoland_accepts_the_app_only_on_its_weekly_branches(self):
         coordinator = types.SimpleNamespace(autofix="agentops-autofix", is_author=lambda user: False)

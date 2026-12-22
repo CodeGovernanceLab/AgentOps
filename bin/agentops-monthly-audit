@@ -40,7 +40,8 @@ ROOT = BIN_DIR.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from gates.audit_budget import call_in_parallel, gateway_flagships, within_budget  # noqa: E402
+from gates.audit_budget import CANDIDATES_PER_OWNER, call_in_parallel, gateway_flagships, within_budget  # noqa: E402
+from gates.github_read import audit_candidates, read_json
 from gates.cross_vendor_review import (
     ANTHROPIC_MESSAGES_URL,
     DEFAULT_OPENCODE_GO_BASE_URL,
@@ -559,7 +560,7 @@ def format_audit_report(
     lines = [
         f"### AgentOps Monthly Multi-Model Audit ({days}d)",
         f"- Arbitration policy: `{ARBITRATION_POLICY}` (shared with QuantAIService monthly audit)",
-        f"- Auto-approved merges observed: **{total_auto_approved}**",
+        f"- Auto-approved merges looked up (random subset per owner): **{total_auto_approved}**",
         f"- Sampled & audited: **{len(results)}**",
         f"- Audit model vendors: **{', '.join(distinct_vendors) or 'rule-only (configure >=2 distinct vendors)'}**",
         f"- Flagged as potential missed RED: **{len(flagged)}**",
@@ -616,10 +617,7 @@ def gh_call_with_link(token: str, method: str, path: str, body=None):
     if data is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        link = resp.headers.get("Link") or "" if resp.headers else ""
-        raw = resp.read().decode("utf-8")
-        return resp.status, (json.loads(raw) if raw else None), link
+    return read_json(req)
 
 
 def gh_call(token: str, method: str, path: str, body=None):
@@ -699,7 +697,7 @@ def collect_auto_approved(
     days: int = 31,
     coordinator_login: str = "cgl-agent-coordinator",
     now_dt: dt.datetime | None = None,
-    token_fn=token_for,
+    token_fn=token_for, seed: str = "",
 ) -> list[dict]:
     now_dt = now_dt or dt.datetime.now(dt.timezone.utc)
     cutoff = now_dt - dt.timedelta(days=days)
@@ -711,7 +709,7 @@ def collect_auto_approved(
         token = token_fn(owner)
         q = f"is:pr is:merged user:{owner} merged:>={since_date}"
         found = gh_get_pages(token, f"/search/issues?q={urllib.parse.quote(q)}", key="items")
-        for it in found:
+        for it in audit_candidates(found, seed=seed, limit=CANDIDATES_PER_OWNER):
             repo = str(it.get("repository_url") or "").split("/repos/")[-1]
             num = it.get("number")
             if not repo or not isinstance(num, int) or (repo, num) in seen:
@@ -789,7 +787,7 @@ def main() -> int:
     models_standard = resolve_audit_endpoints(tier="standard", roster=roster)
     models_complex = resolve_audit_endpoints(tier="complex", roster=roster)
 
-    all_auto = collect_auto_approved(owners, days=days, coordinator_login=coordinator_login)
+    all_auto = collect_auto_approved(owners, days=days, coordinator_login=coordinator_login, seed=seed)
     tokens: dict[str, str] = {}
     results: list[dict] = []
     for item in within_budget(sample_auto_approved(all_auto, sample_size=sample_size, seed=seed)):
