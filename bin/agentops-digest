@@ -16,6 +16,7 @@ from pathlib import Path
 
 BIN_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BIN_DIR.parent))
+from gates.public_output import hidden_count, private_repositories, public_note, without_private  # noqa: E402
 from gates.daily import deliver_cards, live_checks
 
 API = "https://api.github.com"
@@ -84,8 +85,8 @@ def select_daily_red_digest_items(
         current = "needs-human" in labels and st.get("escalated_head") == head
         reason = str(st.get("escalated") or "") if current else ""
         tier = st.get("tier") or ("YELLOW" if st.get("yellow_escalated") else "RED")
-        daily = current and (st.get("card_urgency") == "daily_digest" or
-                             (tier == "YELLOW" and st.get("card_urgency") != "immediate"))
+        # The router sends only RED cards at once, whatever urgency Autoland stored for a YELLOW one.
+        daily = current and (tier == "YELLOW" or st.get("card_urgency") == "daily_digest")
         stalled = reason.lower().startswith(("no progress", "waiting on ci"))
         timeout = waiting_timed_out(st, head, now, ci_wait_timeout_hours)
         if not (daily or stalled or timeout):
@@ -498,7 +499,10 @@ def main() -> int:
         owner_tokens[owner.lower()] = token_for(owner)
         all_prs.extend(list_owner_open_prs(owner, owner_tokens[owner.lower()], repositories))
     needs_human, stalled = classify_prs(all_prs, stalled_hours=stalled_hours)
-    body = format_digest(needs_human, stalled, stalled_hours=stalled_hours)
+    # Run logs and summaries of this repository are public; Telegram gets the full list.
+    private = private_repositories(repositories)
+    body = public_note(format_digest(*without_private(private, needs_human, stalled), stalled_hours=stalled_hours),
+                       hidden_count(private, needs_human, stalled))
 
     def fetch_comments(repo: str, num: int) -> list[dict]:
         tok = owner_tokens.get(repo.split("/")[0].lower())
@@ -554,7 +558,7 @@ def main() -> int:
     print(body or "No actionable exceptions.")
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
-        summary = "\n\n".join(filter(None, (coordinator_summary(coordinator_items, now), body)))
+        summary = "\n\n".join(filter(None, (coordinator_summary(*without_private(private, coordinator_items), now), body)))
         if summary:
             with open(summary_path, "a", encoding="utf-8") as fh:
                 fh.write(summary + "\n")

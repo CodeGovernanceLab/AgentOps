@@ -22,6 +22,8 @@ import { routeDeploymentEvent } from "./deploy_events.js";
 export { resolveDeploymentApprovalAlert } from "./deploy_lookup.js";
 import { maybeBatchCard } from "./batch.js";
 import { ApprovalBatchStore, batchStoreClient } from "./batch_store.js";
+import { evaluateCronSignal } from "./cron_signal.js";
+export { resetRuntimeAlertState } from "./cron_signal.js";
 import {
   buildDecisionCardPayload,
   buildDeployApprovalCardPayload,
@@ -50,34 +52,6 @@ const DEFAULT_MAX_STALE_MINUTES = 150;
 const DEFAULT_ALERT_LOOKBACK_MINUTES = 130;
 const HEALTH_CRON = "7,37 * * * *";
 const LEGACY_RECONCILE_CRON = "23 */2 * * *";
-const cronSignalState = new Map();
-
-export function resetRuntimeAlertState() {
-  cronSignalState.clear();
-}
-
-export function evaluateCronSignal(signalKey, failed, nowMs = Date.now(), threshold = 2) {
-  const cur = cronSignalState.get(signalKey) || { failures: 0, alerted: false, lastAlertDay: "" };
-  const today = utcDayKey(nowMs, nowMs);
-  if (failed) {
-    cur.failures += 1;
-    if (cur.failures >= threshold && cur.lastAlertDay !== today) {
-      cur.alerted = true;
-      cur.lastAlertDay = today;
-      cronSignalState.set(signalKey, cur);
-      return { action: "alert", consecutiveFailures: cur.failures, threshold };
-    }
-    cronSignalState.set(signalKey, cur);
-    return { action: "suppress", consecutiveFailures: cur.failures, threshold };
-  }
-  const prior = cur.failures;
-  const wasAlerted = cur.alerted;
-  cronSignalState.set(signalKey, { failures: 0, alerted: false, lastAlertDay: cur.lastAlertDay });
-  if (wasAlerted && prior >= threshold) {
-    return { action: "recover", priorFailures: prior, threshold };
-  }
-  return { action: "suppress", priorFailures: 0, threshold };
-}
 
 // Map a webhook to the pull requests Autoland should evaluate.
 const REVIEW_RECEIPT_MARKERS = [
@@ -277,7 +251,7 @@ export async function checkAutolandWatchdog(env, fetchImpl = fetch, nowMs = Date
     maxStaleMinutes: env.AUTOLAND_MAX_STALE_MINUTES,
     lookbackMinutes: env.AUTOLAND_ALERT_LOOKBACK_MINUTES,
   });
-  const sig = evaluateCronSignal("autoland-watchdog-state", Boolean(msg), nowMs, 1);
+  const sig = await evaluateCronSignal(env, "autoland-watchdog-state", Boolean(msg), nowMs, 1);
   if (sig.action === "alert" && msg) {
     const alerted = await sendTelegramAlert(env, msg, fetchImpl);
     return { alerted, message: msg };
@@ -518,13 +492,13 @@ export default {
 async function scheduledHealth(env, cron, nowMs) {
   try {
     await dispatchHealth(env, cron);
-    const rec = evaluateCronSignal("cron-health-dispatch", false, nowMs, 2);
+    const rec = await evaluateCronSignal(env, "cron-health-dispatch", false, nowMs, 2);
     if (rec.action === "recover") {
       await sendTelegramAlert(env, formatAutolandCheck(env, "Health"));
     }
   } catch (err) {
     console.error("scheduled health dispatch failed:", String(err));
-    const sig = evaluateCronSignal("cron-health-dispatch", true, nowMs, 2);
+    const sig = await evaluateCronSignal(env, "cron-health-dispatch", true, nowMs, 2);
     if (sig.action === "alert") {
       try {
         await sendTelegramAlert(env, formatAutolandCheck(env, "Health", sig.consecutiveFailures, err));
@@ -555,13 +529,13 @@ async function scheduledReminder(env, controller) {
 async function scheduledWatchdog(env, nowMs) {
   try {
     await checkAutolandWatchdog(env, fetch, nowMs);
-    const rec = evaluateCronSignal("cron-watchdog", false, nowMs, 2);
+    const rec = await evaluateCronSignal(env, "cron-watchdog", false, nowMs, 2);
     if (rec.action === "recover") {
       await sendTelegramAlert(env, formatAutolandCheck(env, "Watchdog"));
     }
   } catch (err) {
     console.error("autoland watchdog failed:", String(err));
-    const sig = evaluateCronSignal("cron-watchdog", true, nowMs, 2);
+    const sig = await evaluateCronSignal(env, "cron-watchdog", true, nowMs, 2);
     if (sig.action === "alert") {
       try {
         await sendTelegramAlert(env, formatAutolandCheck(env, "Watchdog", sig.consecutiveFailures, err));
@@ -575,13 +549,13 @@ async function scheduledWatchdog(env, nowMs) {
 async function scheduledReconcile(env, cron, nowMs) {
   try {
     await dispatchReconcile(env, cron);
-    const rec = evaluateCronSignal("cron-reconcile-dispatch", false, nowMs, 2);
+    const rec = await evaluateCronSignal(env, "cron-reconcile-dispatch", false, nowMs, 2);
     if (rec.action === "recover") {
       await sendTelegramAlert(env, formatAutolandCheck(env, "Reconcile"));
     }
   } catch (err) {
     console.error("scheduled reconcile failed:", String(err));
-    const sig = evaluateCronSignal("cron-reconcile-dispatch", true, nowMs, 2);
+    const sig = await evaluateCronSignal(env, "cron-reconcile-dispatch", true, nowMs, 2);
     if (sig.action === "alert") {
       try {
         await sendTelegramAlert(env, formatAutolandCheck(env, "Reconcile", sig.consecutiveFailures, err));

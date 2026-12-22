@@ -36,7 +36,7 @@ function waitingPayload(over = {}) {
 function makeEnv(extra = {}) {
   return {
     ALLOWED_OWNERS: "QuantStrategyLab CodeGovernanceLab",
-    OWNER_LOGIN: "Pigbibi",
+    OWNER_LOGIN: "acme-owner",
     TELEGRAM_BOT_TOKEN: "tg-bot-token",
     TELEGRAM_CHAT_ID: "1001",
     TELEGRAM_OWNER_USER_ID: "2002",
@@ -84,7 +84,7 @@ test("deployment lookup returns a compact localized card with a clickable run li
     [`GET /repos/${REPO}/actions/runs/${RUN_ID}/pending_deployments`]: [
       {
         environment: { id: ENV_ID, name: ENV_NAME },
-        reviewers: [{ type: "User", reviewer: { id: 20649888, login: "Pigbibi" } }],
+        reviewers: [{ type: "User", reviewer: { id: 4242, login: "acme-owner" } }],
       },
     ],
     [`GET /repos/${REPO}/commits/${HEAD_SHA}/pulls`]: [
@@ -134,7 +134,7 @@ test("resolveDeploymentApprovalAlert suppresses cancelled, already approved, non
   const cancelledFetch = makeFakeGhFetch({
     [`GET /repos/${REPO}/actions/runs/${RUN_ID}`]: { id: RUN_ID, status: "completed", conclusion: "cancelled", head_sha: HEAD_SHA },
     [`GET /repos/${REPO}/actions/runs/${RUN_ID}/pending_deployments`]: [
-      { environment: { id: ENV_ID, name: ENV_NAME }, reviewers: [{ type: "User", reviewer: { login: "Pigbibi" } }] },
+      { environment: { id: ENV_ID, name: ENV_NAME }, reviewers: [{ type: "User", reviewer: { login: "acme-owner" } }] },
     ],
   });
   assert.equal(await resolveDeploymentApprovalAlert(env, waitingPayload(), cancelledFetch, "en", true), null);

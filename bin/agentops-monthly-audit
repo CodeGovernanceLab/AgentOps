@@ -829,7 +829,7 @@ def main() -> int:
         ))
 
     summary_md = format_audit_report(
-        results, total_auto_approved=len(all_auto), models=models_standard, days=days, include_private_details=True
+        results, total_auto_approved=len(all_auto), models=models_standard, days=days, include_private_details=False
     )
     print(summary_md)
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
