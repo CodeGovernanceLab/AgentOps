@@ -26,3 +26,25 @@ def find_dependabot_rebase_rejection(comments: list[dict[str, Any]], *, since: s
         if match:
             return f"Dependabot rejected rebase command ({match.group(0)})"
     return ""
+
+DEP_NAME_RE = re.compile(r"^\s*-\s+dependency-name:\s*[\"']?([^\s\"']+)[\"']?\s*$", re.I)
+UPDATE_TYPE_RE = re.compile(r"^\s*update-type:\s*version-update:semver-(patch|minor|major)\s*$", re.M | re.I)
+
+
+def parse_dependabot_entries(block: str) -> list[tuple[str, str | None]]:
+    entries: list[list[str | None]] = []
+    cur: list[str | None] | None = None
+    for line in block.splitlines():
+        m_dep = DEP_NAME_RE.match(line)
+        if m_dep:
+            cur = [m_dep.group(1).strip(), None]
+            entries.append(cur)
+            continue
+        m_type = UPDATE_TYPE_RE.match(line)
+        if m_type:
+            if cur is None or cur[1] is not None:
+                cur = ["", m_type.group(1).lower()]
+                entries.append(cur)
+            else:
+                cur[1] = m_type.group(1).lower()
+    return [(e[0] or "", e[1]) for e in entries]

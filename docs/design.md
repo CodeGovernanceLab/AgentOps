@@ -244,6 +244,14 @@ unreadable policy, or unknown keys), Autoland **defaults to `RED`**.
 | **YELLOW** | Governance changes that strictly tighten rules or only touch docs (without weakening mandatory rules), SHA-only pin bumps of trusted actions (`CodeGovernanceLab/PrGovernance`, `actions/*`, `github/*`, or default-branch configured `trusted_actions`), workflow version bumps, or adding an unprivileged read-only CI workflow | Auto-approve and merge without a card when CI is green **and** two independent AI reviewers from different vendors (Vendor A = Codex connector `openai`; Vendor B = non-OpenAI reviewer, preferring the central AI gateway `review` scenario) both report no HIGH/blocking finding on the same head. **Never loop** and **capped** (at most 1 review per vendor per `head_sha`, daily YELLOW cap, monthly budget ceiling; hitting any cap escalates immediately without queueing or retries) | No card when auto-approved (listed in weekly report); immediate single card showing `[YELLOW]` if either reviewer reports HIGH/blocking, they disagree, 2 distinct vendors cannot be verified, or a cap is hit (upgraded to `[RED]` if a reviewer flags `should_be_red`) |
 | **GREEN** | Ordinary code, ordinary docs, verified patch/minor dependency updates, and Coordinator-supervised business PRs (including IB/QPK funds-path code with positive GitHub push-activity proof from the Builder App or Owner and no unattended signal, which merge via `agent-approved` after CI passes; AI review remains advisory by default) | Existing Autoland auto-merge once CI and policy checks pass | No card; listed in the weekly merge report (`bin/agentops-weekly-report`, `.github/workflows/weekly-report.yml`) |
 
+**AI lane trial** (`gates/ai_lane.py`): on RED heads Autoland records what two
+vendors would decide, without changing approval, labels, cards or merges. Money
+and trading, secrets and IAM, owner paths, rule loosening, uncertain
+classification, new privileged workflows, deploys of trading repositories and the
+files that define approval rules always stay with the Owner. The second review runs only while the
+gateway caller has more than $5 left this month. The weekly report counts the
+results. Turning the lane into a real approval needs a separate Owner decision.
+
 For YELLOW, the gateway response must identify a known, distinct vendor.
 The canonical `x-gateway-vendor` must match the vendor derived from
 `x-gateway-model` on that call, including on fallback. Failed or unverifiable

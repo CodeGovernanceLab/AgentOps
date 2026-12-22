@@ -14,6 +14,11 @@ import urllib.request
 from pathlib import Path
 
 BIN_DIR = Path(__file__).resolve().parent
+if str(BIN_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(BIN_DIR.parent))
+
+from gates.ai_lane import lane_decision, trial_lines, trial_suffix  # noqa: E402
+
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 TELEGRAM_API = "https://api.telegram.org"
 STATE_MARK = "<!-- agentops-state "
@@ -87,6 +92,7 @@ def classify_merged_pr(pr: dict, state: dict, coordinator_login: str = "cgl-agen
         "review_vendors": sorted(set(vendors)),
         "reasons": [str(r) for r in (state.get("tier_reasons") or []) if str(r).strip()],
         "private": bool(pr.get("private")),
+        "ai_lane": lane_decision(state),
     }
 
 
@@ -123,6 +129,7 @@ def format_weekly_markdown(groups: dict[str, list[dict]], *, days: int = 7, loca
             f"\n- 🔴 Owner-approved merges: {len(groups['OWNER_APPROVED'])}"
         ),
     ]
+    lines += trial_lines(groups, zh=zh, prefix="- 🤖 ")
     if groups["GREEN"]:
         lines.append(f"\n#### 🟢 GREEN ({len(groups['GREEN'])})")
         for it in groups["GREEN"]:
@@ -141,7 +148,7 @@ def format_weekly_markdown(groups: dict[str, list[dict]], *, days: int = 7, loca
         for it in groups["OWNER_APPROVED"]:
             ref = f"{it['repo']}#{it['number']}"
             link = f"[{ref}]({it['url']})" if it["url"] else ref
-            lines.append(f"- {link} [{it['tier']}]: {it['title']} ({it['merged_at'][:10]})")
+            lines.append(f"- {link} [{it['tier']}]: {it['title']} ({it['merged_at'][:10]}){trial_suffix(it)}")
     return "\n".join(lines)
 
 
@@ -174,6 +181,7 @@ def format_weekly_telegram(groups: dict[str, list[dict]], *, days: int = 7, loca
         f"双审放行：{len(yellow)} 个" if zh else f"Dual review: {len(yellow)}",
         f"人工批准：{owner_count} 个" if zh else f"Owner approved: {owner_count}",
     ]
+    lines += trial_lines(groups, zh=zh)
     items = green + yellow
     limit = max(0, min(8, max_items))
     lines += [_weekly_item_line(item) for item in items[:limit]]
