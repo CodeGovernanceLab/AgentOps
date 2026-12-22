@@ -36,3 +36,14 @@ def gateway_flagships(env: dict) -> list[tuple[str, str, str, str, str]]:
         return []
     return [(f"gateway.{scenario}", f"{base}/v1/chat/completions", token, scenario, vendor)
             for scenario, vendor in GATEWAY_FLAGSHIPS]
+
+
+def answer_lines(results: list[dict]) -> list[str]:
+    """Say how many model answers were usable, so "0 flagged" is not read as "checked"."""
+    reviews = [review for r in results for review in ((r.get("consensus_report") or {}).get("reviews") or {}).values()]
+    usable = sum(review.get("status") == "completed" for review in reviews)
+    if not reviews:
+        return ["- Usable model answers: **none, rule check only**"]
+    lines = [f"- Usable model answers: **{usable} of {len(reviews)}**"]
+    errors = sorted({error for r in results for error in r.get("audit_errors") or []})
+    return lines + [f"- Warning: unusable answer: `{error}`" for error in errors[:5]]

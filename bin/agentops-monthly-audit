@@ -40,7 +40,7 @@ ROOT = BIN_DIR.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from gates.audit_budget import CANDIDATES_PER_OWNER, call_in_parallel, gateway_flagships, within_budget  # noqa: E402
+from gates.audit_budget import CANDIDATES_PER_OWNER, answer_lines, call_in_parallel, gateway_flagships, within_budget  # noqa: E402
 from gates.github_read import audit_candidates, read_json
 from gates.cross_vendor_review import (
     ANTHROPIC_MESSAGES_URL,
@@ -563,7 +563,7 @@ def format_audit_report(
         f"- Auto-approved merges looked up (random subset per owner): **{total_auto_approved}**",
         f"- Sampled & audited: **{len(results)}**",
         f"- Audit model vendors: **{', '.join(distinct_vendors) or 'rule-only (configure >=2 distinct vendors)'}**",
-        f"- Flagged as potential missed RED: **{len(flagged)}**",
+        *answer_lines(results), f"- Flagged as potential missed RED: **{len(flagged)}**",
     ]
     if len(distinct_vendors) < 2:
         lines.append(
