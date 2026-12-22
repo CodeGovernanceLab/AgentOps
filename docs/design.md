@@ -162,6 +162,13 @@ the optional emergency `AGENTOPS_POLICY_OVERRIDES` secret of this repository's
 immediately without a pull request. Both repo pointer and emergency JSON stay
 secrets so public run logs show `***` instead of private repository names.
 
+Owner overrides add to the workflow lists (`ops_dispatch`, `ops_toggle`,
+`agent_dispatch`) and the protection lists (`owner_paths`, `red_paths`,
+`funds_paths`, `unattended_funds_deny_paths`, `required_checks`) of the lower
+layers (`gates/policy_layers.py`). An empty list clears one on purpose. Every other
+value replaces the lower one. List a workflow in the repository itself, and use an
+override only for what must stay private.
+
 ## Verification workflows agents can run
 
 Agents cannot start workflows themselves (both Apps have `actions: read`), so
