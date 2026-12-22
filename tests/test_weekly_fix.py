@@ -186,6 +186,17 @@ class WeeklyFixTests(unittest.TestCase):
         wf.run(self.worker(gh, dry=True), env={}, now=NOW)
         self.assertEqual((len(self.lines), gh.writes), (1, []))
 
+    def test_the_worker_skips_it_after_a_repair_used_the_poll(self):
+        from unittest import mock
+
+        from test_fix_worker import fw
+        with mock.patch.object(fw.al, "load_config", return_value={"AGENTOPS_AGENT": "a@b"}), \
+                mock.patch.object(fw, "paused_notice", return_value=""), mock.patch.object(fw.weekly_fix, "run") as weekly:
+            for outcome, calls in (("error", 0), ("acted", 0), ("timeout", 0), ("skipped", 1)):
+                with mock.patch.object(fw.FixWorker, "run_once", return_value=[(outcome, "x")]):
+                    fw.main([])
+                self.assertEqual(weekly.call_count, calls, outcome)
+
     def test_autoland_accepts_the_app_only_on_its_weekly_branches(self):
         coordinator = types.SimpleNamespace(autofix="agentops-autofix", is_author=lambda user: False)
 

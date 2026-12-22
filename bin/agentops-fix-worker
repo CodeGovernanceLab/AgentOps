@@ -603,7 +603,7 @@ def main(argv: list[str]) -> int:
         return int(os.environ.get("GITHUB_EVENT_NAME") == "schedule")  # red poll: alerts at most once a day
     worker = FixWorker(cfg, dry=dry)
     results = worker.run_once(repo=args.repo, pr_num=args.pr, max_prs=args.max_prs, lease_hours=args.lease_hours)
-    if not args.repo and not any(outcome in ("acted", "timeout") for outcome, _ in results):
+    if not args.repo and not any(outcome != "skipped" for outcome, _ in results):
         weekly_fix.run(worker)  # one repair per poll: the job has 30 minutes
     return int(any(outcome == "error" for outcome, _ in results))
 
