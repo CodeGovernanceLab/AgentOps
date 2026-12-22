@@ -8,7 +8,7 @@ several roles; its local config lists them.
 | Identity | Kind | Who uses it | Can | Cannot |
 | --- | --- | --- | --- | --- |
 | Builder App | GitHub App, 1-hour tokens | supervised workstation coding agents via `AgentOpsBroker` (Claude Code, Codex, Antigravity, ...) | push branches, open and update pull requests, comment | merge to the default branch, dispatch workflows, change settings or secrets |
-| Autofix App (`agentops-autofix`) | GitHub App, 1-hour tokens | hosted `Builder autofix` workflow (`builder` environment) only | push fix commits to existing PR branches, read PRs, post/delete claim comments (`Contents: write`, `Issues: write`, `Pull requests: write`) | modify `.github/workflows/`, merge to default branch, dispatch workflows, change settings or secrets; never treated as supervised push proof on funds-path code |
+| Autofix App (`agentops-autofix`) | GitHub App, 1-hour tokens | hosted `Builder autofix` workflow (`builder` environment) only | push fix commits to existing PR branches, open one weekly repair PR per repository on `chore/weekly-cleanup-*`, read PRs, post/delete claim comments, react to review findings, open `needs-human` issues (`Contents: write`, `Issues: write`, `Pull requests: write`) | modify `.github/workflows/`, merge to default branch, dispatch workflows, change settings or secrets; never treated as supervised push proof on funds-path code |
 | Coordinator App | GitHub App, 1-hour tokens | the coordinator only | everything Builder can, plus add `agent-approved` and merge when checks are green | dispatch workflows, change settings, secrets, environments, or branch rules |
 | Owner | personal account | the owner | `owner-approved`, settings, secrets, IAM, deploys, money and trading switches | — |
 
