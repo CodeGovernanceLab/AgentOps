@@ -332,6 +332,11 @@ on the card.
   `(5s, 10s, 15s)` (`DEFAULT_MERGEABLE_RETRY_DELAYS`, configurable via
   `AGENTOPS_MERGEABLE_RETRY_DELAYS`) before waiting so transient GitHub
   recomputations do not stall merges.
+- A change that matches no workflow path filter gets no CI check at all. When no
+  check is required and none reported for 10 minutes, Autoland goes on if the
+  Owner approved this head, and otherwise asks with a Decision Card
+  (`gates/ci_wait.py`). It never merges on silence alone, because silence can also
+  mean broken CI. A missing required check or a running check still waits.
 - Telegram fallbacks: when `AGENTOPS_BRIEF_*` is unset or fails, Owner Decision
   Cards fall back cleanly to the PR author note; when interactive Telegram
   secrets are unset, cards retain plain-text next-step instructions; when
