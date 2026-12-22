@@ -33,7 +33,7 @@ export async function verifyDeployCallback(secret, token, repo, runId, nowSec = 
   }
   const expected = await signDeployCallback(secret, op, repo, runId, envId, head12, expSec);
   if (!constantTimeEqual(token, expected)) return { ok: false, error: "bad_token" };
-  if (nowSec > expSec) return { ok: false, error: "expired", op };
+  if (nowSec > expSec) return { ok: false, error: "expired", op, expSec, envId, headRef: head12 };
   return { ok: true, op, expSec, envId, headRef: head12 };
 }
 

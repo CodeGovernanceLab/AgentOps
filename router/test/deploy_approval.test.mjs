@@ -244,11 +244,12 @@ test("signed legacy buttons enforce Owner identity, two-step confirmation, TTL a
   assert.match(restored.text, /🚀 Deploy approval/);
   assert.equal(restored.reply_markup.inline_keyboard[0].length, 2);
 
-  // 4) Expired confirmation (> 5 min) -> rejected, zero GitHub calls.
+  // 4) Expired confirmation (> 5 min) -> reads only; the first step comes back.
   calls.length = 0;
   await handleTelegramWebhook(makeCbReq(confirmApproveData, step1Edit), env, fakeFetch, nowSec + 301);
-  assert.equal(calls.filter((c) => c.url.includes("api.github.com")).length, 0);
-  assert.match(calls.find((c) => c.url.endsWith("/answerCallbackQuery")).body.text, /expired/i);
+  assert.equal(calls.filter((c) => c.url.includes("api.github.com") && c.method !== "GET").length, 0);
+  assert.match(calls.find((c) => c.url.endsWith("/answerCallbackQuery")).body.text, /expired; nothing was done/i);
+  assert.match(calls.find((c) => c.url.endsWith("/editMessageText")).body.text, /🚀 Deploy approval/);
 
   // 5) Step 2 Confirm Approve -> calls POST /pending_deployments with per-org PAT and state=approved.
   calls.length = 0;

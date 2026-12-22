@@ -2,6 +2,7 @@ import { batchStoreClient } from "./batch_store.js";
 import { deployTarget, verifyDeployCallback } from "./deploy_card.js";
 import { allowedDeployment, FAILED, waitingTarget } from "./deploy_lookup.js";
 import { reviewDeployment } from "./deploy_store.js";
+import { expiredAsCancel, restoredText } from "./expired_confirm.js";
 
 function runStore(env, { repo, runId }) {
   return batchStoreClient(env, `deploy:${repo.toLowerCase()}#${runId}`);
@@ -54,7 +55,8 @@ export async function handleDeployCallback({ cb, env, fetchImpl, nowSec, secret,
     await answer(t.errUnauthorized, true);
     return new Response("forbidden\n", { status: 403 });
   }
-  const verified = await verifyDeployCallback(secret, cb.data, target.repo, target.runId, nowSec);
+  const token = await verifyDeployCallback(secret, cb.data, target.repo, target.runId, nowSec);
+  const verified = expiredAsCancel(token, nowSec) || token;
   if (!verified.ok) {
     const expired = locale === "zh" ? "按钮已过期" : "Button expired";
     await answer(verified.error === "expired" ? expired : t.errBadToken, verified.error !== "expired");
@@ -68,6 +70,8 @@ export async function handleDeployCallback({ cb, env, fetchImpl, nowSec, secret,
   const result = store
     ? await store.call("deployment", args)
     : await reviewDeployment(null, env, args, fetchImpl);
-  await answer(result.text, result.alert);
+  // A refused or stale card was not redrawn, so its own reason is shown.
+  const restored = Boolean(verified.restored && result.published);
+  await answer(restored ? restoredText(locale) : result.text, restored || result.alert);
   return ok();
 }

@@ -299,3 +299,47 @@ test("compact English and unknown environments use a bounded PR summary with no 
   ]);
   assert.equal(card.entities[0].url, url);
 });
+
+test("a late confirmation reviews nothing and restores a card that still works", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+  const w = fixture(t);
+  await w.wait();
+  const [card] = w.sendMessage;
+  for (const button of [0, 1]) {
+    await w.tap(card, button);
+    const confirm = w.last();
+    t.mock.timers.setTime(Date.now() + 301_000);
+    await w.tap(confirm, 0);
+    assert.equal(w.reviews.length, 0);
+    checkCard(w.last(), "🚀 部署待批");
+    assert.match(w.answerCallbackQuery.at(-1).text, /确认已超时，未执行任何操作/);
+    Object.assign(card, w.last());
+  }
+  await w.tap(card, 0);
+  await w.tap(w.last(), 0);
+  assert.equal(w.reviews.length, 1);
+  assert.equal(w.reviews[0].state, "approved");
+});
+
+test("a late confirmation on a finished, changed or replaced deployment keeps the real reason", async t => {
+  for (const change of [
+    w => { w.run.status = "completed"; w.run.conclusion = "cancelled"; w.pending = []; },
+    w => { w.pending = []; },
+    w => { w.run.head_sha = "b".repeat(40); },
+    (w, confirm) => { confirm.message_id += 1; },
+  ]) {
+    t.mock.timers.reset();
+    t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+    t.mock.restoreAll();
+    const w = fixture(t);
+    await w.wait();
+    await w.tap(w.sendMessage[0], 0);
+    const confirm = { ...w.last() };
+    change(w, confirm);
+    t.mock.timers.setTime(Date.now() + 301_000);
+    await w.tap(confirm, 0);
+    assert.equal(w.reviews.length, 0);
+    assert.ok(w.answerCallbackQuery.at(-1).text);
+    assert.doesNotMatch(w.answerCallbackQuery.at(-1).text, /卡片已恢复/, String(change));
+  }
+});
