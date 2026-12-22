@@ -192,6 +192,9 @@ in Telegram without opening GitHub:
 Security guarantees:
 - `Hold` acts immediately (reversible). `Approve & Merge` and `Close PR` require a
   two-step confirmation bound to the exact 40-char `head_sha` and expire after 5 minutes.
+- A tap on an expired single, batch or deployment confirmation does nothing except
+  restore the first step, for up to 72 hours. The late action is dropped, the live state
+  is read again where the card needs it, and approval still takes both steps.
 - Before acting, the router re-reads the live pull request from GitHub and refuses if
   the PR is no longer open or `head_sha` changed.
 - Batch approvals re-read and validate every PR immediately before its own write; a batch can be

@@ -20,6 +20,7 @@ import {
   tgApi,
 } from "./telegram.js";
 import { closedText, withStatus } from "./pr_state.js";
+import { expiredAsCancel, restoredText } from "./expired_confirm.js";
 
 const enc = new TextEncoder();
 const INITIAL_TTL_SEC = 72 * 3600;
@@ -153,7 +154,7 @@ export async function verifyBatchCallback(secret, token, nowSec = Math.floor(Dat
   if (!Number.isSafeInteger(ver) || !Number.isSafeInteger(expSec)) return { ok: false, error: "bad_token" };
   const expected = await signBatchCallback(secret, op, id, ver, expSec);
   if (!constantTimeEqual(token, expected)) return { ok: false, error: "bad_token" };
-  if (nowSec > expSec) return { ok: false, error: "expired", op };
+  if (nowSec > expSec) return { ok: false, error: "expired", op, id, ver, expSec };
   return { ok: true, op, id, ver, expSec };
 }
 
@@ -486,7 +487,8 @@ async function showBatchConfirmation(batch, locale, secret, nowSec, edit) {
 export async function handleBatchCallback({ cb, env, fetchImpl, nowSec, secret, locale, owners, answer, edit }) {
   const t = COPY[locale];
   const ok = () => new Response("ok\n", { status: 200 });
-  const verified = await verifyBatchCallback(secret, cb.data, nowSec);
+  const token = await verifyBatchCallback(secret, cb.data, nowSec);
+  const verified = expiredAsCancel(token, nowSec) || token;
   if (!verified.ok) {
     await answer(verified.error === "expired" ? t.errExpired : t.errBadToken, true);
     return ok();
@@ -511,7 +513,7 @@ export async function handleBatchCallback({ cb, env, fetchImpl, nowSec, secret, 
     const got = await store.call("batch_get", { id, nowSec });
     if (!got.ok) return refuse(got);
     await edit(renderBatchText(got.batch, locale), await buildBatchKeyboard(got.batch, secret, locale, nowSec));
-    await answer(t.toastCancelled);
+    await answer(verified.restored ? restoredText(locale) : t.toastCancelled, Boolean(verified.restored));
     return ok();
   }
 

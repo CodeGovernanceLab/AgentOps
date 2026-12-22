@@ -3,6 +3,7 @@
 import { closedText, prHeading, withStatus } from "./pr_state.js";
 import { handleBatchCallback, updatePrCards } from "./batch.js";
 import { handleDeployCallback } from "./deploy_events.js";
+import { expiredAsCancel, restoredText } from "./expired_confirm.js";
 import { addOwnerApprovedLabel, callbackMethods, clip, displayLine, constantTimeEqual, ghPat, resolveLocale, resolveOwnerPat } from "./telegram_api.js";
 export * from "./telegram_api.js";
 export { buildDeployApprovalCardPayload, buildDeployInitialKeyboard, signDeployCallback, verifyDeployCallback } from "./deploy_card.js";
@@ -145,7 +146,7 @@ export async function verifyCallback(secret, token, repo, pr, headSha, nowSec = 
     if (!Number.isSafeInteger(expSec)) return { ok: false, error: "bad_token" };
     const expected = await signCallback(secret, op, repo, pr, head12, expSec);
     if (!constantTimeEqual(token, expected)) return { ok: false, error: "bad_token" };
-    if (nowSec > expSec) return { ok: false, error: "expired", op };
+    if (nowSec > expSec) return { ok: false, error: "expired", op, expSec, headRef: head12 };
     return { ok: true, op, expSec, headRef: head12 };
   }
   return verifyLegacyCallback(secret, parts, repo, pr, headSha, nowSec);
@@ -162,7 +163,7 @@ async function verifyLegacyCallback(secret, parts, repo, pr, headSha, nowSec) {
     const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
     const legacyMac = hex(await crypto.subtle.sign("HMAC", key, enc.encode(`${op}|${repo}|${pr}|${headSha}|${expSec}`))).slice(0, 16);
     if (!constantTimeEqual(mac, legacyMac)) return { ok: false, error: "bad_token" };
-    if (nowSec > expSec) return { ok: false, error: "expired", op };
+    if (nowSec > expSec) return { ok: false, error: "expired", op, expSec, headRef: headSha };
     return { ok: true, op, expSec, headRef: headSha };
   }
   return { ok: false, error: "bad_token" };
@@ -454,7 +455,8 @@ async function handlePrCallback(ctx) {
     return new Response("forbidden\n", { status: 403 });
   }
 
-  const verified = await verifyCallback(secret, cb.data, target.repo, target.pr, target.headSha, nowSec);
+  const token = await verifyCallback(secret, cb.data, target.repo, target.pr, target.headSha, nowSec);
+  const verified = expiredAsCancel(token, nowSec) || token;
   if (!verified.ok) {
     await answer(verified.error === "expired" ? t.errExpired : t.errBadToken, true);
     return new Response("ok\n", { status: 200 });
@@ -543,7 +545,7 @@ async function applyPrAction(ctx) {
       nowSec,
     );
     await edit(baseText, kb);
-    await answer(t.toastCancelled);
+    await answer(verified.restored ? restoredText(locale) : t.toastCancelled, Boolean(verified.restored));
     return new Response("ok\n", { status: 200 });
   }
 
