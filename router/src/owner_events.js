@@ -58,6 +58,8 @@ function logSkip(reason, target, event) {
   console.info(`owner_notify_skip event=${event} repo=${target.repo} pr=${target.pr} head=${head} reason=${reason}`);
 }
 
+// Returns undefined when a send was tried and did not work: the same route retries it, and
+// the caller must not send a second kind of card for the same event.
 async function deliverOnce(env, card, deliver, fetchImpl, event) {
   const delivery = await reserveDecision(env, card.meta, card.heading, fetchImpl);
   if (!delivery) {
@@ -67,10 +69,10 @@ async function deliverOnce(env, card, deliver, fetchImpl, event) {
   const sent = await deliver(env, card, card.locale, true);
   if (sent === null) {
     logSkip("unknown_receipt", { repo: card.meta.repo, pr: card.meta.pr, head: card.meta.head_sha }, event);
-    return false; // Unknown receipt. Keep only the short sending reservation.
+    return undefined; // Unknown receipt. Keep only the short sending reservation.
   }
   await delivery.finish(sent ? "sent" : "release");
-  return sent;
+  return sent || undefined;
 }
 
 function enabled(env, repo) {
@@ -112,11 +114,12 @@ export async function routeOwnerEvents(event, p, env, card, deliver, fetchImpl =
   if (!api) return null;
   const list = await targets(api, env, event, p);
   if (!list.length) return null;
-  let sent = false;
+  let sent = false, failed = false;
   for (const target of list) {
     const handled = await notifyTarget(env, api, { repo, ...target }, card, deliver, fetchImpl, event);
     sent ||= Boolean(handled);
+    failed ||= handled === undefined;
   }
   if (!sent && card && !card.canApprove) return null;
-  return sent;
+  return sent || (failed ? undefined : false);
 }

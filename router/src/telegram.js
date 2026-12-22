@@ -260,22 +260,22 @@ export function decisionCard({ meta, tier, repo, pr, url, title, authorNote, rea
   return { text, heading, repo, pr, summary, risk, meta, tier, url, canApprove, isPr, locale };
 }
 
-function immediateTier(body, meta) {
+// Only an urgent RED card may make a sound. A YELLOW or non-urgent RED one arrives silently
+// with the same buttons, and the daily digest repeats what is still open. GREEN is in the
+// weekly report only. Returns { tier, silent }, or null while the checks are not green.
+function cardDelivery(body, meta) {
   const rawTierField = cardField(body, "Notification tier");
   const tier = rawTierField ? normalizeTier(rawTierField.split(/\s+/)[0]) : (meta?.tier ? normalizeTier(meta.tier) : "RED");
-  // Strict Owner rule: immediate Telegram cards are ONLY for RED-immediate with green CI.
-  // GREEN goes to weekly report only; YELLOW escalations and non-urgent RED batch into the ONE daily digest.
-  if (tier !== "RED") return null;
-  if (meta?.urgency === "daily_digest") return null;
+  if (tier !== "RED" && tier !== "YELLOW") return null;
   if (meta?.ci_passed === false) return null;
   const ciChecksField = cardField(body, "CI checks");
   if (ciChecksField && (/\b[1-9]\d*\s*failed\b/i.test(ciChecksField) || /\b(?:pending|waiting)\b/i.test(ciChecksField))) {
     return null;
   }
-  return tier;
+  return { tier, silent: tier !== "RED" || meta?.urgency === "daily_digest" };
 }
 
-export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGIN, localeRaw = "en", interactive = false) {
+export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINATOR_LOGIN, localeRaw = "en", interactive = false, silent = false) {
   const c = p.comment;
   const issue = p.issue;
   if (p.action !== "created" || !c || !issue) return null;
@@ -287,16 +287,17 @@ export function buildDecisionCardPayload(p, coordinatorLogin = DEFAULT_COORDINAT
   const locale = resolveLocale(localeRaw);
   const reason = head[1];
   if (/^(no progress|waiting on CI)\b/i.test(reason)) return null;
-  return decisionPayload(p, body, locale, reason, interactive);
+  return decisionPayload(p, body, locale, reason, interactive, silent);
 }
 
-function decisionPayload(p, body, locale, reason, interactive) {
+function decisionPayload(p, body, locale, reason, interactive, silent) {
   const issue = p.issue;
   const action = cardField(body, "Action / rollback");
   const repo = p.repository.full_name;
   const meta = parseDecisionMeta(body);
-  const tier = immediateTier(body, meta);
-  if (!tier) return null;
+  const delivery = cardDelivery(body, meta);
+  if (delivery?.silent !== silent) return null;
+  const { tier } = delivery;
   const canApprove = /Add `owner-approved`/i.test(action);
   const indepBrief = cardField(body, "Independent diff brief");
   const authorNote = cardField(body, "Author note") || cardField(body, "Decision summary");
