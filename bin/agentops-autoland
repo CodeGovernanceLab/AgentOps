@@ -115,16 +115,6 @@ FLAKE_RE = re.compile(
 RUN_LABEL = "agentops:run/"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from gates.cross_vendor_review import (
-    build_diff_excerpt,
-    evaluate_receipt_verdict,
-    evaluate_yellow_quorum,
-    parse_vendor_map,
-    resolve_vendor,
-    resolve_yellow_vendor_b_candidates,
-    run_api_reviewer,
-)
-from gates import ai_lane
 from gates.base_update import gate_base_update, only_base_outdated, update_behind_branch
 from gates.ci_wait import wait_for_ci
 from gates.clearing_label import clear_label
@@ -148,7 +138,6 @@ from gates.notification_tier import (
     classify_pr_tier,
     classify_red_urgency,
     collect_cursor_pages,
-    is_funds_path_repo,
     is_real_workflow_uses_line,
     is_trusted_action,
     matches_unattended_funds_deny_list,
@@ -452,30 +441,17 @@ def send_telegram_alert(token: str, chat_id: str, text: str) -> bool:
 
 class Coordinator:
     def __init__(self, cfg: dict, token_fn=mint, client=GitHub, dry=False, out=print,
-                 callback_fn=None, brief_fn=None, sleep_fn=time.sleep, notify_fn=None,
-                 yellow_review_fn=None, yellow_usage_fn=None):
+                 callback_fn=None, brief_fn=None, sleep_fn=time.sleep, notify_fn=None):
         self.cfg, self.token_fn, self.client, self.dry, self.out = cfg, token_fn, client, dry, out
         self.callback_fn = callback_fn
         self.brief_fn = brief_fn
         self._sleep = sleep_fn
         self.notify_fn = notify_fn
-        self.yellow_review_fn = yellow_review_fn
-        self.yellow_usage_fn = yellow_usage_fn
         self.ai_gateway_url = (cfg.get("AI_GATEWAY_URL") or "").strip().rstrip("/")
         self.ai_gateway_token = (cfg.get("AI_GATEWAY_TOKEN") or "").strip()
         self.brief_api_url = (cfg.get("AGENTOPS_BRIEF_API_URL") or "").strip()
         self.brief_api_key = (cfg.get("AGENTOPS_BRIEF_API_KEY") or "").strip()
         self.brief_model = (cfg.get("AGENTOPS_BRIEF_MODEL") or "deepseek-flash").strip()
-        self.reviewer_vendors = parse_vendor_map(cfg.get("AGENTOPS_REVIEWER_VENDORS") or "")
-        try:
-            self.yellow_daily_cap = max(0, int(cfg.get("AGENTOPS_YELLOW_DAILY_CAP") or 10))
-        except ValueError:
-            self.yellow_daily_cap = 10
-        try:
-            self.yellow_monthly_budget_usd = max(0.0, float(cfg.get("AGENTOPS_YELLOW_MONTHLY_BUDGET_USD") or 5.0))
-        except ValueError:
-            self.yellow_monthly_budget_usd = 5.0
-        self._session_yellow_reviews: list[dict] = []
         self._required_checks_cache: dict[tuple[str, str], list[str]] = {}
         try:
             self.ci_wait_timeout_hours = max(0.0, float(cfg.get("AGENTOPS_CI_WAIT_TIMEOUT_HOURS") or DEFAULTS["ci_wait_timeout_hours"]))
@@ -661,82 +637,6 @@ class Coordinator:
         )
         merged["_owner_approval_paths"] = list((private_policy or public_policy or {}).get("owner_approval_paths") or [])
         return merged
-
-    def _yellow_usage_snapshot(
-        self,
-        now_dt: datetime,
-        *,
-        current_repo: str = "",
-        current_pr: int = 0,
-        current_st: dict | None = None,
-    ) -> tuple[int | None, float | None, str]:
-        """Compute (today_yellow_reviews, month_yellow_cost_usd, error) for cap enforcement.
-
-        Fails closed (returns error) if durable usage cannot be verified.
-        """
-        if self.yellow_usage_fn is not None:
-            try:
-                cnt, cost = self.yellow_usage_fn(now_dt)
-                return max(0, int(cnt)), max(0.0, float(cost)), ""
-            except Exception as err:
-                return None, None, f"YELLOW usage check failed ({type(err).__name__})"
-
-        today_prefix = now_dt.strftime("%Y-%m-%d")
-        month_prefix = now_dt.strftime("%Y-%m")
-        month_start = now_dt.strftime("%Y-%m-01")
-        entries: dict[tuple, dict] = {}
-
-        def _add(item: dict, default_repo: str = "", default_pr: int = 0) -> None:
-            if not isinstance(item, dict):
-                return
-            at = str(item.get("at") or "").strip()
-            if not at.startswith(month_prefix):
-                return
-            key = (
-                str(item.get("repo") or default_repo),
-                int(item.get("pr") or default_pr or 0),
-                str(item.get("sha") or ""),
-                str(item.get("vendor") or item.get("slot") or ""),
-                at,
-            )
-            entries[key] = item
-
-        for item in self._session_yellow_reviews:
-            _add(item)
-        if isinstance(current_st, dict):
-            for item in (current_st.get("yellow_review_log") or []):
-                _add(item, current_repo, current_pr)
-
-        for owner in self.owners:
-            gh = self.api(owner)
-            if gh is None:
-                continue
-            q = f"is:pr user:{owner} commenter:app/{self.coordinator} updated:>={month_start}"
-            try:
-                data = gh.get(f"/search/issues?q={urllib.parse.quote(q)}&per_page=50&page=1")
-            except (ApiError, urllib.error.URLError, TimeoutError) as err:
-                return None, None, f"unable to verify YELLOW cap/budget usage ({type(err).__name__})"
-            items = (data or {}).get("items", []) if isinstance(data, dict) else []
-            for it in items:
-                if not isinstance(it, dict):
-                    continue
-                repo_url = str(it.get("repository_url") or "")
-                if "/repos/" not in repo_url:
-                    continue
-                r_name = repo_url.split("/repos/", 1)[1]
-                p_num = int(it.get("number") or 0)
-                if not p_num or (r_name.lower() == current_repo.lower() and p_num == current_pr):
-                    continue
-                try:
-                    _, other_st = self.state(gh, r_name, p_num)
-                except (ApiError, urllib.error.URLError, TimeoutError) as err:
-                    return None, None, f"unable to read YELLOW usage log on {r_name}#{p_num} ({type(err).__name__})"
-                for rec in (other_st.get("yellow_review_log") or []):
-                    _add(rec, r_name, p_num)
-
-        today_count = sum(1 for item in entries.values() if str(item.get("at") or "").startswith(today_prefix))
-        month_cost = sum(max(0.0, float(item.get("cost_usd") or 0.0)) for item in entries.values())
-        return today_count, round(month_cost, 6), ""
 
     def file_text(self, gh, repo: str, path: str, ref: str) -> str | None:
         data = gh.get(f"/repos/{repo}/contents/{path}?ref={urllib.parse.quote(ref, safe='')}")
@@ -1530,7 +1430,7 @@ class Coordinator:
                         runs=runs, found=None, comments=comments,
                         dependabot_kind=dependabot_kind, pr_files=pr_files, tier_info=tier_info,
                     )
-                # YELLOW Dependabot PR (e.g. trusted action SHA bump) proceeds through normal YELLOW review quorum.
+                # YELLOW Dependabot PR (e.g. trusted action SHA bump) merges once its checks pass.
             elif dependabot_kind is not None and pol.get("dependabot_major") == "owner" and not self.is_owner_approved(gh, repo, n, sha, labels, statuses, st=st, pr=pr):
                 return self.escalate(
                     gh, repo, n, labels, cid, st, f"Dependabot {dependabot_kind} update needs the owner",
@@ -1574,18 +1474,6 @@ class Coordinator:
             tier_info, pr_files = self.classify_pr(
                 gh, repo, n, pr, pol, statuses, dependabot_kind=dependabot_kind, comments=comments
             )
-            if tier_info["tier"] == TIER_YELLOW:
-                # Never loop on YELLOW review findings: escalate immediately as a single card.
-                st["yellow_escalated"] = True
-                return self.escalate(
-                    gh, repo, n, labels, cid, st,
-                    "YELLOW AI reviewer reported HIGH/blocking finding (no re-review loop)",
-                    found,
-                    context={
-                        "pr": pr, "runs": runs, "statuses": statuses, "found": found,
-                        "pr_files": pr_files, "tier": TIER_YELLOW, "tier_reasons": tier_info["reasons"],
-                    },
-                )
             if tier_info["tier"] == TIER_RED and not self.is_owner_approved(gh, repo, n, sha, labels, statuses, st=st, pr=pr):
                 reason = "; ".join(tier_info["reasons"][:3]) if tier_info["reasons"] else "classified as RED; owner approval needed"
                 return self.escalate(
@@ -2636,277 +2524,6 @@ class Coordinator:
         )
         return tier_info, files
 
-    def _receipt_verdicts(self, gh, repo, n, sha, comments, pol, blocking_threshold="P1") -> list[dict]:
-        return [
-            evaluate_receipt_verdict(
-                login, review, body, posted, sha=sha, now_dt=now(),
-                max_age_hours=pol.get("_review_age_hours", 168),
-                blocking_threshold=blocking_threshold, vendor_map=self.reviewer_vendors,
-            )
-            for login, review, body, posted in self.head_receipt_entries(gh, repo, n, sha, comments)
-        ]
-
-    def _trial_ai_lane(self, gh, repo, n, sha, st, pol, comments, tier_info, pr_files) -> None:
-        """Record what the AI approval lane would decide on a RED head; never affects this evaluation."""
-        if tier_info["tier"] != TIER_RED or self.dry:
-            return
-        try:
-            st["ai_lane"] = ai_lane.trial_record(
-                st.get("ai_lane"), sha=sha, tier_info=tier_info, pr_files=pr_files,
-                funds_repo=is_funds_path_repo(repo, pol),
-                receipts=self._receipt_verdicts(gh, repo, n, sha, comments, pol),
-                second_review_fn=lambda: ai_lane.second_review(
-                    self.cfg, repo=repo, n=n, tier_info=tier_info, pr_files=pr_files, redact_fn=self._redact_diff),
-            )
-        except Exception as err:  # a trial must never stop a real decision
-            self.out(f"{repo}#{n}: AI lane trial skipped ({type(err).__name__})")
-
-    def evaluate_yellow_review(
-        self,
-        gh,
-        repo: str,
-        n: int,
-        pr: dict,
-        labels: set[str],
-        cid,
-        st: dict,
-        pol: dict,
-        runs: list[dict],
-        statuses: dict,
-        comments: list[dict],
-        tier_info: dict,
-        pr_files: list[dict],
-        card_ctx: dict,
-    ) -> tuple[str, object]:
-        """Enforce YELLOW dual-vendor AI review quorum on the current head without looping."""
-        sha = pr["head"]["sha"]
-        if st.get("yellow_escalated"):
-            return (
-                "stop",
-                self.escalate(
-                    gh, repo, n, labels, cid, st,
-                    "YELLOW review previously escalated on this PR; owner approval required (no re-review loop)",
-                    context=card_ctx,
-                ),
-            )
-
-        risk_m = re.match(r"(R[0-2]):", (statuses.get("risk-gate") or {}).get("description") or "")
-        blocking_threshold = "P1"
-        if pol.get("ai_review") == "required":
-            pol_thr = review_threshold(pol, risk_m.group(1) if risk_m else None)
-            if SEVERITY.get(pol_thr, 1) > SEVERITY["P1"]:
-                blocking_threshold = pol_thr
-
-        gh_verdicts = self._receipt_verdicts(gh, repo, n, sha, comments, pol, blocking_threshold)
-        cached_map = st.setdefault("yellow_reviews", {})
-        cached_api_verdicts = list(cached_map.get(sha) or [])
-
-        q = evaluate_yellow_quorum(gh_verdicts + cached_api_verdicts)
-        if q["decision"] == "approve":
-            return "approve", q["vendors"]
-        if q["decision"] == "escalate_red":
-            st["yellow_escalated"] = True
-            red_cats = list(dict.fromkeys([*(card_ctx.get("categories") or []), "should_be_red"]))
-            red_ctx = {**card_ctx, "tier": TIER_RED, "categories": red_cats, "urgency": URGENCY_IMMEDIATE}
-            return "stop", self.escalate(gh, repo, n, labels, cid, st, q["reason"], q["blockers"], context=red_ctx)
-        if q["decision"] == "escalate_yellow":
-            st["yellow_escalated"] = True
-            return "stop", self.escalate(gh, repo, n, labels, cid, st, q["reason"], q["blockers"], context=card_ctx)
-        if q["decision"] == "wait":
-            wait_min = float(pol.get("ai_review_wait_minutes", 30))
-            if st.get("ai_head") != sha:
-                st["ai_head"], st["ai_since"] = sha, iso(now())
-            elapsed = now() - parse_iso(st["ai_since"])
-            if wait_min > 0 and elapsed < timedelta(minutes=wait_min):
-                return "stop", self.waiting(gh, repo, n, labels, cid, st, pol, q["reason"])
-            st["yellow_escalated"] = True
-            return (
-                "stop",
-                self.escalate(
-                    gh, repo, n, labels, cid, st,
-                    f"YELLOW AI reviewer timed out ({q['reason']})",
-                    context=card_ctx,
-                ),
-            )
-
-        # Wait once per head for configured GitHub reviewer bots (e.g. Codex connector) before concluding.
-        completed_gh = [v for v in gh_verdicts if v.get("state") == "approve"]
-        wait_min = float(pol.get("ai_review_wait_minutes", 30))
-        if self.reviewers and not completed_gh and wait_min > 0:
-            if st.get("ai_head") != sha:
-                st["ai_head"], st["ai_since"] = sha, iso(now())
-                self.save_state(gh, repo, n, cid, st, "waiting: YELLOW cross-vendor AI reviewer receipt")
-                return "stop", "wait"
-            if now() - parse_iso(st["ai_since"]) < timedelta(minutes=wait_min):
-                return "stop", "wait"
-
-        existing_vendors = {v["vendor"] for v in (gh_verdicts + cached_api_verdicts) if v.get("vendor")}
-        already_ran_reviewers = {v.get("reviewer") for v in cached_api_verdicts}
-        already_ran_vendors = {v.get("vendor") for v in cached_api_verdicts if v.get("vendor")}
-        gateway_attempted = any(v.get("source_slot") == "gateway.review" for v in cached_api_verdicts)
-        # The usage log can outlive the cache or record a discarded review. It can veto a retry, never vote.
-        for entry in (st.get("yellow_review_log") or []):
-            if entry.get("sha") != sha[:12]:
-                continue
-            if entry.get("slot") == "gateway.review":
-                gateway_attempted = True
-            elif not entry.get("discarded"):
-                continue
-            if entry.get("vendor"):
-                already_ran_vendors.add(entry["vendor"])
-
-        approved_now = {v["vendor"] for v in (gh_verdicts + cached_api_verdicts) if v.get("state") == "approve" and v.get("vendor")}
-        needed = max(0, 2 - len(approved_now))
-        skipped_notes: list[str] = []
-        if needed > 0:
-            if self.dry:
-                return "stop", self.say(repo, n, "dry-run: YELLOW needs second-vendor AI review")
-            now_dt = now()
-            today_count, month_cost, usage_err = self._yellow_usage_snapshot(
-                now_dt, current_repo=repo, current_pr=n, current_st=st
-            )
-            if usage_err:
-                st["yellow_escalated"] = True
-                return "stop", self.escalate(gh, repo, n, labels, cid, st, usage_err, context=card_ctx)
-            if today_count >= self.yellow_daily_cap:
-                st["yellow_escalated"] = True
-                return (
-                    "stop",
-                    self.escalate(
-                        gh, repo, n, labels, cid, st,
-                        f"YELLOW daily review cap reached ({today_count}/{self.yellow_daily_cap}); escalating to Owner without retry",
-                        context=card_ctx,
-                    ),
-                )
-            remaining_budget = max(0.0, self.yellow_monthly_budget_usd - float(month_cost or 0.0))
-            prompt_chars = len(build_diff_excerpt(pr_files, redact_fn=self._redact_diff)) + 600
-            raw_candidates, skipped_notes, budget_blocked = resolve_yellow_vendor_b_candidates(
-                self.cfg,
-                exclude_vendors=existing_vendors | already_ran_vendors,
-                remaining_budget_usd=remaining_budget,
-                prompt_chars=prompt_chars,
-            )
-            candidate_endpoints = [
-                ep for ep in raw_candidates
-                if ep["vendor"] not in already_ran_vendors
-                and f"{ep['vendor']}:{ep['model']}" not in already_ran_reviewers
-                and not (gateway_attempted and ep["source_slot"] == "gateway.review")
-            ]
-            if not candidate_endpoints and budget_blocked:
-                st["yellow_escalated"] = True
-                return (
-                    "stop",
-                    self.escalate(
-                        gh, repo, n, labels, cid, st,
-                        f"YELLOW monthly review budget ceiling reached (${month_cost:.4f}/${self.yellow_monthly_budget_usd:.2f}); escalating to Owner without retry",
-                        skipped_notes[:3],
-                        context=card_ctx,
-                    ),
-                )
-            if candidate_endpoints:
-                ci_txt = self._ci_brief_summary(runs, statuses)
-                for ep in candidate_endpoints:
-                    if needed == 0:
-                        break
-                    if ep["vendor"] in already_ran_vendors:
-                        continue
-                    if today_count >= self.yellow_daily_cap:
-                        st["yellow_escalated"] = True
-                        return (
-                            "stop",
-                            self.escalate(
-                                gh, repo, n, labels, cid, st,
-                                f"YELLOW daily review cap reached ({today_count}/{self.yellow_daily_cap}); escalating to Owner without retry",
-                                context=card_ctx,
-                            ),
-                        )
-                    est_cost = float(ep.get("estimated_cost_usd") or 0.0)
-                    if (month_cost + est_cost) > self.yellow_monthly_budget_usd + 1e-9:
-                        st["yellow_escalated"] = True
-                        return (
-                            "stop",
-                            self.escalate(
-                                gh, repo, n, labels, cid, st,
-                                f"YELLOW monthly review budget ceiling reached (${month_cost:.4f}/${self.yellow_monthly_budget_usd:.2f}); escalating to Owner without retry",
-                                context=card_ctx,
-                            ),
-                        )
-                    verdict = run_api_reviewer(
-                        ep,
-                        repo=repo,
-                        pr_num=n,
-                        tier_reasons=tier_info.get("reasons") or [],
-                        pr_files=pr_files,
-                        ci_summary=ci_txt,
-                        blocking_threshold=blocking_threshold,
-                        redact_fn=self._redact_diff,
-                        review_fn=self.yellow_review_fn,
-                    )
-                    at_iso = iso(now())
-                    log_entry = {
-                        "at": at_iso,
-                        "repo": repo,
-                        "pr": n,
-                        "sha": sha[:12],
-                        "vendor": verdict.get("vendor") or ep["vendor"],
-                        "model": verdict.get("reported_model") or ep["model"],
-                        "slot": ep.get("source_slot") or "",
-                        "cost_usd": round(est_cost, 6),
-                    }
-                    review_log = st.setdefault("yellow_review_log", [])
-                    review_log.append(log_entry)
-                    if len(review_log) > 30:
-                        del review_log[:-30]
-                    self._session_yellow_reviews.append(log_entry)
-                    today_count += 1
-                    month_cost = round(month_cost + est_cost, 6)
-                    # The PR files endpoint is not pinned to a SHA. Charge the attempt
-                    # but discard the verdict unless the head still matches.
-                    try:
-                        current_sha = gh.get(f"/repos/{repo}/pulls/{n}")["head"]["sha"]
-                    except Exception:
-                        current_sha = None
-                    if not current_sha or current_sha != sha:
-                        log_entry["discarded"] = True
-                        self.save_state(gh, repo, n, cid, st, "YELLOW review discarded: PR head changed or unavailable")
-                        return "stop", "wait"
-                    verdict["at"] = at_iso
-                    cached_api_verdicts.append(verdict)
-                    cached_map[sha] = cached_api_verdicts
-                    # Keep cached review history bounded to recent heads.
-                    if len(cached_map) > 5:
-                        for old_k in list(cached_map.keys())[:-5]:
-                            cached_map.pop(old_k, None)
-                    if verdict.get("state") == "skipped":
-                        skipped_notes.insert(0, f"{ep['source_slot']}: {verdict['reason']}")
-                        continue
-                    if verdict.get("state") != "approve":
-                        break
-                    if ep["source_slot"] == "gateway.review":
-                        already_ran_vendors.add(verdict["vendor"])
-                    needed -= 1
-
-        q_final = evaluate_yellow_quorum(gh_verdicts + cached_api_verdicts)
-        if q_final["decision"] == "approve":
-            return "approve", q_final["vendors"]
-        st["yellow_escalated"] = True
-        if q_final["decision"] == "escalate_red":
-            red_cats = list(dict.fromkeys([*(card_ctx.get("categories") or []), "should_be_red"]))
-            red_ctx = {**card_ctx, "tier": TIER_RED, "categories": red_cats, "urgency": URGENCY_IMMEDIATE}
-            return "stop", self.escalate(gh, repo, n, labels, cid, st, q_final["reason"], q_final["blockers"], context=red_ctx)
-        if q_final["decision"] == "escalate_yellow":
-            return "stop", self.escalate(gh, repo, n, labels, cid, st, q_final["reason"], q_final["blockers"], context=card_ctx)
-        detail_suffix = f" ({'; '.join(skipped_notes[:2])})" if skipped_notes else ""
-        return (
-            "stop",
-            self.escalate(
-                gh, repo, n, labels, cid, st,
-                f"YELLOW change needs 2 independent cross-vendor AI reviewers; only {len(q_final['vendors'])} distinct vendor(s) approved{detail_suffix}",
-                skipped_notes[:3] if skipped_notes else None,
-                context=card_ctx,
-            ),
-        )
-
     def green(
         self,
         gh,
@@ -2933,7 +2550,6 @@ class Coordinator:
                 gh, repo, n, pr, pol, statuses,
                 dependabot_kind=dependabot_kind, pr_files=pr_files, comments=comments,
             )
-        self._trial_ai_lane(gh, repo, n, sha, st, pol, comments, tier_info, pr_files)
         tier, tier_reasons = tier_info["tier"], tier_info["reasons"]
         card_ctx = {
             "pr": pr,
@@ -2947,31 +2563,14 @@ class Coordinator:
             "uncertain": bool(tier_info.get("uncertain")),
             "urgency": tier_info.get("urgency"),
         }
-        yellow_vendors: list[str] = []
-        review_start = len(self._session_yellow_reviews)
-        if not owner_approved:
-            if tier == TIER_RED:
-                reason = "; ".join(tier_reasons[:3]) if tier_reasons else "classified as RED; owner approval needed"
-                return self.escalate(gh, repo, n, labels, cid, st, reason, context=card_ctx)
-            if tier == TIER_YELLOW:
-                all_comments = comments if comments is not None else gh.pages(f"/repos/{repo}/issues/{n}/comments")
-                decision, payload = self.evaluate_yellow_review(
-                    gh, repo, n, pr, labels, cid, st, pol,
-                    runs or [], statuses, all_comments, tier_info, pr_files, card_ctx,
-                )
-                if decision != "approve":
-                    return payload
-                yellow_vendors = list(payload)
+        # YELLOW merges like GREEN once the required checks pass. Reviews are advice for both.
+        if not owner_approved and tier == TIER_RED:
+            reason = "; ".join(tier_reasons[:3]) if tier_reasons else "classified as RED; owner approval needed"
+            return self.escalate(gh, repo, n, labels, cid, st, reason, context=card_ctx)
         st["tier"] = tier
         st["auto_approved"] = not owner_approved
         if tier_reasons:
             st["tier_reasons"] = tier_reasons[:3]
-        if yellow_vendors:
-            st["review_vendors"] = yellow_vendors
-            # A gate may return after adding a label without saving the review.
-            if any(r["slot"] == "gateway.review" for r in self._session_yellow_reviews[review_start:]):
-                created = self.save_state(gh, repo, n, cid, st, "YELLOW review quorum met")
-                cid = cid or created
         if pol["_private_gate"]:
             return self.gate_merge(gh, repo, n, pr, labels, cid, st, pol, context=card_ctx)
         risk = statuses.get("risk-gate")

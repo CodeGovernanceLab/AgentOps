@@ -36,7 +36,7 @@ class PublicOutputTests(unittest.TestCase):
     def test_weekly_report_prints_no_private_title_but_telegram_gets_it(self):
         weekly = load("agentops-weekly-report")
         entry = {"number": 1, "url": "https://example.test/1", "merged_at": "2026-12-21T00:00:00Z", "tier": "GREEN",
-                 "auto_approved": True, "review_vendors": [], "reasons": [], "ai_lane": ""}
+                 "auto_approved": True, "reasons": []}
         entries = [{**entry, "repo": "acme/open", "title": "Open title", "private": False},
                    {**entry, "repo": "acme/closed", "title": "Secret title", "private": True}]
         with tempfile.TemporaryDirectory() as tmp:

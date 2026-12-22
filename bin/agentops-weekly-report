@@ -19,7 +19,6 @@ if str(BIN_DIR.parent) not in sys.path:
 
 from gates.github_read import read_json  # noqa: E402
 from gates.public_output import hidden_count, private_repositories, public_note, without_private  # noqa: E402
-from gates.ai_lane import lane_decision, trial_lines, trial_suffix  # noqa: E402
 
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 TELEGRAM_API = "https://api.telegram.org"
@@ -81,7 +80,6 @@ def classify_merged_pr(pr: dict, state: dict, coordinator_login: str = "cgl-agen
     auto_approved = state.get("auto_approved")
     if not isinstance(auto_approved, bool):
         auto_approved = "owner-approved" not in labels
-    vendors = [str(v) for v in (state.get("review_vendors") or []) if str(v).strip()]
     return {
         "repo": str(pr.get("repo") or ""),
         "number": pr.get("number"),
@@ -91,10 +89,8 @@ def classify_merged_pr(pr: dict, state: dict, coordinator_login: str = "cgl-agen
         "head_sha": str((pr.get("head") or {}).get("sha") or state.get("merged") or ""),
         "tier": raw_tier,
         "auto_approved": auto_approved,
-        "review_vendors": sorted(set(vendors)),
         "reasons": [str(r) for r in (state.get("tier_reasons") or []) if str(r).strip()],
         "private": bool(pr.get("private")),
-        "ai_lane": lane_decision(state),
     }
 
 
@@ -123,15 +119,14 @@ def format_weekly_markdown(groups: dict[str, list[dict]], *, days: int = 7, loca
         "",
         (
             f"- 🟢 GREEN 自动合入：{len(groups['GREEN'])} 个"
-            f"\n- 🟡 YELLOW 双模型自动放行：{len(groups['YELLOW_AUTO'])} 个"
+            f"\n- 🟡 YELLOW 自动合入：{len(groups['YELLOW_AUTO'])} 个"
             f"\n- 🔴 负责人批准合入：{len(groups['OWNER_APPROVED'])} 个"
             if zh else
             f"- 🟢 GREEN auto-merged: {len(groups['GREEN'])}"
-            f"\n- 🟡 YELLOW auto-approved (2 vendors): {len(groups['YELLOW_AUTO'])}"
+            f"\n- 🟡 YELLOW auto-merged: {len(groups['YELLOW_AUTO'])}"
             f"\n- 🔴 Owner-approved merges: {len(groups['OWNER_APPROVED'])}"
         ),
     ]
-    lines += trial_lines(groups, zh=zh, prefix="- 🤖 ")
     if groups["GREEN"]:
         lines.append(f"\n#### 🟢 GREEN ({len(groups['GREEN'])})")
         for it in groups["GREEN"]:
@@ -139,18 +134,17 @@ def format_weekly_markdown(groups: dict[str, list[dict]], *, days: int = 7, loca
             link = f"[{ref}]({it['url']})" if it["url"] else ref
             lines.append(f"- {link}: {it['title']} ({it['merged_at'][:10]})")
     if groups["YELLOW_AUTO"]:
-        lines.append(f"\n#### 🟡 YELLOW Auto-Approved ({len(groups['YELLOW_AUTO'])})")
+        lines.append(f"\n#### 🟡 YELLOW Auto-Merged ({len(groups['YELLOW_AUTO'])})")
         for it in groups["YELLOW_AUTO"]:
             ref = f"{it['repo']}#{it['number']}"
             link = f"[{ref}]({it['url']})" if it["url"] else ref
-            vendors = ", ".join(it.get("review_vendors") or []) or "2 vendors"
-            lines.append(f"- {link}: {it['title']} [{vendors}] ({it['merged_at'][:10]})")
+            lines.append(f"- {link}: {it['title']} ({it['merged_at'][:10]})")
     if groups["OWNER_APPROVED"]:
         lines.append(f"\n#### 🔴 Owner-Approved ({len(groups['OWNER_APPROVED'])})")
         for it in groups["OWNER_APPROVED"]:
             ref = f"{it['repo']}#{it['number']}"
             link = f"[{ref}]({it['url']})" if it["url"] else ref
-            lines.append(f"- {link} [{it['tier']}]: {it['title']} ({it['merged_at'][:10]}){trial_suffix(it)}")
+            lines.append(f"- {link} [{it['tier']}]: {it['title']} ({it['merged_at'][:10]})")
     return "\n".join(lines)
 
 
@@ -161,11 +155,9 @@ def _weekly_title(title: str) -> str:
 
 
 def _weekly_item_line(item: dict) -> str:
-    dual = item.get("tier") == "YELLOW"
-    vendors = "+".join(item.get("review_vendors") or [])[:48] if dual else ""
-    suffix = f" ({vendors})" if vendors else ""
+    mark = "🟡 " if item.get("tier") == "YELLOW" else ""
     repo = item["repo"].split("/")[-1]
-    return f"· {repo} #{item['number']} {'🟡 ' if dual else ''}{_weekly_title(item['title'])}{suffix}".rstrip()
+    return f"· {repo} #{item['number']} {mark}{_weekly_title(item['title'])}".rstrip()
 
 
 def format_weekly_telegram(groups: dict[str, list[dict]], *, days: int = 7, locale: str = "en", max_items: int = 8) -> str:
@@ -180,10 +172,9 @@ def format_weekly_telegram(groups: dict[str, list[dict]], *, days: int = 7, loca
         f"过去 {days} 天共合并 {total} 个 PR。" if zh else f"Merged {total} {'PR' if total == 1 else 'PRs'} in {days} days.",
         "",
         f"自动合并：{len(green)} 个" if zh else f"Auto-merged: {len(green)}",
-        f"双审放行：{len(yellow)} 个" if zh else f"Dual review: {len(yellow)}",
+        f"中风险自动合并：{len(yellow)} 个" if zh else f"Medium risk, auto-merged: {len(yellow)}",
         f"人工批准：{owner_count} 个" if zh else f"Owner approved: {owner_count}",
     ]
-    lines += trial_lines(groups, zh=zh)
     items = green + yellow
     limit = max(0, min(8, max_items))
     lines += [_weekly_item_line(item) for item in items[:limit]]

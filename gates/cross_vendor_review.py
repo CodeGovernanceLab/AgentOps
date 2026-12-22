@@ -1,31 +1,21 @@
-"""Cross-vendor AI review quorum for YELLOW tier pull requests.
+"""One-shot AI reviews of a pull request diff, and the vendor and cost helpers around them.
 
-Rules:
-  - Vendor A = GitHub Codex connector review on the same head commit SHA (vendor `openai`).
-  - Vendor B = first available distinct-vendor reviewer from existing AI configuration
-    in strict priority order (no new provider variables or copied secrets):
-      0. Central gateway `review` (vendor verified from the response)
-      1. OpenCode `review_cross` (`OPENCODE_CROSS_REVIEW_MODEL` via OpenCode Go)
-      2. OpenCode `review_primary` (`OPENCODE_REVIEW_MODEL` via OpenCode Go)
-      3. Anthropic or Gemini through the existing QuantAIService `api-tier-models.json`
-         roster and budget admission
-      4. `AGENTOPS_BRIEF_*`
-  - Runtime vendor verification: derive vendor from the resolved model id on every run
-    (model rotation can change a role's vendor). Two distinct known vendors are required;
-    otherwise escalate immediately to a single YELLOW card and never auto-approve on one.
-  - Never loop: at most one review per vendor per head SHA; daily YELLOW cap and monthly
-    budget ceiling escalate to a card immediately with no queueing or retries.
+Used by the external contributor pre-review (`bin/agentops-external-review`) and the
+monthly code audit (`bin/agentops-monthly-audit`). The results are advice: nothing here
+approves, blocks or merges a pull request.
+
+Reviewer order: the central gateway `review` scenario (vendor verified from the response),
+OpenCode `review_cross`, OpenCode `review_primary`, Anthropic or Gemini through the
+`api-tier-models.json` roster and budget admission, then `AGENTOPS_BRIEF_*`.
 """
 from __future__ import annotations
 
 import json
 import math
-import os
 import re
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from gates.gateway_client import REVIEW_TIMEOUT_SECONDS, call_gateway_review
@@ -34,7 +24,6 @@ DEFAULT_OPENCODE_GO_BASE_URL = "https://opencode.ai/inference/go/openai/v1"
 ANTHROPIC_MESSAGES_URL = "https://api.anthropic.com/v1/messages"
 GEMINI_MODELS_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 
-COMPLETE_COVERAGE = frozenset({"complete", "completed", "full", "reported_complete", "all"})
 SEVERITY = {
     "P0": 0, "CRITICAL": 0,
     "P1": 1, "HIGH": 1,
@@ -135,13 +124,6 @@ _LOGIN_VENDOR_PATTERNS = (
 )
 
 
-def _norm_login_key(login: str) -> str:
-    s = str(login or "").strip().lower()
-    if s.startswith("app/"):
-        s = s[4:]
-    return s[:-5] if s.endswith("[bot]") else s
-
-
 def canonical_vendor(raw: str) -> str:
     """Return canonical lowercase vendor name, or '' when unknown or a generic harness."""
     key = re.sub(r"[^a-z0-9]+", "", str(raw or "").strip().lower())
@@ -173,35 +155,6 @@ def vendor_from_model_id(model: str) -> str:
     return ""
 
 
-def parse_vendor_map(raw: str) -> dict[str, str]:
-    """Parse AGENTOPS_REVIEWER_VENDORS (JSON object or comma/space-separated login=vendor pairs)."""
-    text = str(raw or "").strip()
-    if not text:
-        return {}
-    out: dict[str, str] = {}
-    if text.startswith("{"):
-        try:
-            obj = json.loads(text)
-        except ValueError:
-            return {}
-        if isinstance(obj, dict):
-            for k, v in obj.items():
-                lk = _norm_login_key(str(k))
-                vk = canonical_vendor(str(v))
-                if lk and vk:
-                    out[lk] = vk
-        return out
-    for part in re.split(r"[\s,]+", text):
-        if "=" not in part:
-            continue
-        login, vendor = part.split("=", 1)
-        lk = _norm_login_key(login)
-        vk = canonical_vendor(vendor)
-        if lk and vk:
-            out[lk] = vk
-    return out
-
-
 def resolve_vendor(
     *,
     login: str = "",
@@ -209,7 +162,6 @@ def resolve_vendor(
     model: str = "",
     api_url: str = "",
     explicit_vendor: str = "",
-    vendor_map: dict[str, str] | None = None,
 ) -> str:
     """Deterministically resolve the AI model vendor, prioritizing runtime model id.
 
@@ -222,10 +174,6 @@ def resolve_vendor(
     v = canonical_vendor(explicit_vendor)
     if v:
         return v
-    if vendor_map and login:
-        mapped = vendor_map.get(_norm_login_key(login))
-        if mapped:
-            return canonical_vendor(mapped)
     v = canonical_vendor(provider)
     if v:
         return v
@@ -503,129 +451,9 @@ def resolve_yellow_vendor_b_candidates(
     return candidates, skipped, budget_blocked
 
 
-def _parse_iso(ts: str | None) -> datetime | None:
-    if not ts:
-        return None
-    try:
-        return datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-
-
-def _severity_from_body(body: str) -> int | None:
-    worst: int | None = None
-    text = str(body or "")
-    patterns = (
-        r"\*\*\[(CRITICAL|HIGH|MEDIUM|LOW|P[0-3])\]\*\*",
-        r"· \*\*(Critical|High|Medium|Low)\*\*",
-        r"badge/(P[0-3])-",
-    )
-    for pat in patterns:
-        for m in re.finditer(pat, text, re.I):
-            lvl = SEVERITY.get(m.group(1).upper())
-            if lvl is not None and (worst is None or lvl < worst):
-                worst = lvl
-    return worst
-
-
 def _worst_severity(levels: list[int | None]) -> int | None:
     valid = [lvl for lvl in levels if isinstance(lvl, int)]
     return min(valid) if valid else None
-
-
-def evaluate_receipt_verdict(
-    login: str,
-    review: dict,
-    body: str,
-    posted: str | None,
-    *,
-    sha: str,
-    now_dt: datetime | None = None,
-    max_age_hours: float = 168,
-    blocking_threshold: str = "P1",
-    vendor_map: dict[str, str] | None = None,
-) -> dict:
-    """Normalize a GitHub reviewer bot receipt on `sha` into a cross-vendor quorum verdict."""
-    now_dt = now_dt or datetime.now(timezone.utc)
-    vendor = resolve_vendor(
-        login=login,
-        provider=str(review.get("provider") or ""),
-        model=str(review.get("model") or ""),
-        explicit_vendor=str(review.get("vendor") or ""),
-        vendor_map=vendor_map,
-    )
-    base = {
-        "source": "github_receipt",
-        "reviewer": login,
-        "vendor": vendor,
-        "model": str(review.get("model") or ""),
-        "should_be_red": False,
-        "max_severity": "NONE",
-        "reason": "",
-    }
-    if review.get("commit_sha") != sha:
-        return {**base, "state": "stale", "reason": "receipt targets a different commit"}
-    status = str(review.get("status") or "").strip().lower()
-    if status in ("running", "pending", "in_progress", "queued"):
-        return {**base, "state": "pending", "reason": f"review status is {status}"}
-    if status != "completed":
-        return {**base, "state": "block", "max_severity": "UNKNOWN", "reason": f"unexpected review status ({status or 'empty'})"}
-    posted_dt = _parse_iso(posted)
-    if posted_dt is not None and (now_dt - posted_dt) > timedelta(hours=float(max_age_hours)):
-        return {**base, "state": "expired", "reason": "receipt expired"}
-
-    coverage = review.get("coverage")
-    if isinstance(coverage, str) and coverage.strip() and coverage.strip().lower() not in COMPLETE_COVERAGE:
-        return {**base, "state": "block", "max_severity": "UNKNOWN", "reason": f"incomplete coverage ({coverage.strip()})"}
-
-    if review.get("should_be_red") is True or str(review.get("tier") or "").strip().upper() == "RED":
-        return {
-            **base,
-            "state": "block",
-            "should_be_red": True,
-            "max_severity": "HIGH",
-            "reason": f"{login} flagged this PR as RED",
-        }
-
-    limit = SEVERITY.get(str(blocking_threshold).upper(), SEVERITY["P1"])
-    levels: list[int | None] = []
-    max_sev_raw = str(review.get("max_severity") or "").strip().upper()
-    if max_sev_raw and max_sev_raw not in CLEAN_SEVERITY_LABELS:
-        if max_sev_raw in SEVERITY:
-            levels.append(SEVERITY[max_sev_raw])
-        else:
-            return {**base, "state": "block", "max_severity": "UNKNOWN", "reason": f"unrecognized max_severity ({max_sev_raw})"}
-
-    findings = review.get("findings")
-    unknown_finding_sev = False
-    if isinstance(findings, list):
-        for item in findings:
-            if not isinstance(item, dict):
-                continue
-            s = str(item.get("severity") or "").strip().upper()
-            if s in SEVERITY:
-                levels.append(SEVERITY[s])
-            else:
-                unknown_finding_sev = True
-
-    unresolved = review.get("unresolved_findings")
-    has_unresolved = (unresolved is True) or (isinstance(unresolved, int) and not isinstance(unresolved, bool) and unresolved > 0)
-    if has_unresolved:
-        body_lvl = _severity_from_body(body)
-        if body_lvl is not None:
-            levels.append(body_lvl)
-
-    worst = _worst_severity(levels)
-    if unknown_finding_sev:
-        return {**base, "state": "block", "max_severity": "UNKNOWN", "reason": f"{login} reported finding with unknown severity"}
-    if worst is not None and worst <= limit:
-        sev_name = SEVERITY_CANON[worst]
-        return {**base, "state": "block", "max_severity": sev_name, "reason": f"{login} reported {sev_name} finding"}
-    if has_unresolved and worst is None:
-        return {**base, "state": "block", "max_severity": "UNKNOWN", "reason": f"{login} reported unresolved findings without readable severity"}
-
-    sev_label = SEVERITY_CANON[worst] if worst is not None else "NONE"
-    return {**base, "state": "approve", "max_severity": sev_label, "reason": "no HIGH/blocking finding"}
 
 
 def parse_api_review_response(
@@ -847,7 +675,7 @@ def _call_model_http(
 
 def _gateway_verdict(endpoint: dict, sys_prompt: str, user_prompt: str, timeout: float,
                      blocking_threshold: str, review_fn) -> dict:
-    # A skipped attempt is cached and charged but never votes in the quorum.
+    # A skipped attempt is charged, but it carries no opinion.
     skipped = {
         "source": "api_reviewer", "source_slot": "gateway.review", "reviewer": "gateway.review",
         "model": "review", "vendor": "", "state": "skipped",
@@ -934,8 +762,8 @@ def run_api_reviewer(
             "reason": "empty diff excerpt for secondary reviewer",
         }
     sys_prompt = (
-        "You are an independent read-only security and governance reviewer auditing a YELLOW-tier PR "
-        "for auto-approval. Rely ONLY on the provided changed paths and git diff. "
+        "You are an independent read-only security and governance reviewer. Your review is advice "
+        "for the maintainer. Rely ONLY on the provided changed paths and git diff. "
         "Reply with STRICT JSON only (no markdown): "
         '{"verdict":"approve"|"block","max_severity":"NONE"|"LOW"|"MEDIUM"|"HIGH"|"CRITICAL",'
         '"should_be_red":true|false,"summary":"<=120 chars","findings":[{"severity":"HIGH|CRITICAL|MEDIUM|LOW","file":"...","message":"..."}]}. '
@@ -945,7 +773,7 @@ def run_api_reviewer(
     )
     user_prompt = (
         f"Repo: {repo}#{pr_num}\n"
-        f"Classifier tier: YELLOW ({'; '.join(tier_reasons)})\n"
+        f"Context: {'; '.join(tier_reasons)}\n"
         f"CI status: {ci_summary or 'green'}\n\n"
         f"Diff excerpt:\n{excerpt}"
     )
@@ -1007,67 +835,3 @@ def run_api_reviewer(
     return parsed
 
 
-def evaluate_yellow_quorum(verdicts: list[dict]) -> dict:
-    """Evaluate collected verdicts on a YELLOW PR head.
-
-    Returns dict with:
-      decision: 'approve' | 'wait' | 'need_more' | 'escalate_yellow' | 'escalate_red'
-      vendors: sorted list of distinct approving known vendors
-      reason: human-readable explanation
-      blockers: list of blocking verdict descriptions
-    """
-    red_hits = [v for v in verdicts if v.get("should_be_red") is True]
-    if red_hits:
-        reasons = [f"{v.get('reviewer')}: {v.get('reason')}" for v in red_hits]
-        return {
-            "decision": "escalate_red",
-            "vendors": [],
-            "reason": "independent AI reviewer upgraded PR to RED: " + "; ".join(reasons),
-            "blockers": reasons,
-        }
-
-    blocks = [v for v in verdicts if v.get("state") == "block"]
-    approves = [v for v in verdicts if v.get("state") == "approve"]
-    pendings = [v for v in verdicts if v.get("state") == "pending"]
-
-    if blocks:
-        block_notes = [
-            f"{v.get('reviewer')} ({v.get('vendor') or 'unknown'}): {v.get('reason') or v.get('max_severity')}"
-            for v in blocks
-        ]
-        if approves:
-            ok_names = ", ".join(sorted({str(v.get("reviewer") or "") for v in approves if v.get("reviewer")}))
-            why = f"YELLOW AI reviewers disagreed ({ok_names} clean; blocked by {'; '.join(block_notes)})"
-        else:
-            why = f"YELLOW AI reviewer reported HIGH/blocking finding ({'; '.join(block_notes)})"
-        return {
-            "decision": "escalate_yellow",
-            "vendors": sorted({str(v["vendor"]) for v in approves if v.get("vendor")}),
-            "reason": why,
-            "blockers": block_notes,
-        }
-
-    if pendings:
-        who = ", ".join(str(v.get("reviewer") or "reviewer") for v in pendings)
-        return {
-            "decision": "wait",
-            "vendors": sorted({str(v["vendor"]) for v in approves if v.get("vendor")}),
-            "reason": f"waiting for in-progress reviewer(s): {who}",
-            "blockers": [],
-        }
-
-    approved_vendors = sorted({str(v["vendor"]) for v in approves if v.get("vendor")})
-    if len(approved_vendors) >= 2:
-        return {
-            "decision": "approve",
-            "vendors": approved_vendors,
-            "reason": f"YELLOW auto-approved by 2 independent vendors ({', '.join(approved_vendors)})",
-            "blockers": [],
-        }
-
-    return {
-        "decision": "need_more",
-        "vendors": approved_vendors,
-        "reason": f"only {len(approved_vendors)} distinct approving vendor(s) so far",
-        "blockers": [],
-    }
