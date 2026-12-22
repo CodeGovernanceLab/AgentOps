@@ -8,6 +8,7 @@ import urllib.error
 import urllib.request
 
 GATEWAY_SCENARIO = "coding_agent"
+QUOTA_REASON = "quota used up"
 # A finished tool call, as in every agent turn after the first. A vendor may accept a
 # plain prompt yet reject replayed tool calls, which would fail each run midway.
 PROBE_CONVERSATION = {
@@ -43,6 +44,16 @@ def is_upstream_unavailable(stderr: str, stdout: str = "") -> bool:
     return any(UPSTREAM_UNAVAILABLE_RE.search(stream[-4000:]) for stream in (stderr or "", stdout or "") if stream)
 
 
+def _quota_used_up(err) -> bool:
+    """True when every vendor refused for quota; an outage or a rejected request is not that."""
+    try:
+        error = json.loads(err.read(16384))["error"]
+        reasons = {attempt.get("reason") for attempt in error.get("attempts") or []}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+    return reasons == {"quota"}
+
+
 def gateway_unavailable_reason(env=None, opener=urllib.request.urlopen) -> str:
     """Probe the coding scenario with one tool-using turn; return "" when usable or when no gateway is configured.
 
@@ -66,8 +77,8 @@ def gateway_unavailable_reason(env=None, opener=urllib.request.urlopen) -> str:
             resp.read()
         return ""
     except urllib.error.HTTPError as err:
-        err.close()
-        return f"HTTP {err.code}"
+        with err:
+            return QUOTA_REASON if _quota_used_up(err) else f"HTTP {err.code}"
     except (OSError, ValueError) as err:
         return type(err).__name__
 
@@ -83,7 +94,15 @@ def classify_runner_failure(res) -> tuple[str, str, str]:
     return "error", f"runner exited {res.returncode}", tail
 
 
-def paused_notice(env=None) -> str:
-    """Return the message to print when no pull request should be claimed, else ""."""
+def paused_notice(env=None) -> tuple[str, bool]:
+    """Return (message, needs_attention); the message is "" when work can start.
+
+    Autofix is optional and has no paid fallback, so a used-up subscription is an
+    expected pause that ends by itself. Anything else may need a repair.
+    """
     reason = gateway_unavailable_reason(env)
-    return f"::warning::Builder autofix paused: AI gateway `{GATEWAY_SCENARIO}` unavailable ({reason}); no pull request claimed." if reason else ""
+    if not reason:
+        return "", False
+    level = "notice" if reason == QUOTA_REASON else "warning"
+    return (f"::{level}::Builder autofix paused: AI gateway `{GATEWAY_SCENARIO}` unavailable ({reason}); "
+            "no pull request claimed."), reason != QUOTA_REASON

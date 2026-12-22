@@ -68,6 +68,29 @@ class FixRunnerSupplyTests(unittest.TestCase):
                     with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "schedule"}):
                         self.assertEqual(fw.main([]), 1)
 
+    def test_used_up_quota_is_a_quiet_pause_but_other_refusals_are_not(self):
+        import io
+        import urllib.error
+        env = {"AI_GATEWAY_URL": "https://gw.example/", "AI_GATEWAY_TOKEN": "t", "GITHUB_EVENT_NAME": "schedule"}
+
+        def reason(body):
+            def refuse(req, timeout):
+                raise urllib.error.HTTPError(req.full_url, 503, "", {}, io.BytesIO(body))
+            return supply.gateway_unavailable_reason(env, opener=refuse)
+
+        def attempts(*reasons):
+            return json.dumps({"error": {"type": "x", "attempts": [{"status": 429, "reason": r} for r in reasons]}}).encode()
+
+        self.assertEqual(reason(attempts("quota")), supply.QUOTA_REASON)
+        for body in (attempts("quota", "session"), attempts("other"), attempts(), b"[]", b"{}", b"not json"):
+            self.assertEqual(reason(body), "HTTP 503")
+        with mock.patch.dict(os.environ, env):
+            with mock.patch.object(fw.al, "load_config", return_value={"AGENTOPS_AGENT": "codex@host"}):
+                with mock.patch.object(fw.FixWorker, "run_once", side_effect=AssertionError("must not claim")):
+                    for why, code in ((supply.QUOTA_REASON, 0), ("HTTP 502", 1)):
+                        with mock.patch.object(supply, "gateway_unavailable_reason", return_value=why):
+                            self.assertEqual(fw.main([]), code)
+
     def test_only_a_permission_denial_turns_a_failed_claim_into_a_skip(self):
         for status, expected in ((403, "skipped"), (500, "error")):
             gh = FakeGitHub({f"/repos/{REPO}/pulls/7": make_pr(), f"/repos/{REPO}/issues/7/comments": []}, claim_status=status)

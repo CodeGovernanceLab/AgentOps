@@ -925,7 +925,7 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
     def test_yellow_gateway_uses_actual_hop_and_caches_approval(self):
         for fallback, vendor, model, expected in (
             ("false", "gemini", "gemini-2.5-pro", "google"),
-            ("true", "anthropic", "claude-sonnet-4-6", "anthropic"),
+            ("true", "anthropic", "claude-sonnet-4-6", "anthropic"), ("false", "opencode_go", "glm-5.3", "zhipu"),
         ):
             with self.subTest(fallback=fallback):
                 response = self._gateway_response({
@@ -933,7 +933,7 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
                 }, summary="synthetic-token")
                 result, state, calls = self._gateway_evaluation([response], cfg={"GEMINI_API_KEY": "gem-key"})
                 self.assertIn("merged", result)
-                self.assertEqual(state["review_vendors"], [expected, "openai"])
+                self.assertEqual(state["review_vendors"], sorted([expected, "openai"]))
                 self.assertEqual(len(calls), 1)
                 req = calls[0]
                 self.assertEqual(req.full_url, "https://gateway.example.invalid/v1/chat/completions")
@@ -951,10 +951,10 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
 
     def test_yellow_gateway_unverified_hops_do_not_vote(self):
         for headers in (
-            {}, {"x-gateway-vendor": "google"}, {"x-gateway-model": "gemini-2.5-pro"},
-            {"x-gateway-vendor": "anthropic", "x-gateway-model": "gemini-2.5-pro"},
+            {}, {"x-gateway-vendor": "google"}, {"x-gateway-model": "gemini-2.5-pro"}, {"x-gateway-vendor": "anthropic", "x-gateway-model": "gemini-2.5-pro"},
             {"x-gateway-vendor": "other", "x-gateway-model": "other/review"},
             {"x-gateway-vendor": "codex", "x-gateway-model": "gpt-6-luna"},
+            *({"x-gateway-vendor": "opencode_go", "x-gateway-model": m} for m in ("gpt-6-luna", "unknown-1")),
             {"x-gateway-vendor": "google", "x-gateway-model": "gemini-2.5-pro", "X-Gateway-Model": "gpt-6-luna"},
         ):
             with self.subTest(headers=headers):

@@ -117,7 +117,6 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from gates.cross_vendor_review import (
     build_diff_excerpt,
-    call_gateway_review,
     evaluate_receipt_verdict,
     evaluate_yellow_quorum,
     parse_vendor_map,
@@ -158,6 +157,7 @@ from gates.notification_tier import (
 )
 from gates.owner_carry import carried_note, carried_record, normalized_patch_id, on_base
 from gates.ops_notifications import OpsNotice, format_disable_alert
+from gates.gateway_client import call_gateway_review
 from gates.private_gate import load_private_gate
 from gates.weekly_fix import accepts_author
 from gates.policy_layers import merge_layers
@@ -1997,7 +1997,7 @@ class Coordinator:
             elif has_gateway:
                 raw_text, _ = call_gateway_review(
                     f"{self.ai_gateway_url}/v1/chat/completions", self.ai_gateway_token,
-                    sys_prompt, user_prompt, temperature=0.1, max_tokens=800, timeout=15,
+                    sys_prompt, user_prompt, temperature=0.1, max_tokens=800, timeout=20, scenario="summary",
                 )
                 raw_text = raw_text.replace(self.ai_gateway_token, "[redacted]")
             else:
