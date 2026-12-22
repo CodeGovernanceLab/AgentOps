@@ -159,6 +159,7 @@ from gates.notification_tier import (
 from gates.owner_carry import carried_note, carried_record, normalized_patch_id, on_base
 from gates.ops_notifications import OpsNotice, format_disable_alert
 from gates.private_gate import load_private_gate
+from gates.policy_layers import merge_layers
 from gates.review_receipt import ai_review_flags, extract_codex_badge_severities, parse_review_receipt, should_collect_findings, should_wait_advisory
 # Issue labels asking Autoland to start, disable or enable an allowlisted default-branch workflow.
 OPS_LABEL_RE = re.compile(r"agentops:(run|disable|enable)/([\w.-]+\.ya?ml)")
@@ -613,7 +614,6 @@ class Coordinator:
             return self.file_json(gh, target, path, ref, strict=strict)
 
         owner = repo.split("/")[0]
-        merged = json.loads(json.dumps(DEFAULTS))
         org_autoland = (
             read(f"{owner}/.github", ".github/governance/autoland.json", "HEAD")
             or read(f"{owner}/.github", "governance/autoland.json", "HEAD")
@@ -643,16 +643,7 @@ class Coordinator:
                     raise ValueError("invalid emergency overrides")
         layers.append(self.remote_overrides(strict=strict).get(repo.lower(), {}))
         layers.append(self.overrides.get(repo.lower(), {}))
-        for i, layer in enumerate(layers):
-            if strict and not isinstance(layer, dict):
-                raise ValueError("invalid autoland settings")
-            for k, v in (layer or {}).items():
-                if k == "require_review" and i < owner_layer_start:
-                    continue  # only the owner overrides may change whether review is required
-                if isinstance(v, dict) and isinstance(merged.get(k), dict):
-                    merged[k].update(v)
-                else:
-                    merged[k] = v
+        merged = merge_layers(DEFAULTS, layers, owner_layer_start, strict=strict)
         merged["_review_age_hours"] = repo_policy.get("max_evidence_age_hours", 168)
         merged["ai_review"] = repo_policy.get("ai_review", "advisory")
         if merged["ai_review"] not in ("advisory", "block-severe", "required"):
@@ -1683,7 +1674,8 @@ class Coordinator:
             for wf in wfs:
                 if not pol.get("enabled", True) or wf not in allowed:
                     lines.append(f"- `{action} {wf}`: refused, not in this repository's "
-                                 f"`autoland.{'ops_dispatch' if action == 'run' else 'ops_toggle'}`")
+                                 f"`autoland.{'ops_dispatch' if action == 'run' else 'ops_toggle'}`; "
+                                 "add it to `.github/governance/autoland.json`")
                     continue
                 if ci is None:
                     lines.append(f"- `{action} {wf}`: not run, no CI identity")
