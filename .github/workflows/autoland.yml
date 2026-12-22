@@ -51,7 +51,7 @@ jobs:
       AGENTOPS_REVIEWER_VENDORS: ${{ vars.AGENTOPS_REVIEWER_VENDORS }}
       AGENTOPS_TELEGRAM_LOCALE: ${{ vars.AGENTOPS_TELEGRAM_LOCALE || 'en' }}
       AI_GATEWAY_URL: ${{ vars.AI_GATEWAY_URL }}
-      # Existing OpenCode repo variables (rotated by refresh-builder-model.yml).
+      # Existing OpenCode repo variables (direct-key fallback only).
       # Secrets from other environments (OPENCODE_API_KEY in `builder`, ANTHROPIC_API_KEY/GEMINI_API_KEY
       # in QuantAIService `ai-monthly-ops`) are intentionally NOT copied here without Owner action;
       # when absent, Vendor B falls back to existing coordinator AGENTOPS_BRIEF_*.
