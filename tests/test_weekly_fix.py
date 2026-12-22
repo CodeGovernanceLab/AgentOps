@@ -131,6 +131,13 @@ class WeeklyFixTests(unittest.TestCase):
                 self.assertEqual(issue["labels"], ["needs-human"])
         self.assertNotIn("weekly-cleanup", self.git("ls-remote", "origin"))
 
+    def test_paths_an_unattended_agent_must_not_change(self):
+        for path in (".github/workflows/ci.yml", "AGENTS.md", "gates/daily.py", "pyproject.toml", "web/package-lock.json",
+                     "src/quant_platform_kit/risk/limits.py", "data/x.csv"):
+            self.assertTrue(wf.off_limits(path), path)
+        for path in ("src/a.py", "docs/readme.md", "tests/test_a.py"):
+            self.assertFalse(wf.off_limits(path), path)
+
     def test_reserved_findings_never_reach_the_agent(self):
         for gh in (FakeGitHub([comment(1, path=".github/workflows/ci.yml")]), FakeGitHub([comment(1)], head=BRANCH)):
             self.run_week(gh)

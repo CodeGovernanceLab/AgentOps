@@ -27,7 +27,7 @@ from pathlib import Path
 
 from gates.fix_runner_supply import classify_runner_failure
 from gates.review_receipt import extract_codex_badge_severities
-from gates.tier_patterns import matches_unattended_funds_deny_list
+from gates.tier_patterns import _is_governance_path, matches_unattended_funds_deny_list
 
 BRANCH_PREFIX = "chore/weekly-cleanup-"
 PR_LABEL, HUMAN_LABEL = "batch-hygiene", "needs-human"
@@ -45,7 +45,8 @@ DONE = frozenset({200, 201})
 
 
 def off_limits(path: str) -> bool:
-    return bool(OFF_LIMITS_RE.search(path or "")) or matches_unattended_funds_deny_list(path)
+    clean = path or ""
+    return bool(OFF_LIMITS_RE.search(clean)) or _is_governance_path(clean) or matches_unattended_funds_deny_list(clean)
 
 
 def is_weekly_pr(pr: dict, autofix_slug: str) -> bool:
