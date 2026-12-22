@@ -32,7 +32,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE.parent) not in sys.path:
     sys.path.insert(0, str(HERE.parent))
 
-from gates import notification_tier as nt  # noqa: E402
+from gates import notification_tier as nt, weekly_fix  # noqa: E402
 from gates.fix_runner_supply import classify_runner_failure, is_quota_exhausted, paused_notice  # noqa: E402,F401
 
 
@@ -346,7 +346,7 @@ class FixWorker:
         self.claim_bots = tuple(dict.fromkeys(b for b in (self.builder, self.autofix) if b))
         self.token_role = _resolve_fix_token_role(cfg)
         self.coordinator = al.norm_login(cfg.get("AGENTOPS_COORDINATOR_LOGIN") or "cgl-agent-coordinator")
-        self.authors = (cfg.get("AGENTOPS_AUTHORS") or "").split() or [f"{self.builder}[bot]"]
+        self.authors = [*((cfg.get("AGENTOPS_AUTHORS") or "").split() or [f"{self.builder}[bot]"]), f"{self.autofix}[bot]"]
         self.reviewers = {al.norm_login(r) for r in (cfg.get("AGENTOPS_REVIEWER_LOGINS") or "").split() if r.strip()}
         self.runner = (cfg.get("AGENTOPS_FIX_RUNNER") or "").strip()
         self.agent_dir = Path(os.path.expanduser(cfg.get("AGENTOPS_AGENT_DIR") or "~/agent-work"))
@@ -418,7 +418,7 @@ class FixWorker:
         self.err_out(f"{repo}#{n}: {summary}: {tail}")
         return outcome, f"{repo}#{n}: {summary}"
 
-    def _prepare_worktree(self, repo: str, head_ref: str, head_sha: str) -> tuple[Path, Path]:
+    def _prepare_worktree(self, repo: str, head_ref: str, head_sha: str, branch: str = "") -> tuple[Path, Path]:
         self.agent_dir.mkdir(parents=True, exist_ok=True)
         mirror = self.agent_dir / repo_slug(repo)
         if not (mirror / ".git").exists():
@@ -440,7 +440,7 @@ class FixWorker:
             raise RuntimeError(f"head sha mismatch (expected {head_sha[:12]}, got {fetched_sha[:12] or 'none'})")
         wt = Path(tempfile.mkdtemp(prefix=f"agentops-fix-{repo_slug(repo)}-"))
         add = self.run_cmd(
-            ["git", "-C", str(mirror), "worktree", "add", "-B", head_ref, str(wt), head_sha],
+            ["git", "-C", str(mirror), "worktree", "add", "-B", branch or head_ref, str(wt), head_sha],
             capture_output=True,
             text=True,
         )
@@ -603,9 +603,9 @@ def main(argv: list[str]) -> int:
         return int(needs_attention and os.environ.get("GITHUB_EVENT_NAME") == "schedule")  # red poll: alerts at most once a day
     worker = FixWorker(cfg, dry=dry)
     results = worker.run_once(repo=args.repo, pr_num=args.pr, max_prs=args.max_prs, lease_hours=args.lease_hours)
-    if any(outcome == "error" for outcome, _ in results):
-        return 1
-    return 0
+    if not args.repo and not any(outcome != "skipped" for outcome, _ in results):
+        weekly_fix.run(worker)  # one repair per poll: the job has 30 minutes
+    return int(any(outcome == "error" for outcome, _ in results))
 
 
 if __name__ == "__main__":

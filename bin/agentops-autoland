@@ -159,6 +159,7 @@ from gates.owner_carry import carried_note, carried_record, normalized_patch_id,
 from gates.ops_notifications import OpsNotice, format_disable_alert
 from gates.gateway_client import call_gateway_review
 from gates.private_gate import load_private_gate
+from gates.weekly_fix import accepts_author
 from gates.policy_layers import merge_layers
 from gates.review_receipt import ai_review_flags, extract_codex_badge_severities, parse_review_receipt, should_collect_findings, should_wait_advisory
 # Issue labels asking Autoland to start, disable or enable an allowlisted default-branch workflow.
@@ -1327,7 +1328,7 @@ class Coordinator:
         pr = gh.get(f"/repos/{repo}/pulls/{n}")
         if not pr or pr.get("state") != "open" or pr.get("draft"):
             return "skip"
-        if not self.is_author(pr.get("user") or {}):
+        if not accepts_author(self, pr):
             return "skip"
         if pr["base"]["ref"] != (pr["base"].get("repo") or {}).get("default_branch", pr["base"]["ref"]):
             return "skip"
@@ -1349,7 +1350,7 @@ class Coordinator:
                 refreshed = gh.get(f"/repos/{repo}/pulls/{n}")
                 if not refreshed or refreshed.get("state") != "open" or refreshed.get("draft"):
                     return "skip"
-                if not self.is_author(refreshed.get("user") or {}):
+                if not accepts_author(self, refreshed):
                     return "skip"
                 refreshed_base = (refreshed.get("base") or {}).get("ref")
                 default_branch = ((refreshed.get("base") or {}).get("repo") or {}).get("default_branch", refreshed_base)
@@ -3406,7 +3407,7 @@ class Coordinator:
                 self.out(f"{owner}: no coordinator token")
                 continue
             items = []
-            for author in self.authors:
+            for author in [*self.authors, f"{self.autofix}[bot]"]:
                 who = f"app/{author[:-5]}" if author.endswith("[bot]") else author
                 q = f"is:pr is:open draft:false archived:false user:{owner} author:{who}"
                 try:
@@ -3414,8 +3415,7 @@ class Coordinator:
                 except (ApiError, urllib.error.URLError) as err:
                     self.out(f"{owner}: search failed ({err})")
             for it in items:
-                repo = it["repository_url"].split("/repos/")[1]
-                results.append(self.evaluate(repo, it["number"]))
+                results.append(self.evaluate(it["repository_url"].split("/repos/")[1], it["number"]))
             # Ops requests: open Builder issues carrying an agentops:run|disable|enable label.
             asks = []
             for author in self.authors:

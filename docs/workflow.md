@@ -78,6 +78,18 @@ GitHub: CI checks + advisory AI review (e.g. Codex App)
   activity check immediately distinguishes unattended autofix commits from
   supervised workstation pushes. The owner is only notified when Autoland
   escalates to `needs-human` (Telegram decision card).
+- Weekly review follow-up (`gates/weekly_fix.py`): reviews are advice and never block
+  a merge, so the same scheduled worker also collects P0 and P1 findings that the
+  configured reviewers left on pull requests merged in the last 30 days. It handles
+  one repository per poll, most severe first, and opens at most one repair pull
+  request per repository a week. Each finding gets one attempt,
+  recorded as an "eyes" reaction on the review comment; a thumbs-down dismisses it.
+  Up to five findings go into one pull request of at most 5 files and 200 lines, which
+  passes the normal gates. Findings on trading, governance, workflow, dependency or data
+  paths, findings on a weekly repair, and failed repairs go into one `needs-human` issue
+  per repository for a supervised session. A used-up AI quota leaves everything
+  unmarked for a later poll. `--dry-run` lists the open findings. Repositories where
+  the autofix App cannot write, such as the governance repositories, are left alone.
 
 ## When a pull request does not merge
 
