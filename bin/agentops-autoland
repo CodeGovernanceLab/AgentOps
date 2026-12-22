@@ -2003,7 +2003,7 @@ class Coordinator:
             elif has_gateway:
                 raw_text, _ = call_gateway_review(
                     f"{self.ai_gateway_url}/v1/chat/completions", self.ai_gateway_token,
-                    sys_prompt, user_prompt, temperature=0.1, max_tokens=800, timeout=20, scenario="brief",
+                    sys_prompt, user_prompt, temperature=0.1, max_tokens=800, timeout=20, scenario="summary",
                 )
                 raw_text = raw_text.replace(self.ai_gateway_token, "[redacted]")
             else:
