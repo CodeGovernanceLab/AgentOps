@@ -40,6 +40,7 @@ ROOT = BIN_DIR.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from gates.audit_budget import within_budget  # noqa: E402
 from gates.cross_vendor_review import (
     ANTHROPIC_MESSAGES_URL,
     DEFAULT_OPENCODE_GO_BASE_URL,
@@ -799,10 +800,9 @@ def main() -> int:
     models_complex = resolve_audit_endpoints(tier="complex", roster=roster)
 
     all_auto = collect_auto_approved(owners, days=days, coordinator_login=coordinator_login)
-    sampled = sample_auto_approved(all_auto, sample_size=sample_size, seed=seed)
     tokens: dict[str, str] = {}
     results: list[dict] = []
-    for item in sampled:
+    for item in within_budget(sample_auto_approved(all_auto, sample_size=sample_size, seed=seed)):
         owner = item["owner"]
         if owner not in tokens:
             tokens[owner] = token_for(owner)
