@@ -278,6 +278,19 @@ Hardened funds-path supervision proof (`verify_supervised_push_proof` and
   Builder/Autofix-bot-authored `<!-- agentops-claim {"agent":"actions-autofix@github",...} -->`
   comment.
 
+Fewer Owner approvals (`gates/owner_scope.py`): two Autoland settings move routine
+changes out of `RED`. Both are off by default, are read from the default branch, and are
+ignored in funds-path repositories. Turning one on is a loosening and needs the Owner.
+- `auto_pins: true`: a workflow change that only moves trusted actions to verified
+  commits is `YELLOW`, also in a deploy workflow or on an `owner_approval_paths` entry.
+  `red_paths` and `owner_paths` still win. Where `risk-gate` needs the Owner for
+  workflows, the repository also needs a PrGovernance release that accepts such pins.
+- `auto_code_paths: ["src"]`: login and token source code below these paths is `YELLOW`.
+  Keys, `.env` files, manifests and other configuration stay `RED`. Do not list paths
+  that go live on merge without an automatic rollback.
+
+A change that drops tables or columns, or empties a table, is always `RED`.
+
 Post-merge assurance: the **monthly multi-model audit** (`bin/agentops-monthly-audit`,
 `.github/workflows/monthly-audit.yml`) samples auto-approved merges to find one that
 should have been RED. It runs in `AgentOps` (keeping cross-org
