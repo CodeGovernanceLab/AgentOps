@@ -145,8 +145,8 @@ in Telegram without opening GitHub:
 5. **Batch approval card** (automatic once the Durable Object binding exists):
    - `wrangler.toml` binds the `ApprovalBatchStore` Durable Object as `APPROVAL_BATCH_STORE`
      (SQLite-backed, migration `v1`; created by the next deploy, no secret needed). Without the
-     binding the router keeps sending one single card per RED PR.
-   - A PR is READY when it has a RED or daily escalated YELLOW decision, it is open at the card's
+     binding the router keeps sending one single card per PR.
+   - A PR is READY when it has a RED or escalated YELLOW decision, it is open at the card's
      head, every non-gate check is green, it has no `do-not-merge/hold`, and `owner-approved` is
      not yet on it. Deploy-flagged PRs are never batched (they keep the single card and its
      deploy warning).
@@ -155,6 +155,8 @@ in Telegram without opening GitHub:
      `Skip` button and `Approve all N`. The first READY PR still gets its normal card (nothing
      else is known yet); once a batch forms, that earlier card loses its buttons. A single READY
      PR never gets a batch card.
+   - A batch of silent cards arrives without a sound. When an urgent RED PR joins it, the
+     router sends the batch as a new message with a sound and retires the old one.
    - Telegram `callback_data` is limited to 64 bytes, so the batch (repo, PR, full 40-char head
      sha, org) is kept in the store and a button carries only `b1:<op>:<batch id>:<version>:<expiry>:<mac>`
      (about 45 bytes, HMAC-signed with `TELEGRAM_WEBHOOK_SECRET`). Adding or skipping an item bumps

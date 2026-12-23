@@ -1,5 +1,5 @@
 import { batchStoreClient, MAX_BATCH_ITEMS } from "./batch_store.js";
-import { batchItem, dailyBatch, updatePrCards, validateReadyPr } from "./batch.js";
+import { batchItem, dailyBatch, maybeBatchCard, updatePrCards, validateReadyPr } from "./batch.js";
 import { buildDecisionCardPayload, buildInitialKeyboard, decisionCard, resolveLocale, resolveOwnerPat, tgApi } from "./telegram.js";
 import { verifySignature } from "./signature.js";
 import { prChange } from "./pr_state.js";
@@ -17,6 +17,21 @@ export function buildSilentCard(payload, coordinatorLogin = DEFAULT_COORDINATOR_
   return card?.meta ? card : null;
 }
 
+// Done when a batch card shows this pull request, or it closed meanwhile. Any failure falls
+// back to the single card.
+async function joinBatch(env, card, interactive, locale, fetchImpl) {
+  if (!interactive) return {};
+  try {
+    const { handled, batch, afterSend, closed } = await maybeBatchCard(env, { ...card, silent: true }, { locale, fetchImpl });
+    const { repo, pr, head_sha: head } = card.meta;
+    const shown = handled && batch.items.some(it => it.repo === repo && it.pr === pr && it.head === head);
+    return { afterSend, done: closed || shown };
+  } catch {
+    console.warn("silent batch failed");
+    return {};
+  }
+}
+
 // The daily digest repeats what is still open, so this uses its own delivery record.
 export async function deliverSilentCard(payload, env, locale, fetchImpl = fetch) {
   if (!allowed(env, payload?.repository?.full_name) || !env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return false;
@@ -27,16 +42,21 @@ export async function deliverSilentCard(payload, env, locale, fetchImpl = fetch)
   const hasStore = Boolean(env.APPROVAL_BATCH_STORE);
   const delivery = hasStore ? await reserveDelivery(env, item, fetchImpl) : null;
   if (hasStore && !delivery) return false;
-  const send = async () => tgApi(fetchImpl, env.TELEGRAM_BOT_TOKEN, "sendMessage", {
-    chat_id: env.TELEGRAM_CHAT_ID,
-    text: card.text,
-    disable_web_page_preview: true,
-    disable_notification: true,
-    reply_markup: interactive ? await buildInitialKeyboard(card, env.TELEGRAM_WEBHOOK_SECRET) : undefined,
-  });
+  let batch = {};
+  const send = async () => {
+    batch = await joinBatch(env, card, interactive, locale, fetchImpl);
+    return batch.done ? undefined : tgApi(fetchImpl, env.TELEGRAM_BOT_TOKEN, "sendMessage", {
+      chat_id: env.TELEGRAM_CHAT_ID,
+      text: card.text,
+      disable_web_page_preview: true,
+      disable_notification: true,
+      reply_markup: interactive ? await buildInitialKeyboard(card, env.TELEGRAM_WEBHOOK_SECRET) : undefined,
+    });
+  };
   try {
-    const id = delivery ? await sendReserved([delivery], send) : await send();
+    const id = delivery ? await sendReserved([delivery], send) : (await send(), undefined);
     await remember(env, card, id);
+    if (id) await batch.afterSend?.(id).catch(() => undefined);
     return true;
   } catch {
     console.warn("silent card delivery failed");
