@@ -27,7 +27,7 @@ class WeeklyReportTests(unittest.TestCase):
     def test_parse_classify_group_and_format(self):
         coord_comment = {
             "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
-            "body": '<!-- agentops-state {"auto_approved":true,"merged":"' + "a" * 40 + '","review_vendors":["deepseek","openai"],"tier":"YELLOW"} -->\n**Autoland:** merged',
+            "body": '<!-- agentops-state {"auto_approved":true,"merged":"' + "a" * 40 + '","tier":"YELLOW"} -->\n**Autoland:** merged',
         }
         st = weekly.parse_coordinator_state([coord_comment], "cgl-agent-coordinator")
         self.assertEqual(st["tier"], "YELLOW")
@@ -63,15 +63,13 @@ class WeeklyReportTests(unittest.TestCase):
 
         md = weekly.format_weekly_markdown(groups, days=7, locale="en")
         self.assertIn("GREEN auto-merged: 1", md)
-        self.assertIn("YELLOW auto-approved (2 vendors): 1", md)
-        self.assertIn("deepseek, openai", md)
+        self.assertIn("YELLOW auto-merged: 1", md)
         tg = weekly.format_weekly_telegram(groups, days=7, locale="zh")
         self.assertEqual(tg.splitlines()[:7], [
             "📊 合并周报", "过去 7 天共合并 3 个 PR。", "",
-            "自动合并：1 个", "双审放行：1 个", "人工批准：1 个", "· app #11 Bump requests",
+            "自动合并：1 个", "中风险自动合并：1 个", "人工批准：1 个", "· app #11 Bump requests",
         ])
         self.assertIn("· app #12 🟡 Pin PrGovernance", tg)
-        self.assertIn("deepseek+openai", tg)
         self.assertEqual(weekly.format_weekly_markdown({"GREEN": [], "YELLOW_AUTO": [], "OWNER_APPROVED": []}), "")
 
     def test_weekly_list_limit_is_shared_between_tiers(self):

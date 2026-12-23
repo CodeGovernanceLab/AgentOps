@@ -250,23 +250,8 @@ unreadable policy, or unknown keys), Autoland **defaults to `RED`**.
 | Tier | Scope | Handling | Notification |
 | --- | --- | --- | --- |
 | **RED** | Money/trading (live switches, limits, approval files, frozen items `v2_policy_v1.json` / `FuseControl/goldens/`, risk tier, and any funds-path deny-list change from `docs/ai-maintenance.md` that lacks positive GitHub push-activity proof from the Builder App or Owner, or triggers any unattended signal), production deploys (`merge_deploys`, deploy workflows/infra), secrets/IAM, any change that loosens a safety or governance rule, changes to the Coordinator repository itself, or uncertain classification | Always the Owner (`owner-approved`); an independent AI pre-audit writes the plain-language brief while the decision stays human | Immediate single Owner Decision Card showing `[RED]` |
-| **YELLOW** | Governance changes that strictly tighten rules or only touch docs (without weakening mandatory rules), SHA-only pin bumps of trusted actions (`CodeGovernanceLab/PrGovernance`, `actions/*`, `github/*`, or default-branch configured `trusted_actions`), workflow version bumps, or adding an unprivileged read-only CI workflow | Auto-approve and merge without a card when CI is green **and** two independent AI reviewers from different vendors (Vendor A = Codex connector `openai`; Vendor B = non-OpenAI reviewer, preferring the central AI gateway `review` scenario) both report no HIGH/blocking finding on the same head. **Never loop** and **capped** (at most 1 review per vendor per `head_sha`, daily YELLOW cap, monthly budget ceiling; hitting any cap escalates immediately without queueing or retries) | No card when auto-approved (listed in weekly report); immediate single card showing `[YELLOW]` if either reviewer reports HIGH/blocking, they disagree, 2 distinct vendors cannot be verified, or a cap is hit (upgraded to `[RED]` if a reviewer flags `should_be_red`) |
+| **YELLOW** | Governance changes that strictly tighten rules or only touch docs (without weakening mandatory rules), SHA-only pin bumps of trusted actions (`CodeGovernanceLab/PrGovernance`, `actions/*`, `github/*`, or default-branch configured `trusted_actions`), workflow version bumps, or adding an unprivileged read-only CI workflow | Merges like GREEN once the required checks and `risk-gate` pass. AI reviews are advice and never a condition (unless the repository sets `ai_review: required`) | No card; listed separately in the weekly merge report |
 | **GREEN** | Ordinary code, ordinary docs, verified patch/minor dependency updates, and Coordinator-supervised business PRs (including IB/QPK funds-path code with positive GitHub push-activity proof from the Builder App or Owner and no unattended signal, which merge via `agent-approved` after CI passes; AI review remains advisory by default) | Existing Autoland auto-merge once CI and policy checks pass | No card; listed in the weekly merge report (`bin/agentops-weekly-report`, `.github/workflows/weekly-report.yml`) |
-
-**AI lane trial** (`gates/ai_lane.py`): on RED heads Autoland records what two
-vendors would decide, without changing approval, labels, cards or merges. Money
-and trading, secrets and IAM, owner paths, rule loosening, uncertain
-classification, new privileged workflows, deploys of trading repositories and the
-files that define approval rules always stay with the Owner. The second review runs only while the
-gateway caller has more than $5 left this month. The weekly report counts the
-results. Turning the lane into a real approval needs a separate Owner decision.
-
-For YELLOW, the gateway response must identify a known, distinct vendor
-(a model served by OpenCode counts as the lab that made it).
-The canonical `x-gateway-vendor` must match the vendor derived from
-`x-gateway-model` on that call, including on fallback. Failed or unverifiable
-attempts consume both caps and are never retried on that head. Autoland tries
-the next eligible reviewer if available, then escalates if quorum is missing.
 
 Hardened funds-path supervision proof (`verify_supervised_push_proof` and
 `detect_unattended_agent` in `gates/notification_tier.py`):
@@ -312,9 +297,9 @@ on the card.
 | --- | --- |
 | failing tests, lint, types, formatting (GREEN) and stalled fixes | Owner approval when required checks pass |
 | infrastructure flakes (rerun) | all RED PRs (money/trading, deploys, secrets/IAM, rule loosening, uncertain) |
-| conflicts, branch behind base | YELLOW escalations (reviewer HIGH finding, cross-vendor disagreement, or missing 2nd vendor) |
+| conflicts, branch behind base | any PR whose `risk-gate` asks for `owner-approved` |
 | ordinary code, docs, patch/minor dependency updates (GREEN) | Coordinator repository changes, `merge_deploys`, `owner_paths` |
-| rule-tightening/docs governance updates and trusted action SHA/version bumps (YELLOW, only with CI green + 2 cross-vendor AI approvals) | monthly multi-model audit flags for missed RED merges |
+| rule-tightening/docs governance updates and trusted action SHA/version bumps (YELLOW) | monthly multi-model audit flags for missed RED merges |
 
 ## Trust boundaries
 
@@ -378,11 +363,9 @@ on the card.
 - Changes to governance files (`.github/governance/`, `governance/policy.json`,
   `governance/merge_gate.py`, `CODEOWNERS`) are evaluated against base vs. head
   content: any loosening or uncertain edit is `RED` (always Owner); provably
-  tightening-only or docs-only edits are `YELLOW` (requiring green CI plus two
-  independent cross-vendor AI reviewers on the same head, with no fix-and-re-review
-  loop).
-- State comments (`<!-- agentops-state ... -->`, including `yellow_review_log`
-  and `yellow_escalated`) count **only** from the Coordinator bot account;
+  tightening-only or docs-only edits are `YELLOW` (merged once the hard
+  gates pass).
+- State comments (`<!-- agentops-state ... -->`) count **only** from the Coordinator bot account;
   forged copies from any other user or bot are ignored. Claims are posted by the
   Builder or Autofix bot to coordinate cooperating agents and are not a security
   boundary.
