@@ -22,6 +22,7 @@ import urllib.parse
 from typing import Any
 
 # Re-exported: callers and tests import these from this module.
+from gates.owner_scope import deletes_data, is_auto_code, routine_pin, untrusted_uses
 from gates.codeowners_change import (  # noqa: F401
     _is_removed_exact_path,
     _parse_codeowners,
@@ -62,8 +63,6 @@ from gates.tier_patterns import (  # noqa: F401
     WORKFLOW_FORBIDDEN_VERSION_LINE_RE,
     WORKFLOW_PATH_RE,
     WORKFLOW_VERSION_KEY_RE,
-    _PRIVILEGED_WORKFLOW_RES,
-    _USES_RE,
     _is_governance_path,
     _is_md_or_docs,
     _matches_rule,
@@ -90,7 +89,7 @@ URGENCY_NONE = "none"
 
 URGENT_RED_CATEGORIES = frozenset({
     "money_trading",
-    "secrets_iam",
+    "secrets_iam", "data_deletion",
     "production_deploy",
     "rule_loosening",
     "coordinator_self",
@@ -202,7 +201,6 @@ def collect_cursor_pages(fetch_page_fn, first_url: str, *, max_pages: int = 10) 
         m = _NEXT_LINK_RE.search(link_header or "")
         next_url = m.group(1).strip() if m else None
     return out
-
 
 
 def _norm_login_key(login: str) -> str:
@@ -564,8 +562,6 @@ def detect_unattended_agent(
     return bool(signals), signals
 
 
-
-
 def is_real_workflow_uses_line(full_lines: list[str], line_idx: int) -> tuple[bool, str]:
     """Verify using the full YAML file that line_idx is a real GitHub Actions step/job `uses:` entry."""
     if line_idx < 0 or line_idx >= len(full_lines):
@@ -814,13 +810,14 @@ _STRICTER_WHEN_TRUE_DEFAULTS = {
 }
 _STRICTER_WHEN_FALSE_DEFAULTS = {
     "dependabot_template_exemption": False,
+    "auto_pins": False,
 }
 _PROTECTED_LIST_KEYS = frozenset({
     "r2_paths", "owner_paths", "owner_approval_paths", "red_paths", "funds_paths",
 })
 _EXEMPTION_LIST_KEYS = frozenset({
     "r0_paths", "dependabot_auto", "agent_dispatch", "ops_dispatch",
-    "ops_toggle", "flake_rerun_jobs", "trusted_actions",
+    "ops_toggle", "flake_rerun_jobs", "trusted_actions", "auto_code_paths",
 })
 _UPPER_BOUND_NUM_DEFAULTS = {
     "max_r1_diff_lines": 500,
@@ -1117,15 +1114,11 @@ def _bump_tier(cur: str, new: str) -> str:
     return new if TIER_ORDER[new] > TIER_ORDER[cur] else cur
 
 
-
-
 # ---- Docs-only / tests-only tier downgrade ---------------------------------
 # Only ever lowers a RED that came purely from repo-level reasons (coordinator
 # repo, merge_deploys) to YELLOW. Never raises a tier, never touches a PR that
 # any file-level rule already marked RED, and never applies to uncertain results.
 _DOWNGRADE_REPO_CATEGORIES = frozenset({"coordinator_self", "production_deploy", "static_site_deploy"})
-
-
 
 
 def downgrade_kind(repo: str, pol: dict | None, pr_files: list[dict]) -> str | None:
@@ -1161,6 +1154,23 @@ def downgrade_kind(repo: str, pol: dict | None, pr_files: list[dict]) -> str | N
         ):
             return None
     return "tests"
+
+
+def _json_or_none(text: Any) -> Any:
+    try:
+        return json.loads(text) if isinstance(text, str) else None
+    except ValueError:
+        return None
+
+
+def _added_workflow_mark(fname: str, text: str, trusted_actions) -> tuple[str, str, str]:
+    """Tier, reason and category of a new workflow: only an unprivileged read-only one is YELLOW."""
+    why = privileged_workflow_reason(text)
+    if why:
+        return TIER_RED, f"adds privileged workflow `{fname}` ({why})", "workflow_edit"
+    if untrusted_uses(text, trusted_actions):
+        return TIER_RED, f"adds workflow `{fname}` referencing untrusted action(s)", "workflow_edit"
+    return TIER_YELLOW, f"adds unprivileged read-only workflow `{fname}`", "governance_tighten"
 
 
 def classify_pr_tier(
@@ -1289,6 +1299,16 @@ def classify_pr_tier(
         changed = added + removed
         is_doc = all(DOC_EXT_RE.search(p) for p in paths)
 
+        # 0. Repository opt-ins (gates/owner_scope.py), and deleted data, which nothing exempts.
+        if not is_doc and deletes_data(paths, added):
+            mark(TIER_RED, f"deletes stored data in `{fname}`", "data_deletion")
+            continue
+        if routine_pin(repo, pol, f, head_contents.get(fname), parse_fn=parse_pure_workflow_sha_patch,
+                       trusted=trusted_actions, verify_fn=verify_sha_targets_fn):
+            mark(TIER_YELLOW, f"SHA-only pin bump of trusted action(s) in `{fname}`", "trusted_action_sha_pin")
+            continue
+        auto_code = is_auto_code(repo, pol, paths)
+
         # 1. Explicit repo/org always-red paths. Record custom owner_paths without
         # short-circuiting so urgent checks (money/trading, deploys, secrets/IAM,
         # rule loosening) ALWAYS run before urgency is decided.
@@ -1324,17 +1344,17 @@ def classify_pr_tier(
                 continue
 
         # 3. Production deploy files and workflows.
-        if any(DEPLOY_WORKFLOW_PATH_RE.match(p) or DEPLOY_PATH_RE.search(_norm_path(p)) for p in paths):
+        if not auto_code and any(DEPLOY_WORKFLOW_PATH_RE.match(p) or DEPLOY_PATH_RE.search(_norm_path(p)) for p in paths):
             mark(TIER_RED, f"touches production deploy/infra path `{fname}`", "production_deploy")
             continue
 
         # 4. Secrets / IAM paths and diff constructs.
-        if any(SECRETS_IAM_PATH_RE.search(_norm_path(p)) for p in paths):
-            mark(TIER_RED, f"touches secrets/IAM/auth path `{fname}`", "secrets_iam")
-            continue
-        if not is_doc and any(SECRETS_IAM_DIFF_RE.search(ln) for ln in changed):
-            mark(TIER_RED, f"diff touches secrets/IAM/OIDC in `{fname}`", "secrets_iam")
-            continue
+        auth_path = any(SECRETS_IAM_PATH_RE.search(_norm_path(p)) for p in paths)
+        if auth_path or not is_doc and any(SECRETS_IAM_DIFF_RE.search(ln) for ln in changed):
+            what = "touches secrets/IAM/auth path" if auth_path else "diff touches secrets/IAM/OIDC in"
+            mark(TIER_YELLOW if auto_code else TIER_RED, f"{what} `{fname}`", "auth_code" if auto_code else "secrets_iam")
+            if not auto_code:
+                continue
 
         # 5. Safety bypasses / test weakening anywhere.
         if TEST_PATH_RE.search(fname) and any(TEST_SKIP_RE.search(ln) for ln in added):
@@ -1384,23 +1404,7 @@ def classify_pr_tier(
                 mark(TIER_RED, f"modifies workflow `{fname}` beyond trusted SHA/version pin bumps ({sha_why})", "workflow_edit")
                 continue
             # status == "added": allow only strictly unprivileged read-only CI workflows as YELLOW.
-            priv_why = privileged_workflow_reason(head_text)
-            if priv_why:
-                mark(TIER_RED, f"adds privileged workflow `{fname}` ({priv_why})", "workflow_edit")
-                continue
-            uses_repos = [
-                ref.split("@", 1)[0].split("/", 2)[:2]
-                for ref in _USES_RE.findall(head_text)
-                if not ref.startswith("./") and not ref.startswith("docker://") and "@" in ref
-            ]
-            untrusted_added = [
-                f"{parts[0]}/{parts[1]}" for parts in uses_repos
-                if len(parts) == 2 and not is_trusted_action(f"{parts[0]}/{parts[1]}", trusted_actions)
-            ]
-            if untrusted_added:
-                mark(TIER_RED, f"adds workflow `{fname}` referencing untrusted action(s)", "workflow_edit")
-                continue
-            mark(TIER_YELLOW, f"adds unprivileged read-only workflow `{fname}`", "governance_tighten")
+            mark(*_added_workflow_mark(fname, head_text, trusted_actions))
             continue
 
         # 7. Governance files (policy JSON, CODEOWNERS, governance docs, security configs, gates).
@@ -1419,12 +1423,8 @@ def classify_pr_tier(
                 if status == "added":
                     mark(TIER_RED, f"uncertain classification: newly added policy `{fname}`", "uncertain", is_uncertain=True)
                     continue
-                try:
-                    base_obj = json.loads(base_contents[fname]) if isinstance(base_contents.get(fname), str) else None
-                    head_obj = json.loads(head_contents[fname]) if isinstance(head_contents.get(fname), str) else None
-                except ValueError:
-                    base_obj, head_obj = None, None
-                verdict, pol_reasons = analyze_policy_json_change(base_obj, head_obj)
+                verdict, pol_reasons = analyze_policy_json_change(
+                    _json_or_none(base_contents.get(fname)), _json_or_none(head_contents.get(fname)))
                 if verdict in ("tighten", "noop"):
                     mark(TIER_YELLOW, f"governance policy tightening in `{fname}`", "governance_tighten")
                 elif verdict == "loosen":
