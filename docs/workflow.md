@@ -110,8 +110,8 @@ recover the branch.
 
 ### Fewer Owner taps
 
-- Two or more READY RED PRs share one Telegram batch card with a two-step `Approve all N`; each PR
-  is re-validated right before its own approval (see [router.md](router.md)). One RED PR keeps the
+- Two or more READY PRs (RED or escalated YELLOW) share one Telegram batch card with a two-step `Approve all N`; each PR
+  is re-validated right before its own approval (see [router.md](router.md)). One such PR keeps the
   single card.
 - Docs-only and tests-only PRs drop from RED to YELLOW when they are RED only because of
   repo-level reasons (the coordinator repository itself, or `merge_deploys`); this never raises a

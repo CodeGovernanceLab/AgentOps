@@ -1,6 +1,6 @@
-// Telegram batch approval card: ONE card for two or more READY RED pull requests.
+// Telegram batch approval card: ONE card for two or more READY pull requests, RED or YELLOW.
 //
-// READY = RED card already sent only after green CI (#118), every required check green except the
+// READY = decision card already sent only after green CI (#118), every required check green except the
 // approval gate, no hold, and the Owner has not approved the current head. Nothing here widens approval:
 // the batch only stores references (repo, pr, full head sha, org); on confirm EACH item is re-read from
 // GitHub and validated just before its own `owner-approved` write (same helper as the single card), so
@@ -252,7 +252,7 @@ export function batchItem(card, nowSec) {
   return {
     key: repo + "#" + pr, repo, pr, head, org: orgOf(repo),
     heading: card.heading, summary: clip(card.summary || card.text.split("\n")[0], 110),
-    risk: clip(card.risk || "", 90), daily: !!card.daily, tier: card.tier, required: card.required || [],
+    risk: clip(card.risk || "", 90), daily: !!card.daily, quiet: !!card.silent, tier: card.tier, required: card.required || [],
     ts: nowSec, exp: nowSec + INITIAL_TTL_SEC,
   };
 }
@@ -365,7 +365,7 @@ export async function maybeBatchCard(env, card, opts = {}) {
   const meta = card?.meta;
   const none = { handled: false };
   if (store && secret && meta && meta.deploy) await revokeDeploy(env, store, meta, fetchImpl, nowSec);
-  if (!store || !secret || !meta || !card.isPr || !card.canApprove || card.tier !== "RED" || meta.deploy) return none;
+  if (!store || !secret || !meta || !card.isPr || !card.canApprove || !["RED", "YELLOW"].includes(card.tier) || meta.deploy) return none;
   const org = orgOf(meta.repo);
   const owners = String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((o) => o.toLowerCase());
   if (!owners.includes(org)) return none;
@@ -445,8 +445,12 @@ async function publishBatch(env, store, batch, locale, nowSec, fetchImpl) {
   const { TELEGRAM_BOT_TOKEN: token, TELEGRAM_WEBHOOK_SECRET: secret, TELEGRAM_CHAT_ID: chatId } = env;
   const text = renderBatchText(batch, locale);
   const markup = await buildBatchKeyboard(batch, secret, locale, nowSec);
+  const quiet = activeItems(batch).every(({ it }) => it.quiet);
+  const current = chatId && batch.message_id && String(batch.chat_id) === String(chatId);
+  // An edit makes no sound, so an urgent pull request joining a silent batch gets a new message.
+  const alert = current && batch.quiet && !quiet;
   let edited = false;
-  if (chatId && batch.message_id && String(batch.chat_id) === String(chatId)) {
+  if (current && !alert) {
     try {
       await tgApi(fetchImpl, token, "editMessageText", {
         chat_id: chatId, message_id: batch.message_id, text, disable_web_page_preview: true, reply_markup: markup,
@@ -455,8 +459,14 @@ async function publishBatch(env, store, batch, locale, nowSec, fetchImpl) {
     } catch { console.warn("Batch refresh failed"); }
   }
   if (!edited && !batch.used && activeItems(batch).length) {
-    const sent = await tgApi(fetchImpl, token, "sendMessage", { chat_id: chatId, text, disable_web_page_preview: true, reply_markup: markup });
-    const saved = await store.call("batch_set_msg", { id: batch.id, chatId, messageId: sent.result.message_id });
+    const sent = await tgApi(fetchImpl, token, "sendMessage", { chat_id: chatId, text, disable_web_page_preview: true, disable_notification: quiet, reply_markup: markup });
+    const saved = await store.call("batch_set_msg", { id: batch.id, chatId, messageId: sent.result.message_id, quiet });
+    if (alert) {
+      await tgApi(fetchImpl, token, "editMessageText", {
+        chat_id: chatId, message_id: batch.message_id, reply_markup: { inline_keyboard: [] },
+        text: resolveLocale(locale) === "zh" ? "🔄 已并入新的批量审批，请查看最新卡片" : "🔄 Moved to a new batch. Check the latest card.",
+      }).catch(() => console.warn("Batch refresh failed"));
+    }
     // An approval can arrive while Telegram is returning the initial receipt.
     const latest = saved.batch;
     if (latest && latest.ver !== batch.ver) {

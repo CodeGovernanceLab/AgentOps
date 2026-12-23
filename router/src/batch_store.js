@@ -69,7 +69,7 @@ export class BatchStoreCore {
       case "batch_create": return this.run(() => this.batchCreate(a.batch, a.nowSec));
       case "batch_upsert": return this.run(() => this.batchUpsert(a.id, a.items, a.nowSec));
       case "batch_get": return this.run(() => this.batchGet(a.id, a.nowSec));
-      case "batch_set_msg": return this.run(() => this.batchSetMsg(a.id, a.chatId, a.messageId));
+      case "batch_set_msg": return this.run(() => this.batchSetMsg(a.id, a.chatId, a.messageId, a.quiet));
       case "batch_skip": return this.run(() => this.batchSkip(a.id, a.index, a.ver, a.nowSec));
       case "batch_claim": return this.run(() => this.batchClaim(a.id, a.ver, a.nowSec));
       default: return { ok: false, error: "bad_op" };
@@ -236,10 +236,10 @@ export class BatchStoreCore {
     return { ok: true, batch: b, changed };
   }
 
-  async batchSetMsg(id, chatId, messageId) {
+  async batchSetMsg(id, chatId, messageId, quiet) {
     const b = await this.storage.get(BATCH_PREFIX + id);
     if (!b) return { ok: false, error: "not_found" };
-    const batch = { ...b, chat_id: chatId, message_id: messageId };
+    const batch = { ...b, chat_id: chatId, message_id: messageId, quiet: !!quiet };
     await this.storage.put(BATCH_PREFIX + id, batch);
     return { ok: true, batch };
   }
