@@ -11,7 +11,7 @@ BOT = {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}
 
 
 class RefreshBeforeFixTests(unittest.TestCase):
-    def evaluate(self, *, behind=2, state=None, comments=(), extra=None, runs=(bad_run,), files=None, **pull):
+    def evaluate(self, *, behind=2, state=None, comments=(), extra=None, runs=(bad_run,), files=None, policy=None, **pull):
         pull = {"mergeable": True, "mergeable_state": "blocked", "changed_files": 1, **pull}
         notes = list(comments)
         if state is not None:
@@ -19,7 +19,7 @@ class RefreshBeforeFixTests(unittest.TestCase):
         data = {COMPARE: {"behind_by": behind}, **(extra or {})}
         if files:
             data[f"/repos/{REPO}/pulls/1/files"] = files
-        _, fake, result = run(routes(pr(**pull), runs, [ai_ok, risk_ok], comments=notes, extra=data))
+        _, fake, result = run(routes(pr(**pull), runs, [ai_ok, risk_ok], comments=notes, policy=policy, extra=data))
         return fake, result
 
     def state(self, fake):
@@ -75,6 +75,23 @@ class RefreshBeforeFixTests(unittest.TestCase):
         }.items():
             with self.subTest(name):
                 self.assertNotIn(UPDATE, self.evaluate(**options)[0].writes)
+
+    def test_generic_entry_file_does_not_stop_the_update_after_opting_in(self):
+        def changed(*names):
+            return [{"filename": name, "status": "modified", "additions": 1, "deletions": 0, "patch": "+x"} for name in names]
+
+        def updated(names, policy):
+            fake, _ = self.evaluate(files=changed(*names), changed_files=len(names), policy={"autoland": policy})
+            return UPDATE in fake.writes
+
+        entry = ("adapters/a/app/main.py", "docs/a.md")
+        self.assertTrue(updated(entry, {"auto_pins": True}))
+        self.assertTrue(updated(entry[:1], {"auto_pins": True}))
+        self.assertFalse(updated(entry, {}))
+        self.assertFalse(updated(entry, {"auto_pins": True, "funds_path_repo": True}))
+        self.assertFalse(updated((*entry, "src/orders/router.py"), {"auto_pins": True}))
+        self.assertFalse(updated(("src/orders/main.py",), {"auto_pins": True}))
+        self.assertFalse(updated(("app/domain/main.py",), {"auto_pins": True, "funds_paths": ["app/domain"]}))
 
     def test_refused_update_falls_back_to_a_fix(self):
         fake, result = self.evaluate(extra={("status", *UPDATE[:2]): 403})
