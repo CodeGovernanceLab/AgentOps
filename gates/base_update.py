@@ -1,6 +1,7 @@
 """Base-outdated detection and the single behind-base branch update path for Autoland."""
 
 import re
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 GATE_OUTDATED = "Base branch advanced since this head was built; update the branch first"
@@ -35,6 +36,9 @@ def _review_pending(pol, statuses, found, approved):
 
 
 _GO = object()
+# GitHub builds its test merge in the background; the next evaluation sees the new one.
+PREVIEW_LAGS = object()
+PREVIEW_WAIT_HOURS = 2
 
 
 def _gatekeep(coord, gh, repo, n, labels, cid, st, pol, statuses, found, approved, needs_human, sha):
@@ -55,38 +59,55 @@ def _gatekeep(coord, gh, repo, n, labels, cid, st, pol, statuses, found, approve
 def _can_carry(coord, gh, repo, n, pr, labels, st, pol, statuses, sha):
     if (st.get("owner_approved_carry") or {}).get("approved_sha") == sha:
         return False
-    return (coord.can_carry_owner_approval(repo, pol, statuses)
+    return (coord.can_carry_owner_approval(statuses)
             and coord.is_owner_approved(gh, repo, n, sha, labels, statuses, st=st, pr=pr))
 
 
 def _carry_patch_id(coord, gh, repo, pr, sha):
-    """Require GitHub's test merge to preserve the approved diff before updating."""
-    base = pr["base"].get("sha") or ""
+    """Require GitHub's test merge to preserve the approved diff before updating.
+
+    Returns (base tip, patch id), PREVIEW_LAGS, or None when the approval cannot carry.
+    """
+    # `pr["base"]["sha"]` stays at the base of the last push to the pull request, so after
+    # a sibling merged it is old. The branch itself names the base that update-branch uses.
+    ref = quote(pr["base"]["ref"], safe="/")
+    live = gh.get(f"/repos/{repo}/git/ref/heads/{ref}") or {}
+    base = (live.get("object") or {}).get("sha") or ""
     preview = pr.get("merge_commit_sha") or ""
-    if not re.fullmatch(r"[0-9a-f]{40}", preview):
+    if not re.fullmatch(r"[0-9a-f]{40}", base) or pr.get("mergeable") is False:
         return None
+    if not re.fullmatch(r"[0-9a-f]{40}", preview):
+        return PREVIEW_LAGS
     # The open PR's test merge has the opposite parent order to update-branch.
     commit = gh.get(f"/repos/{repo}/git/commits/{preview}") or {}
     if [p.get("sha") for p in commit.get("parents") or []] != [base, sha]:
-        return None
+        return PREVIEW_LAGS
     # Comparing base...head alone uses the old merge base and misses changes
     # to hunk context that will appear in the updated branch's own diff.
     approved = coord.pr_patch_id(gh, repo, base, sha)
     if not approved or approved != coord.pr_patch_id(gh, repo, base, preview):
         return None
-    # The PR snapshot and preview can both lag the branch update target.
-    ref = quote(pr["base"]["ref"], safe="/")
-    live = gh.get(f"/repos/{repo}/git/ref/heads/{ref}") or {}
-    return approved if (live.get("object") or {}).get("sha") == base else None
+    return base, approved
 
 
-def _record_update(coord, gh, repo, n, cid, st, pr, sha, patch_id):
-    if not patch_id:
+def _await_preview(coord, gh, repo, n, cid, st, sha):
+    """Record the first lagging evaluation of this head; False once the wait is over."""
+    now = datetime.now(timezone.utc)
+    wait = st.get("preview_wait") or {}
+    if wait.get("head") != sha:
+        st["preview_wait"] = {"head": sha, "since": now.isoformat()}
+        coord.save_state(gh, repo, n, cid, st, "waiting: GitHub to rebuild the merge preview")
+        return True
+    return now - datetime.fromisoformat(wait["since"]) < timedelta(hours=PREVIEW_WAIT_HOURS)
+
+
+def _record_update(coord, gh, repo, n, cid, st, pr, sha, carry):
+    if not carry:
         coord.save_state(gh, repo, n, cid, st, f"updated branch `{sha[:7]}` with base")
         return coord.say(repo, n, "updated branch with base")
     st["owner_approved_carry"] = {
-        "approved_sha": sha, "base_ref": pr["base"]["ref"], "base_sha": pr["base"].get("sha") or "",
-        "patch_id": patch_id,
+        "approved_sha": sha, "base_ref": pr["base"]["ref"], "base_sha": carry[0],
+        "patch_id": carry[1],
     }
     coord.save_state(gh, repo, n, cid, st,
                      f"updated owner-approved branch `{sha[:7]}` with base (clean-merge carry-forward)")
@@ -105,15 +126,19 @@ def update_behind_branch(coord, gh, repo, n, pr, labels, cid, st, pol, runs, sta
         return coord.escalate(gh, repo, n, labels, cid, st, MANUAL, context=ctx)
     if coord._pr_touches_funds_path(gh, repo, n, pol, expected_count=pr.get("changed_files")):
         return coord._skip_funds_update_branch(gh, repo, n, pr, cid, st, sha)
-    patch_id = _carry_patch_id(coord, gh, repo, pr, sha) if approved else ""
-    if approved and not patch_id:
+    carry = _carry_patch_id(coord, gh, repo, pr, sha) if approved else None
+    if carry is PREVIEW_LAGS:
+        if _await_preview(coord, gh, repo, n, cid, st, sha):
+            return "wait"
+        carry = None
+    if approved and not carry:
         return coord.escalate(gh, repo, n, labels, cid, st, MANUAL, context=ctx)
     status, _ = coord.act(gh, "PUT", f"/repos/{repo}/pulls/{n}/update-branch", {"expected_head_sha": sha})
     st["update_branch_head"], st["update_branch_status"] = sha, status
     if status >= 300:
         reason = f"branch is behind base and GitHub refused update-branch ({status}); update branch manually"
         return coord.escalate(gh, repo, n, labels, cid, st, reason, context=ctx)
-    return _record_update(coord, gh, repo, n, cid, st, pr, sha, patch_id)
+    return _record_update(coord, gh, repo, n, cid, st, pr, sha, carry)
 
 
 def gate_base_update(coord, gh, repo, n, pr, labels, cid, st, pol, reasons, context, dependabot_login):

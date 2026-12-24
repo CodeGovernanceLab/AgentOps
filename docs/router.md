@@ -87,13 +87,7 @@ in Telegram without opening GitHub:
    - `AGENTOPS_TELEGRAM_LOCALE`: `en` (default) or `zh`
    - `AGENTOPS_TELEGRAM_OWNER_USER_ID`: numeric Telegram user ID of the owner
    - Optional `AGENTOPS_BRIEF_API_URL` and `AGENTOPS_BRIEF_MODEL`:
-     legacy endpoint for the pre-audit brief when the gateway is unavailable,
-     and the last direct-key fallback for the external pre-review
-   - Existing OpenCode Go repository variables (`OPENCODE_BASE_URL`,
-     `OPENCODE_CROSS_REVIEW_MODEL`, `OPENCODE_REVIEW_MODEL`): first direct-key fallbacks
-     for the external pre-review
-     (`review_cross` then `review_primary`) whenever `OPENCODE_API_KEY` is present in the
-     runtime environment and the rotated model id resolves to a distinct vendor at runtime
+     legacy endpoint for the pre-audit brief when the gateway is unavailable
 2. **`router-production` environment secrets**:
    - `TELEGRAM_WEBHOOK_SECRET`: random secret token sent by Telegram in
      `X-Telegram-Bot-Api-Secret-Token` and used to HMAC-sign inline button payloads

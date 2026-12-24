@@ -71,17 +71,57 @@ class BaseUpdateTests(unittest.TestCase):
                 again, _ = self.gate_run(owner=owner, comments=[comment])
                 self.assertEqual(again.writes, [])
 
-    def test_owner_update_stops_before_context_drift_or_stale_preview(self):
-        # Only a nearby context line changed on base. The +/- lines still match.
-        drift = carry_diff().replace(" keep\n", " nearby\n", 1)
-        preview_diff = f"/repos/{REPO}/compare/{self.base}...{self.preview}"
+    def test_owner_update_uses_the_live_base_when_the_pull_request_reports_an_old_one(self):
+        # GitHub keeps pr.base.sha at the last push, so after a sibling merged it is behind main.
+        live = "9" * 40
+        fake, result = self.gate_run(owner=True, extra={
+            f"/repos/{REPO}/git/ref/heads/main": {"object": {"sha": live}},
+            f"/repos/{REPO}/git/commits/{self.preview}": {"parents": [{"sha": live}, {"sha": SHA}]},
+            f"/repos/{REPO}/compare/{live}...{SHA}": carry_diff(),
+            f"/repos/{REPO}/compare/{live}...{self.preview}": carry_diff(start=42),
+        })
+        self.assertIn("updated", result)
+        self.assertEqual(fake.writes.count(self.update), 1)
+        self.assertIn(f'"base_sha": "{live}"', self.state_comment(fake)["body"])
+
+    def test_owner_update_waits_for_a_lagging_preview_and_then_asks(self):
         preview_commit = f"/repos/{REPO}/git/commits/{self.preview}"
         for extra in (
-            {preview_diff: drift},
-            {preview_diff: None},
             {preview_commit: None},
             {preview_commit: {"parents": [{"sha": self.base}, {"sha": "1" * 40}]}},
             {f"/repos/{REPO}/git/ref/heads/main": {"object": {"sha": "2" * 40}}},
+        ):
+            with self.subTest(extra=extra):
+                fake, result = self.gate_run(owner=True, extra=extra)
+                self.assertEqual(result, "wait")
+                self.assertNotIn(self.update, fake.writes)
+                comment = self.state_comment(fake)
+                self.assertNotIn("owner_approved_carry", comment["body"])
+                # An earlier wait of the same head for something else does not count.
+                old = al.iso(al.now() - al.timedelta(hours=9))
+                _, state = al.Coordinator({}).state(fake, REPO, 1, comments=[comment])
+                for hours, expected in ((1, "wait"), (3, "needs human")):
+                    since = (al.now() - al.timedelta(hours=hours)).isoformat()
+                    aged = {**state, "waiting_head": SHA, "waiting_since": old, "preview_wait": {"head": SHA, "since": since}}
+                    again, result = self.gate_run(owner=True, extra=extra, comments=[
+                        dict(comment, body=f"{al.STATE_MARK}{al.dump_state(aged)} -->")])
+                    self.assertIn(expected, result)
+                    self.assertNotIn(self.update, again.writes)
+
+    def test_owner_update_also_works_in_the_coordinator_repository(self):
+        with patch.dict("os.environ", GITHUB_REPOSITORY=REPO):
+            fake, result = self.gate_run(owner=True)
+        self.assertIn("updated", result)
+        self.assertEqual(fake.writes.count(self.update), 1)
+
+    def test_owner_update_stops_before_context_drift(self):
+        # Only a nearby context line changed on base. The +/- lines still match.
+        drift = carry_diff().replace(" keep\n", " nearby\n", 1)
+        preview_diff = f"/repos/{REPO}/compare/{self.base}...{self.preview}"
+        for extra in (
+            {preview_diff: drift},
+            {preview_diff: None},
+            {f"/repos/{REPO}/git/ref/heads/main": None},
         ):
             with self.subTest(extra=extra):
                 fake, result = self.gate_run(owner=True, extra=extra)

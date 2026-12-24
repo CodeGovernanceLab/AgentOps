@@ -274,18 +274,7 @@ def norm_login(login: str) -> str:
     return login[:-5] if login.endswith("[bot]") else login
 
 
-_PASSTHROUGH_ENV_KEYS = (
-    "OPENCODE_BASE_URL",
-    "OPENCODE_CROSS_REVIEW_MODEL",
-    "OPENCODE_REVIEW_MODEL",
-    "OPENCODE_API_KEY",
-    "AI_GATEWAY_URL",
-    "AI_GATEWAY_TOKEN",
-    "ANTHROPIC_API_KEY",
-    "AI_SERVICE_ANTHROPIC_API_KEY",
-    "GEMINI_API_KEY",
-    "AI_SERVICE_GEMINI_API_KEY",
-)
+_PASSTHROUGH_ENV_KEYS = ("AI_GATEWAY_URL", "AI_GATEWAY_TOKEN")
 
 
 def load_config() -> dict:
@@ -1044,10 +1033,8 @@ class Coordinator:
         followup_wait = float(pol.get("ai_review_followup_wait_minutes", 5))
         return max(0.0, min(full_wait, followup_wait))
 
-    def can_carry_owner_approval(self, repo: str, pol: dict, statuses: dict) -> bool:
+    def can_carry_owner_approval(self, statuses: dict) -> bool:
         """True when updating a behind branch can safely carry forward an already-valid owner approval."""
-        if repo.lower() == os.environ.get("GITHUB_REPOSITORY", "").lower():
-            return False
         risk = statuses.get("risk-gate") or {}
         desc = risk.get("description") or ""
         if risk.get("state") != "success" and "needs owner-approved" in desc and "or agent-approved" not in desc:

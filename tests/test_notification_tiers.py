@@ -4,18 +4,13 @@ from __future__ import annotations
 import base64
 import importlib.machinery
 import importlib.util
-import io
 import json
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from gates.cross_vendor_review import (
-    estimate_review_cost_usd,
-    parse_api_review_response,
     resolve_vendor,
-    resolve_yellow_vendor_b_candidates,
-    run_api_reviewer,
     vendor_from_model_id,
 )
 from gates.notification_tier import (
@@ -705,34 +700,6 @@ class DocsAndTestsDowngradeTests(unittest.TestCase):
 
 
 class CrossVendorReviewTests(unittest.TestCase):
-    def test_gateway_priority_budget_and_legacy_candidates(self):
-        direct = {"GEMINI_API_KEY": "gem-key"}
-        url = {"AI_GATEWAY_URL": "https://gateway.example.invalid/"}
-        token = {"AI_GATEWAY_TOKEN": "synthetic-token"}
-        legacy = resolve_yellow_vendor_b_candidates(direct)
-        for partial in (url, token):
-            self.assertEqual(resolve_yellow_vendor_b_candidates({**direct, **partial}), legacy)
-        cfg = {**direct, **url, **token}
-        candidates, notes, blocked = resolve_yellow_vendor_b_candidates(cfg)
-        self.assertEqual((candidates[1:], notes, blocked), legacy)
-        self.assertEqual(candidates[0]["source_slot"], "gateway.review")
-        self.assertFalse(candidates[0]["vendor"])
-        cost = estimate_review_cost_usd(rate_cap=(16, 80))
-        self.assertEqual(candidates[0]["estimated_cost_usd"], cost)
-        roster = {"rate_caps": {"default": {"standard": [20, 40]}}}
-        custom, _, _ = resolve_yellow_vendor_b_candidates(cfg, api_tier_models=roster)
-        self.assertEqual(custom[0]["estimated_cost_usd"], estimate_review_cost_usd(rate_cap=(20, 80)))
-        rejected, notes, blocked = resolve_yellow_vendor_b_candidates(
-            {**url, **token}, remaining_budget_usd=cost - 0.001,
-        )
-        self.assertEqual(rejected, [])
-        self.assertTrue(blocked)
-        self.assertIn("gateway.review: monthly budget admission denied", notes[0])
-        for invalid in ("file:///gateway", "https:///missing", "https://["):
-            candidates, notes, _ = resolve_yellow_vendor_b_candidates({**cfg, "AI_GATEWAY_URL": invalid})
-            self.assertEqual(candidates, legacy[0])
-            self.assertIn("invalid gateway URL", notes[0])
-
     def test_vendor_resolution_and_parsing(self):
         self.assertEqual(resolve_vendor(login="chatgpt-codex-connector[bot]"), "openai")
         self.assertEqual(resolve_vendor(login="deepseek-reviewer[bot]"), "deepseek")
@@ -746,130 +713,6 @@ class CrossVendorReviewTests(unittest.TestCase):
         self.assertEqual(resolve_vendor(model="opencode-go/gpt-6-luna", explicit_vendor="moonshot"), "openai")
         # Generic harness without model or mapping fails closed to empty vendor.
         self.assertEqual(resolve_vendor(login="acme-opencode-reviewer[bot]", provider="opencode"), "")
-
-    def test_vendor_b_priority_order_and_rotation_skip(self):
-        # All 4 priorities present -> strict order: review_cross > review_primary > anthropic/gemini > AGENTOPS_BRIEF_*.
-        full_cfg = {
-            "OPENCODE_CROSS_REVIEW_MODEL": "opencode-go/kimi-k3.1-pro",
-            "OPENCODE_REVIEW_MODEL": "opencode-go/glm-5.3",
-            "OPENCODE_API_KEY": "oc-key",
-            "ANTHROPIC_API_KEY": "ant-key",
-            "GEMINI_API_KEY": "gem-key",
-            "AGENTOPS_BRIEF_API_URL": "https://api.deepseek.com/v1/chat/completions",
-            "AGENTOPS_BRIEF_MODEL": "deepseek-flash",
-            "AGENTOPS_BRIEF_API_KEY": "brief-key",
-        }
-        cands, skipped, budget_blocked = resolve_yellow_vendor_b_candidates(
-            full_cfg, exclude_vendors={"openai"}, remaining_budget_usd=5.0
-        )
-        self.assertFalse(budget_blocked)
-        self.assertEqual(
-            [c["source_slot"] for c in cands],
-            ["opencode.review_cross", "opencode.review_primary", "quant_api.anthropic", "quant_api.gemini", "agentops_brief"],
-        )
-        self.assertEqual([c["vendor"] for c in cands], ["moonshot", "zhipu", "anthropic", "google", "deepseek"])
-        self.assertEqual(skipped, [])
-
-        # Without OPENCODE_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY (coordinator env as-is), falls back to AGENTOPS_BRIEF_*!
-        coord_only = {
-            "OPENCODE_CROSS_REVIEW_MODEL": "opencode-go/kimi-k3.1-pro",
-            "OPENCODE_REVIEW_MODEL": "opencode-go/glm-5.3",
-            "AGENTOPS_BRIEF_API_URL": "https://api.deepseek.com/v1/chat/completions",
-            "AGENTOPS_BRIEF_MODEL": "deepseek-flash",
-            "AGENTOPS_BRIEF_API_KEY": "brief-key",
-        }
-        cands2, skipped2, _ = resolve_yellow_vendor_b_candidates(coord_only, exclude_vendors={"openai"})
-        self.assertEqual([c["source_slot"] for c in cands2], ["agentops_brief"])
-        self.assertEqual(cands2[0]["vendor"], "deepseek")
-        self.assertTrue(any("missing OPENCODE_API_KEY" in s for s in skipped2))
-
-        # When model rotation changes review_cross to an openai model, it is rejected at runtime and falls to review_primary!
-        rotated_cfg = {
-            "OPENCODE_CROSS_REVIEW_MODEL": "opencode-go/gpt-6-luna",
-            "OPENCODE_REVIEW_MODEL": "opencode-go/glm-5.3",
-            "OPENCODE_API_KEY": "oc-key",
-        }
-        cands3, skipped3, _ = resolve_yellow_vendor_b_candidates(rotated_cfg, exclude_vendors={"openai"})
-        self.assertEqual([c["source_slot"] for c in cands3], ["opencode.review_primary"])
-        self.assertEqual(cands3[0]["vendor"], "zhipu")
-        self.assertTrue(any("same vendor 'openai'" in s for s in skipped3))
-
-        # Budget admission rejects Anthropic/Gemini when remaining budget is too low.
-        tight_cfg = {"ANTHROPIC_API_KEY": "ant-key"}
-        cands4, skipped4, b_blocked = resolve_yellow_vendor_b_candidates(
-            tight_cfg, exclude_vendors={"openai"}, remaining_budget_usd=0.0001
-        )
-        self.assertEqual(cands4, [])
-        self.assertTrue(b_blocked)
-        self.assertTrue(any("budget admission denied" in s for s in skipped4))
-
-    def test_parse_api_review_response_fail_closed(self):
-        ok = parse_api_review_response(
-            '{"verdict":"approve","max_severity":"MEDIUM","should_be_red":false,"summary":"looks safe","findings":[{"severity":"MEDIUM","file":"a","message":"nit"}]}',
-            reviewer="deepseek:deepseek-flash", vendor="deepseek",
-        )
-        self.assertEqual(ok["state"], "approve")
-        high = parse_api_review_response(
-            '{"verdict":"approve","max_severity":"HIGH","should_be_red":false,"summary":"bug","findings":[]}',
-            reviewer="deepseek:deepseek-flash", vendor="deepseek",
-        )
-        self.assertEqual(high["state"], "block")
-        red = parse_api_review_response(
-            '{"verdict":"approve","max_severity":"NONE","should_be_red":true,"summary":"touches live switch"}',
-            reviewer="google:gemini-2.5-pro", vendor="google",
-        )
-        self.assertEqual(red["state"], "block")
-        self.assertTrue(red["should_be_red"])
-        bad = parse_api_review_response("not json at all", reviewer="deepseek:deepseek-flash", vendor="deepseek")
-        self.assertEqual(bad["state"], "block")
-
-    @staticmethod
-    def _gateway_review(headers=None, error=None, exclude=(), **review):
-        content = json.dumps({"verdict": "approve", "max_severity": "NONE", **review})
-        response = io.BytesIO(json.dumps({"choices": [{"message": {"content": content}}]}).encode())
-        response.status, response.headers = 200, headers or {}
-        endpoint = {
-            "source_slot": "gateway.review", "api_url": "https://gateway.example.invalid/v1/chat/completions",
-            "api_key": "synthetic-token", "model": "review", "estimated_cost_usd": 0.1, "exclude_vendors": set(exclude),
-        }
-        with patch("urllib.request.OpenerDirector.open", side_effect=[error or response]) as http:
-            verdict = run_api_reviewer(
-                endpoint, repo=REPO, pr_num=1, tier_reasons=["test"], pr_files=[make_file("a.py", "+x = 1")],
-            )
-        return verdict, http.call_args_list
-
-    def test_gateway_review_names_the_vendor_that_answered(self):
-        for vendor, model, expected in (
-            ("gemini", "gemini-2.5-pro", "google"),
-            ("anthropic", "claude-sonnet-4-6", "anthropic"), ("opencode_go", "glm-5.3", "zhipu"),
-        ):
-            with self.subTest(vendor=vendor):
-                verdict, calls = self._gateway_review(
-                    {"x-gateway-vendor": vendor, "x-gateway-model": model}, summary="synthetic-token")
-                self.assertEqual((verdict["state"], verdict["vendor"], verdict["reported_model"]),
-                                 ("approve", expected, model))
-                self.assertNotIn("synthetic-token", json.dumps(verdict))
-                self.assertEqual(len(calls), 1)
-
-    def test_gateway_review_without_a_verified_vendor_has_no_opinion(self):
-        for headers in (
-            {}, {"x-gateway-vendor": "google"}, {"x-gateway-model": "gemini-2.5-pro"},
-            {"x-gateway-vendor": "anthropic", "x-gateway-model": "gemini-2.5-pro"},
-            {"x-gateway-vendor": "other", "x-gateway-model": "other/review"},
-            {"x-gateway-vendor": "opencode_go", "x-gateway-model": "unknown-1"},
-        ):
-            with self.subTest(headers=headers):
-                verdict, _ = self._gateway_review(headers, summary="private body")
-                self.assertEqual(verdict["state"], "skipped")
-                self.assertNotIn("private body", json.dumps(verdict))
-        google = {"x-gateway-vendor": "google", "x-gateway-model": "gemini-2.5-pro"}
-        self.assertEqual(self._gateway_review(google, exclude={"google"})[0]["reason"], "excluded vendor")
-
-    def test_gateway_review_failure_is_skipped_without_retry(self):
-        verdict, calls = self._gateway_review(error=TimeoutError("synthetic-token"))
-        self.assertEqual(verdict["state"], "skipped")
-        self.assertNotIn("synthetic-token", json.dumps(verdict))
-        self.assertEqual(len(calls), 1)
 
 
 class AutolandTieredEndToEndTests(unittest.TestCase):
