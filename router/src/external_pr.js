@@ -1,4 +1,4 @@
-// External contributor PR visibility and read-only pre-review routing.
+// External contributor PR visibility.
 // External PRs are never auto-merged by Autoland and never edited by Builder autofix.
 
 import { reserveDelivery, sendReserved } from "./owner_cards.js";
@@ -6,7 +6,6 @@ import { clip, resolveLocale, tgApi } from "./telegram_api.js";
 
 const DEFAULT_COORDINATOR_LOGIN = "cgl-agent-coordinator[bot]";
 const NOTICE_ACTIONS = new Set(["opened", "ready_for_review"]);
-const REVIEW_ACTIONS = new Set(["opened", "ready_for_review", "synchronize"]);
 
 function normalizeBotLogin(login) {
   const s = String(login || "").trim().toLowerCase();
@@ -95,21 +94,4 @@ export async function deliverExternalPrNotice(payload, env, locale, fetchImpl = 
     console.warn("external PR notice delivery failed");
     return false;
   }
-}
-
-export function externalPrReviewTargets(
-  event,
-  payload,
-  builderLogin,
-  allowedOwners = "",
-  coordinatorLogin = DEFAULT_COORDINATOR_LOGIN,
-) {
-  if (event !== "pull_request" || !REVIEW_ACTIONS.has(payload?.action)) return [];
-  const repo = payload?.repository?.full_name || "";
-  if (!allowedOwner(repo, allowedOwners)) return [];
-  const pr = payload?.pull_request;
-  if (!isExternalPr(pr, builderLogin, coordinatorLogin)) return [];
-  const head = String(pr.head?.sha || "");
-  if (!/^[0-9a-f]{40}$/.test(head)) return [];
-  return [{ repo, pr: String(pr.number), head_sha: head }];
 }

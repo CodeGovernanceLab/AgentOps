@@ -8,7 +8,7 @@ import { closedText } from "./pr_state.js";
 import { routeOwnerEvents } from "./owner_events.js";
 import { cardReceipt } from "./telegram_api.js";
 import { buildSilentCard, daily, deliverSilentCard, remember, updateNotifications } from "./notifications.js";
-import { buildExternalPrNotice, deliverExternalPrNotice, externalPrReviewTargets, isExternalPr } from "./external_pr.js";
+import { buildExternalPrNotice, deliverExternalPrNotice, isExternalPr } from "./external_pr.js";
 import { handlePermitConsume, handlePermitRequest } from "./permit_card.js";
 import { verifySignature } from "./signature.js";
 export { hex, verifySignature } from "./signature.js";
@@ -276,7 +276,6 @@ export {
   buildInitialKeyboard,
   deliverExternalPrNotice,
   evaluatePatExpiries,
-  externalPrReviewTargets,
   formatPatExpiryReminder,
   handleTelegramWebhook,
   isExternalPr,
@@ -418,19 +417,10 @@ async function dispatchEvent(event, payload, env, alerted) {
   const list = targets(event, payload, env.BUILDER_LOGIN, env.ALLOWED_OWNERS || "", reviewerLogins).filter((t) => !seen.has(t.repo + t.ref) && seen.add(t.repo + t.ref));
   const fixSeen = new Set();
   const fixList = autofixTargets(event, payload, env.BUILDER_LOGIN, env.ALLOWED_OWNERS || "").filter((t) => !fixSeen.has(t.repo + t.pr) && fixSeen.add(t.repo + t.pr));
-  const extSeen = new Set();
-  const extList = externalPrReviewTargets(
-    event,
-    payload,
-    env.BUILDER_LOGIN,
-    env.ALLOWED_OWNERS || "",
-    env.COORDINATOR_LOGIN || undefined,
-  ).filter((t) => !extSeen.has(t.repo + t.pr + t.head_sha) && extSeen.add(t.repo + t.pr + t.head_sha));
-  if (!list.length && !fixList.length && !extList.length) return new Response(null, { status: alerted ? 202 : 204 });
+  if (!list.length && !fixList.length) return new Response(null, { status: alerted ? 202 : 204 });
   try {
     if (list.length) await dispatchAll(env, list, fetch, "autoland");
     if (fixList.length) await dispatchAll(env, fixList, fetch, "builder-autofix");
-    if (extList.length) await dispatchAll(env, extList, fetch, "external-pr-review");
   } catch (err) {
     console.error(String(err));
     return new Response("dispatch failed\n", { status: 502 });

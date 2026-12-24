@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import {
   buildExternalPrNotice,
   deliverExternalPrNotice,
-  externalPrReviewTargets,
   isExternalPr,
   targets,
   autofixTargets,
@@ -61,21 +60,6 @@ test("buildExternalPrNotice formats bilingual alerts and filters invalid events"
   assert.equal(buildExternalPrNotice(prPayload({ action: "synchronize" }), AUTHORS, "acme", "zh"), null);
   assert.equal(buildExternalPrNotice(payload, AUTHORS, "other-org", "zh"), null);
   assert.equal(buildExternalPrNotice(prPayload({ pull_request: { user: { login: "owner-user" } } }), AUTHORS, "acme", "zh"), null);
-});
-
-test("externalPrReviewTargets dispatches opened, ready_for_review, and synchronize for external PRs only", () => {
-  for (const action of ["opened", "ready_for_review", "synchronize"]) {
-    assert.deepEqual(
-      externalPrReviewTargets("pull_request", prPayload({ action }), AUTHORS, "acme"),
-      [{ repo: "acme/app", pr: "77", head_sha: HEAD }],
-    );
-  }
-  assert.deepEqual(externalPrReviewTargets("pull_request", prPayload({ action: "labeled" }), AUTHORS, "acme"), []);
-  assert.deepEqual(
-    externalPrReviewTargets("pull_request", prPayload({ pull_request: { user: { login: "agentops-builder[bot]" } } }), AUTHORS, "acme"),
-    [],
-  );
-  assert.deepEqual(externalPrReviewTargets("pull_request", prPayload(), AUTHORS, "other-org"), []);
 });
 
 test("deliverExternalPrNotice sends Telegram message without interactive approval buttons", async () => {
