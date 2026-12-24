@@ -134,5 +134,7 @@ recover the branch.
   - Any other mix of files keeps today's tier.
 
 Infrastructure flakes are rerun and branches behind the base are updated
-automatically. A PR still blocked after `stuck.max_fix_rounds` (default 5) fix
+automatically. When checks fail on a branch that is behind, Autoland first updates it
+once, because the base may already hold the cure; only checks that fail again become a
+fix request. This skips approved, held, claimed, conflicting and funds-path PRs. A PR still blocked after `stuck.max_fix_rounds` (default 5) fix
 rounds goes to the owner; see [design.md](design.md#progress-and-round-limits).

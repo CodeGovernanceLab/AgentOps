@@ -115,7 +115,7 @@ FLAKE_RE = re.compile(
 RUN_LABEL = "agentops:run/"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from gates.base_update import gate_base_update, only_base_outdated, update_behind_branch
+from gates.base_update import gate_base_update, only_base_outdated, refresh_or_fix, update_behind_branch
 from gates.ci_wait import wait_for_ci
 from gates.clearing_label import clear_label
 from gates.brief_sanitize import sanitize_independent_brief
@@ -1455,7 +1455,7 @@ class Coordinator:
                 return result
 
         if blockers:
-            return self.needs_fix(gh, repo, n, pr, labels, cid, st, pol, blockers,
+            return refresh_or_fix(self, gh, repo, n, pr, labels, cid, st, pol, blockers, comments,
                                   context={"pr": pr, "runs": runs, "statuses": statuses, "found": found})
         if found:
             tier_info, pr_files = self.classify_pr(
