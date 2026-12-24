@@ -5,6 +5,8 @@ import re
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
+from gates.tier_patterns import is_funds_path_repo
+
 GATE_OUTDATED = "Base branch advanced since this head was built; update the branch first"
 MANUAL = "branch is behind base while owner-approved; update branch manually to avoid silently invalidating approval"
 
@@ -41,6 +43,7 @@ _GO = object()
 PREVIEW_LAGS = object()
 PREVIEW_WAIT_HOURS = 2
 MAX_REFRESHES = 3
+ENTRY_FILE_RE = re.compile(r"(?<![^/])main\.py$")
 REFRESH_WAIT_MINUTES = 30
 
 
@@ -155,6 +158,26 @@ def _may_refresh(pr, labels, st, blockers, comments):
     )
 
 
+def _funds_path_beyond_entry_files(coord, gh, repo, n, pr, pol):
+    """Funds-path check for a refresh, without the file names that every service has.
+
+    `main.py` counts as funds-path everywhere. In a repository that opted in to `auto_pins`
+    and is not a funds-path repository, that alone does not stop an update. The classifier
+    still counts it, so a pull request updated by Autoland then asks the Owner on Telegram.
+    """
+    if not coord._pr_touches_funds_path(gh, repo, n, pol, expected_count=pr.get("changed_files")):
+        return False
+    if pol.get("auto_pins") is not True or is_funds_path_repo(repo, pol):
+        return True
+    files = gh.pages(f"/repos/{repo}/pulls/{n}/files") or []
+    if len(files) != pr.get("changed_files"):
+        return True
+    # Only the name is neutral: the folder it is in still counts.
+    renamed = [{**f, **{key: ENTRY_FILE_RE.sub("service.py", f[key])
+                        for key in ("filename", "previous_filename") if f.get(key)}} for f in files]
+    return coord._files_touch_funds_path(renamed, pol)
+
+
 def _refresh_before_fix(coord, gh, repo, n, pr, labels, cid, st, pol, blockers, comments):
     """Update a behind branch once before its failed checks go to the author agent.
 
@@ -178,7 +201,7 @@ def _refresh_before_fix(coord, gh, repo, n, pr, labels, cid, st, pol, blockers, 
     diff = gh.get(f"/repos/{repo}/compare/{quote(pr['base']['ref'], safe='')}...{sha}") or {}
     if not isinstance(diff, dict) or not diff.get("behind_by"):
         return None
-    if coord._pr_touches_funds_path(gh, repo, n, pol, expected_count=pr.get("changed_files")):
+    if _funds_path_beyond_entry_files(coord, gh, repo, n, pr, pol):
         return None
     status, _ = coord.act(gh, "PUT", f"/repos/{repo}/pulls/{n}/update-branch", {"expected_head_sha": sha})
     if status >= 300:
