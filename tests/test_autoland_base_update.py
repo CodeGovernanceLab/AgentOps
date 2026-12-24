@@ -97,11 +97,16 @@ class BaseUpdateTests(unittest.TestCase):
                 self.assertNotIn(self.update, fake.writes)
                 comment = self.state_comment(fake)
                 self.assertNotIn("owner_approved_carry", comment["body"])
-                late = al.now() + al.timedelta(hours=3)
-                with patch.object(al, "now", return_value=late):
-                    again, result = self.gate_run(owner=True, extra=extra, comments=[comment])
-                self.assertIn("needs human", result)
-                self.assertNotIn(self.update, again.writes)
+                # An earlier wait of the same head for something else does not count.
+                old = al.iso(al.now() - al.timedelta(hours=9))
+                _, state = al.Coordinator({}).state(fake, REPO, 1, comments=[comment])
+                for hours, expected in ((1, "wait"), (3, "needs human")):
+                    since = (al.now() - al.timedelta(hours=hours)).isoformat()
+                    aged = {**state, "waiting_head": SHA, "waiting_since": old, "preview_wait": {"head": SHA, "since": since}}
+                    again, result = self.gate_run(owner=True, extra=extra, comments=[
+                        dict(comment, body=f"{al.STATE_MARK}{al.dump_state(aged)} -->")])
+                    self.assertIn(expected, result)
+                    self.assertNotIn(self.update, again.writes)
 
     def test_owner_update_also_works_in_the_coordinator_repository(self):
         with patch.dict("os.environ", GITHUB_REPOSITORY=REPO):

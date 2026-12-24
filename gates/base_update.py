@@ -1,6 +1,7 @@
 """Base-outdated detection and the single behind-base branch update path for Autoland."""
 
 import re
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 GATE_OUTDATED = "Base branch advanced since this head was built; update the branch first"
@@ -89,6 +90,17 @@ def _carry_patch_id(coord, gh, repo, pr, sha):
     return base, approved
 
 
+def _await_preview(coord, gh, repo, n, cid, st, sha):
+    """Record the first lagging evaluation of this head; False once the wait is over."""
+    now = datetime.now(timezone.utc)
+    wait = st.get("preview_wait") or {}
+    if wait.get("head") != sha:
+        st["preview_wait"] = {"head": sha, "since": now.isoformat()}
+        coord.save_state(gh, repo, n, cid, st, "waiting: GitHub to rebuild the merge preview")
+        return True
+    return now - datetime.fromisoformat(wait["since"]) < timedelta(hours=PREVIEW_WAIT_HOURS)
+
+
 def _record_update(coord, gh, repo, n, cid, st, pr, sha, carry):
     if not carry:
         coord.save_state(gh, repo, n, cid, st, f"updated branch `{sha[:7]}` with base")
@@ -116,8 +128,9 @@ def update_behind_branch(coord, gh, repo, n, pr, labels, cid, st, pol, runs, sta
         return coord._skip_funds_update_branch(gh, repo, n, pr, cid, st, sha)
     carry = _carry_patch_id(coord, gh, repo, pr, sha) if approved else None
     if carry is PREVIEW_LAGS:
-        short = {**pol, "stuck": {**pol["stuck"], "max_hours": PREVIEW_WAIT_HOURS}}
-        return coord.waiting(gh, repo, n, labels, cid, st, short, "GitHub to rebuild the merge preview")
+        if _await_preview(coord, gh, repo, n, cid, st, sha):
+            return "wait"
+        carry = None
     if approved and not carry:
         return coord.escalate(gh, repo, n, labels, cid, st, MANUAL, context=ctx)
     status, _ = coord.act(gh, "PUT", f"/repos/{repo}/pulls/{n}/update-branch", {"expected_head_sha": sha})
