@@ -1,5 +1,6 @@
-"""Base-outdated detection and the single behind-base branch update path for Autoland."""
+"""Base-outdated detection and the behind-base branch updates of Autoland."""
 
+import hashlib
 import re
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
@@ -39,6 +40,8 @@ _GO = object()
 # GitHub builds its test merge in the background; the next evaluation sees the new one.
 PREVIEW_LAGS = object()
 PREVIEW_WAIT_HOURS = 2
+MAX_REFRESHES = 3
+REFRESH_WAIT_MINUTES = 30
 
 
 def _gatekeep(coord, gh, repo, n, labels, cid, st, pol, statuses, found, approved, needs_human, sha):
@@ -139,6 +142,56 @@ def update_behind_branch(coord, gh, repo, n, pr, labels, cid, st, pol, runs, sta
         reason = f"branch is behind base and GitHub refused update-branch ({status}); update branch manually"
         return coord.escalate(gh, repo, n, labels, cid, st, reason, context=ctx)
     return _record_update(coord, gh, repo, n, cid, st, pr, sha, carry)
+
+
+def _may_refresh(pr, labels, st, blockers, comments):
+    """True when only checks failed and nobody else is working on or deciding about the branch."""
+    return (
+        not {"owner-approved", "needs-human", "do-not-merge/hold"} & set(labels)
+        and pr.get("mergeable") is True and st.get("update_branch_head") != pr["head"]["sha"]
+        and (pr.get("user") or {}).get("login") != "dependabot[bot]"
+        and all(b.startswith(("check ", "status ")) for b in blockers)
+        and not any("<!-- agentops-claim " in (c.get("body") or "") for c in comments or [])
+    )
+
+
+def _refresh_before_fix(coord, gh, repo, n, pr, labels, cid, st, pol, blockers, comments):
+    """Update a behind branch once before its failed checks go to the author agent.
+
+    The base may already hold the cure, such as a newer scan rule, and the update repeats
+    every check. Returns the caller's result, or None to ask for a fix as usual. Each set of
+    failures is tried once, so checks that fail again are not hidden by another update.
+    """
+    sha = pr["head"]["sha"]
+    last = st.get("refresh") or {}
+    if last.get("head") == sha:
+        # GitHub updates in the background; the old head may be evaluated again meanwhile.
+        age = datetime.now(timezone.utc) - datetime.fromisoformat(last["at"])
+        return "wait" if age < timedelta(minutes=REFRESH_WAIT_MINUTES) else None
+    if not _may_refresh(pr, labels, st, blockers, comments):
+        return None
+    names = "\n".join(sorted(b.split(":", 1)[0] for b in blockers))
+    failure = hashlib.sha256(names.encode()).hexdigest()[:16]
+    tried = last.get("tried") or []
+    if failure in tried or len(tried) >= MAX_REFRESHES:
+        return None
+    diff = gh.get(f"/repos/{repo}/compare/{quote(pr['base']['ref'], safe='')}...{sha}") or {}
+    if not isinstance(diff, dict) or not diff.get("behind_by"):
+        return None
+    if coord._pr_touches_funds_path(gh, repo, n, pol, expected_count=pr.get("changed_files")):
+        return None
+    status, _ = coord.act(gh, "PUT", f"/repos/{repo}/pulls/{n}/update-branch", {"expected_head_sha": sha})
+    if status >= 300:
+        return None
+    st["update_branch_head"], st["update_branch_status"] = sha, status
+    st["refresh"] = {"head": sha, "at": datetime.now(timezone.utc).isoformat(), "tried": [*tried, failure]}
+    coord.save_state(gh, repo, n, cid, st, f"updated branch `{sha[:7]}` with base to repeat its failed checks")
+    return coord.say(repo, n, "updated branch with base before asking for a fix")
+
+
+def refresh_or_fix(coord, gh, repo, n, pr, labels, cid, st, pol, blockers, comments, *, context):
+    return (_refresh_before_fix(coord, gh, repo, n, pr, labels, cid, st, pol, blockers, comments)
+            or coord.needs_fix(gh, repo, n, pr, labels, cid, st, pol, blockers, context=context))
 
 
 def gate_base_update(coord, gh, repo, n, pr, labels, cid, st, pol, reasons, context, dependabot_login):
