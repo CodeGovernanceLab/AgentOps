@@ -4,6 +4,10 @@ import { hex } from "./signature.js";
 const BASE = /\bbase-outdated\b/i;
 const APPROVAL = /^(risk-gate|clearing-label|evaluate pr governance|record the head a clearing label was added to|pr risk gate|owner[- ]approval)$/i;
 const PASSED = new Set(["success", "neutral", "skipped"]);
+// A ruleset can pin a required check to GitHub Actions. A commit status names only
+// its creator, so that bot stands for the app. Any other status has no known app.
+const ACTIONS_APP = 15368;
+const ACTIONS_BOT = "github-actions[bot]";
 
 function checkRun(run) {
   const text = [run.output?.title, run.output?.summary].join(" ");
@@ -14,7 +18,9 @@ function checkRun(run) {
 }
 
 function statusCheck(status) {
+  const actions = status.creator?.type === "Bot" && status.creator.login === ACTIONS_BOT;
   return { name: status.context, result: status.state, id: status.id, text: status.description || "",
+    ...(actions && { app: ACTIONS_APP }),
     green: status.state === "success", failed: status.state === "failure" };
 }
 
@@ -57,7 +63,7 @@ function baseOnly(check) {
 // risk-gate status. Only the update action may use that status in its place.
 function updateSignals(red, required, latest, moved) {
   const risk = latest.get("risk-gate");
-  const workflow = moved && risk?.creator?.login === "github-actions[bot]" && risk.state === "failure";
+  const workflow = moved && risk?.creator?.login === ACTIONS_BOT && risk.state === "failure";
   const failures = red.filter(c => !(workflow && c.cancelled && c.name === "Evaluate PR governance"
     && !required.names.includes(c.name)));
   const outdated = failures.length > 0 && failures.every(baseOnly);
