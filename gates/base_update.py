@@ -43,6 +43,7 @@ _GO = object()
 PREVIEW_LAGS = object()
 PREVIEW_WAIT_HOURS = 2
 MAX_REFRESHES = 3
+COMPARE_FILE_LIMIT = 300  # GitHub lists no more files for one comparison
 ENTRY_FILE_RE = re.compile(r"(?<![^/])main\.py$")
 REFRESH_WAIT_MINUTES = 30
 
@@ -69,8 +70,22 @@ def _can_carry(coord, gh, repo, n, pr, labels, st, pol, statuses, sha):
             and coord.is_owner_approved(gh, repo, n, sha, labels, statuses, st=st, pr=pr))
 
 
-def _carry_patch_id(coord, gh, repo, pr, sha):
-    """Require GitHub's test merge to preserve the approved diff before updating.
+def _untouched_by_base(gh, repo, n, pr, base, sha):
+    """True when the base branch changed none of the pull request's files since they parted.
+
+    Then a merge cannot alter the pull request's own diff, and no preview is needed. The
+    merged head is still compared with the approved one before the approval counts.
+    """
+    theirs = (gh.get(f"/repos/{repo}/compare/{sha}...{base}") or {}).get("files")
+    mine = gh.pages(f"/repos/{repo}/pulls/{n}/files")
+    if not isinstance(theirs, list) or len(theirs) >= COMPARE_FILE_LIMIT or not mine or len(mine) != pr.get("changed_files"):
+        return False
+    names = [{p for f in files for p in (f.get("filename"), f.get("previous_filename")) if p} for files in (theirs, mine)]
+    return not names[0] & names[1]
+
+
+def _carry_patch_id(coord, gh, repo, n, pr, sha):
+    """Require proof that the update preserves the approved diff: GitHub's test merge, or untouched files.
 
     Returns (base tip, patch id), PREVIEW_LAGS, or None when the approval cannot carry.
     """
@@ -82,12 +97,12 @@ def _carry_patch_id(coord, gh, repo, pr, sha):
     preview = pr.get("merge_commit_sha") or ""
     if not re.fullmatch(r"[0-9a-f]{40}", base) or pr.get("mergeable") is False:
         return None
-    if not re.fullmatch(r"[0-9a-f]{40}", preview):
-        return PREVIEW_LAGS
     # The open PR's test merge has the opposite parent order to update-branch.
-    commit = gh.get(f"/repos/{repo}/git/commits/{preview}") or {}
+    commit = (gh.get(f"/repos/{repo}/git/commits/{preview}") or {}) if re.fullmatch(r"[0-9a-f]{40}", preview) else {}
     if [p.get("sha") for p in commit.get("parents") or []] != [base, sha]:
-        return PREVIEW_LAGS
+        # GitHub can leave an old preview for hours after the base moved.
+        own = _untouched_by_base(gh, repo, n, pr, base, sha) and coord.pr_patch_id(gh, repo, base, sha)
+        return (base, own) if own else PREVIEW_LAGS
     # Comparing base...head alone uses the old merge base and misses changes
     # to hunk context that will appear in the updated branch's own diff.
     approved = coord.pr_patch_id(gh, repo, base, sha)
@@ -122,7 +137,10 @@ def _record_update(coord, gh, repo, n, cid, st, pr, sha, carry):
 
 def update_behind_branch(coord, gh, repo, n, pr, labels, cid, st, pol, runs, statuses, found, *,
                          approved, needs_human):
-    """Update a behind-base PR once per head; carry owner approval only for a same-diff update."""
+    """Update a behind-base PR once per head; carry owner approval only for a same-diff update.
+
+    An approval that was carried before can carry again: see gates/owner_carry.py.
+    """
     sha = pr["head"]["sha"]
     gate = _gatekeep(coord, gh, repo, n, labels, cid, st, pol, statuses, found, approved, needs_human, sha)
     if gate is not _GO:
@@ -132,7 +150,7 @@ def update_behind_branch(coord, gh, repo, n, pr, labels, cid, st, pol, runs, sta
         return coord.escalate(gh, repo, n, labels, cid, st, MANUAL, context=ctx)
     if coord._pr_touches_funds_path(gh, repo, n, pol, expected_count=pr.get("changed_files")):
         return coord._skip_funds_update_branch(gh, repo, n, pr, cid, st, sha)
-    carry = _carry_patch_id(coord, gh, repo, pr, sha) if approved else None
+    carry = _carry_patch_id(coord, gh, repo, n, pr, sha) if approved else None
     if carry is PREVIEW_LAGS:
         if _await_preview(coord, gh, repo, n, cid, st, sha):
             return "wait"

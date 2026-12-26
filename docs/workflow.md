@@ -48,9 +48,12 @@ GitHub: CI checks + advisory AI review (e.g. Codex App)
   label from anyone but the Owner voids it; the hold label still blocks. The
   state comment records old head, new head, patch-id and `carried`.
 - When another pull request merges first, Autoland updates an approved branch itself if
-  GitHub's merge preview proves the diff stays the same. It waits up to two hours for a
-  current preview. An approval that cannot carry goes back to the Owner. Do not merge the
-  base branch locally from a VPS: that commit is unsigned and voids the approval.
+  the diff provably stays the same: GitHub's merge preview shows it, or the base changed
+  none of the pull request's files. This can repeat, up to five base merges in a row; the
+  merged head is always compared with the head the Owner approved. Such an update does
+  not restart the advisory review window. An approval that cannot carry goes back to the
+  Owner. Do not merge the base branch locally from a VPS: that commit is unsigned and
+  voids the approval.
 - To run a verification workflow that needs a manual start, add the label
   `agentops:run/<file>.yml` to your PR; it runs only if the repository lists it
   in `autoland.agent_dispatch`. Use synthetic data, never real accounts.
