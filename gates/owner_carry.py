@@ -1,6 +1,7 @@
 """Same-diff carry-forward of `owner-approved` across a clean base update.
 
-An owner approval is bound to one head. It may carry to a new head only when the
+An owner approval is bound to one head. It may carry to a new head, across up to
+MAX_CHAIN verified merges of the base branch, only when the
 PR's own diff (`merge-base(base, head)..head`) is byte-identical for the approved
 head and the new head. The id below hashes the diff bytes and rewrites only what a
 base update can move without touching the PR's own change: blob ids on `index`
@@ -110,3 +111,88 @@ def on_base(gh, repo, ancestor, base):
         return True
     comparison = gh.get(f"/repos/{repo}/compare/{ancestor}...{base}")
     return isinstance(comparison, dict) and comparison.get("status") in ("ahead", "identical")
+
+
+MAX_CHAIN = 5
+_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def _base_merge(gh, repo, sha, base_sha, coordinator):
+    """Parents of a verified merge of the base branch made by GitHub or the Coordinator, else None."""
+    commit = gh.get(f"/repos/{repo}/commits/{sha}")
+    if not isinstance(commit, dict):
+        return None
+    parents = [(p or {}).get("sha") or "" for p in commit.get("parents") or []]
+    verified = ((commit.get("commit") or {}).get("verification") or {}).get("verified") is True
+    login = (commit.get("committer") or {}).get("login") or ""
+    if len(parents) != 2 or not verified or login not in ("web-flow", f"{coordinator}[bot]"):
+        return None
+    return parents if on_base(gh, repo, parents[1], base_sha) else None
+
+
+def merge_chain(gh, repo, sha, origin, base_sha, coordinator):
+    """(heads from `sha` back to just after `origin`, newest base parent) when only such merges lie between."""
+    chain, cursor, newest_base = [], sha, ""
+    for _ in range(MAX_CHAIN):
+        parents = _base_merge(gh, repo, cursor, base_sha, coordinator)
+        if parents is None:
+            return None
+        newest_base = newest_base or parents[1]
+        chain.append(cursor)
+        cursor = parents[0]
+        if cursor == origin:
+            return chain, newest_base
+    return None
+
+
+def same_diff_update(coord, gh, repo, pr, origin, sha):
+    """(patch id, chain, newest base parent) when `sha` adds only base merges to `origin` and the diff is the same."""
+    base_sha = (pr.get("base") or {}).get("sha") or ""
+    if origin == sha or not all(isinstance(x, str) and _SHA.fullmatch(x) for x in (origin, sha, base_sha)):
+        return None
+    found = merge_chain(gh, repo, sha, origin, base_sha, coord.coordinator)
+    if not found:
+        return None
+    # Both ids are read against the current base: an approved head that can no
+    # longer be fetched, or any difference in the PR's own diff, never carries.
+    patch_id = coord.pr_patch_id(gh, repo, base_sha, origin)
+    return (patch_id, *found) if patch_id and patch_id == coord.pr_patch_id(gh, repo, base_sha, sha) else None
+
+
+def _record_fits(carry, pr, origin, chain, patch_id):
+    """The Coordinator's pre-update record, if any, names this base, diff and chain."""
+    if not carry:
+        return True
+    if not carry.get("patch_id") or carry.get("base_ref") != (pr.get("base") or {}).get("ref"):
+        return False
+    # Before the chain is known, only the base and the presence of an id can be judged.
+    if chain is None:
+        return True
+    return carry.get("approved_sha") in (origin, *chain[1:]) and carry["patch_id"] == patch_id
+
+
+def carried_forward(coord, gh, repo, sha, st, pr, *, last_label_ok, approved_commit_sha, commits_after, force_pushed_after):
+    """Carry owner-approved across verified merges from base when the PR's own diff is byte-identical."""
+    carry = st.get("owner_approved_carry", {})
+    if not isinstance(carry, dict) or force_pushed_after or not last_label_ok:
+        return False
+    # gh pr update-branch does not stage the Coordinator's pre-update record.
+    # Only the Owner event's preceding commit can anchor an unstaged update.
+    origin = approved_commit_sha or carry.get("approved_sha")
+    if not origin or not commits_after or commits_after[-1] != sha or not _record_fits(carry, pr, origin, None, ""):
+        return False
+    same = same_diff_update(coord, gh, repo, pr, origin, sha)
+    if not same or not _record_fits(carry, pr, origin, same[1], same[0]):
+        return False
+    patch_id, chain, base_parent = same
+    # The timeline also lists the commits that the merges brought in. Nothing else may follow the approval.
+    if any(c not in chain and not on_base(gh, repo, c, base_parent) for c in commits_after[:-1]):
+        return False
+    st["owner_approval_carried"] = carried_record(origin, sha, patch_id)
+    return True
+
+
+def review_window_start(coord, gh, repo, pr, st, previous, sha, now):
+    """Start of this head's advisory review window: a same-diff base update continues the old one."""
+    kept = st.get("ai_since")
+    return kept if kept and previous and same_diff_update(coord, gh, repo, pr, previous, sha) else now

@@ -144,7 +144,7 @@ from gates.notification_tier import (
     parse_pure_workflow_sha_patch,
     privileged_workflow_reason,
 )
-from gates.owner_carry import carried_note, carried_record, normalized_patch_id, on_base
+from gates.owner_carry import carried_forward, carried_note, normalized_patch_id, review_window_start, same_diff_update
 from gates.ops_notifications import OpsNotice, format_disable_alert
 from gates.gateway_client import call_gateway_review
 from gates.private_gate import load_private_gate
@@ -987,38 +987,15 @@ class Coordinator:
         return normalized_patch_id(text) if status == 200 else None
 
     def _carried_advisory_summary(self, gh, repo: str, pr: dict, sha: str, st: dict) -> str | None:
-        """Carry forward an advisory AI review summary across a verified base merge with an identical PR diff."""
+        """Carry forward an advisory AI review summary across verified base merges with an identical PR diff."""
         prev_sha = st.get("ai_reviewed_head")
         prev_summary = st.get("ai_reviewed_summary")
         if not isinstance(prev_sha, str) or not isinstance(prev_summary, str) or not prev_summary:
             return None
-        if prev_sha == sha:
-            return prev_summary
-        if not re.fullmatch(r"[0-9a-f]{40}", prev_sha) or not re.fullmatch(r"[0-9a-f]{40}", sha):
-            return None
-        base_sha = (pr.get("base") or {}).get("sha") or ""
-        if not re.fullmatch(r"[0-9a-f]{40}", base_sha):
-            return None
-        commit_obj = gh.get(f"/repos/{repo}/commits/{sha}")
-        if not isinstance(commit_obj, dict):
-            return None
-        parents = commit_obj.get("parents") or []
-        if len(parents) != 2 or (parents[0] or {}).get("sha") != prev_sha:
-            return None
-        verification = ((commit_obj.get("commit") or {}).get("verification") or {})
-        if verification.get("verified") is not True:
-            return None
-        committer_login = (commit_obj.get("committer") or {}).get("login") or ""
-        if committer_login not in ("web-flow", f"{self.coordinator}[bot]"):
-            return None
-        base_parent = (parents[1] or {}).get("sha") or ""
-        if not on_base(gh, repo, base_parent, base_sha):
-            return None
-        prev_id = self.pr_patch_id(gh, repo, base_sha, prev_sha)
-        head_id = self.pr_patch_id(gh, repo, base_sha, sha)
-        if not prev_id or prev_id != head_id:
-            return None
-        st["ai_reviewed_head"] = sha
+        if prev_sha != sha:
+            if not same_diff_update(self, gh, repo, pr, prev_sha, sha):
+                return None
+            st["ai_reviewed_head"] = sha
         return prev_summary
 
     def _advisory_wait_minutes(self, gh, repo: str, n: int, sha: str, comments, st: dict, pol: dict) -> float:
@@ -1039,66 +1016,6 @@ class Coordinator:
         desc = risk.get("description") or ""
         if risk.get("state") != "success" and "needs owner-approved" in desc and "or agent-approved" not in desc:
             return False
-        return True
-
-    def _owner_approval_carried_forward(
-        self,
-        gh,
-        repo: str,
-        n: int,
-        sha: str,
-        st: dict,
-        pr: dict,
-        *,
-        last_label_ok: bool,
-        approved_commit_sha: str | None,
-        commits_after: list[str],
-        force_pushed_after: bool,
-    ) -> bool:
-        """Carry owner-approved across a single verified merge from base when the PR's own diff is byte-identical."""
-        # gh pr update-branch does not stage the Coordinator's pre-update record.
-        # Only the Owner event's preceding commit can anchor an unstaged update.
-        carry = st.get("owner_approved_carry", {})
-        if not isinstance(carry, dict):
-            return False
-        approved_sha = carry.get("approved_sha") if carry else approved_commit_sha
-        if not approved_sha or approved_sha == sha:
-            return False
-        if carry and (not carry.get("patch_id") or carry.get("base_ref") != pr.get("base", {}).get("ref")):
-            return False
-        if force_pushed_after or not last_label_ok:
-            return False
-        if approved_commit_sha and approved_commit_sha != approved_sha:
-            return False
-        if not commits_after or commits_after[-1] != sha:
-            return False
-        commit_obj = gh.get(f"/repos/{repo}/commits/{sha}")
-        if not isinstance(commit_obj, dict):
-            return False
-        parents = commit_obj.get("parents") or []
-        if len(parents) != 2 or (parents[0] or {}).get("sha") != approved_sha:
-            return False
-        verification = ((commit_obj.get("commit") or {}).get("verification") or {})
-        if verification.get("verified") is not True:
-            return False
-        committer_login = (commit_obj.get("committer") or {}).get("login") or ""
-        if committer_login not in ("web-flow", f"{self.coordinator}[bot]"):
-            return False
-        base_parent = (parents[1] or {}).get("sha") or ""
-        base_sha = (pr.get("base") or {}).get("sha") or ""
-        if not on_base(gh, repo, base_parent, base_sha):
-            return False
-        # The timeline can also list commits introduced by the second parent.
-        # No other commit on the PR branch is permitted after approval.
-        if any(not on_base(gh, repo, commit, base_parent) for commit in commits_after[:-1]):
-            return False
-        # Both ids are read against the current base: an approved head that can no
-        # longer be fetched, or any difference in the PR's own diff, never carries.
-        approved_id = self.pr_patch_id(gh, repo, base_sha, approved_sha)
-        head_id = self.pr_patch_id(gh, repo, base_sha, sha)
-        if not approved_id or approved_id != head_id or (carry and approved_id != carry["patch_id"]):
-            return False
-        st["owner_approval_carried"] = carried_record(approved_sha, sha, head_id)
         return True
 
     def is_owner_approved(self, gh, repo, n, sha, labels, statuses, st=None, pr=None) -> bool:
@@ -1160,8 +1077,8 @@ class Coordinator:
             return False
         if commit_after:
             if st is not None and pr is not None:
-                return self._owner_approval_carried_forward(
-                    gh, repo, n, sha, st, pr,
+                return carried_forward(
+                    self, gh, repo, sha, st, pr,
                     last_label_ok=last_label_ok,
                     approved_commit_sha=approved_commit_sha,
                     commits_after=commits_after,
@@ -1263,7 +1180,7 @@ class Coordinator:
         advisory_wait_min, wait_ai = float(pol["ai_review_wait_minutes"]), False
         if advisory:
             if first:
-                st["ai_head"], st["ai_since"] = sha, iso(now())
+                st["ai_head"], st["ai_since"] = sha, review_window_start(self, gh, repo, pr, st, prev_ai_head, sha, iso(now()))
                 if prev_ai_head:
                     st["ai_followup_head"] = sha
                 else:
