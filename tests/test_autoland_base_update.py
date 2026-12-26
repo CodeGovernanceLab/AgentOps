@@ -158,6 +158,28 @@ class BaseUpdateTests(unittest.TestCase):
                 self.assertEqual(approved, expected)
                 self.assertEqual("owner_approval_carried" in state, expected)
 
+    def test_gate_label_from_an_older_head_is_renewed_once(self):
+        need = "Protected paths need a live owner-approved or agent-approved label"
+        labels = f"/repos/{REPO}/issues/1/labels"
+        verdict = {"verdict": "block", "reasons": [need]}
+        script = f"print({json.dumps(verdict)!r})".encode()
+
+        def evaluate(pull, comments=()):
+            data = routes(pull, [ok_run], [], comments, {"autoland": {"ai_review_wait_minutes": 0}}, private=True)
+            with patch.object(al, "load_private_gate", return_value=(script, "")):
+                return run(data)[1:]
+
+        fake, result = evaluate(pr())
+        self.assertEqual((result, fake.writes), ("labeled agent-approved", [("POST", labels, {"labels": ["agent-approved"]})]))
+        stale = pr(labels=[{"name": "agent-approved"}])
+        fake, result = evaluate(stale)
+        self.assertEqual(result, "labeled agent-approved")
+        self.assertEqual(fake.writes[:2], [("DELETE", f"{labels}/agent-approved", None), ("POST", labels, {"labels": ["agent-approved"]})])
+        # The gate still refuses the renewed label: no second renewal, the author is asked.
+        again, result = evaluate(stale, comments=[self.state_comment(fake)])
+        self.assertIn("needs fix", result)
+        self.assertFalse([w for w in again.writes if w[1].endswith("/agent-approved")])
+
     def test_gate_update_refused_escalates_once_without_carry(self):
         for owner in (False, True):
             with self.subTest(owner=owner):

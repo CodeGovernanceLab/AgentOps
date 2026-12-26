@@ -2660,8 +2660,8 @@ class Coordinator:
                 return self.waiting(gh, repo, n, labels, cid, st, pol, "merge gate refused the merge")
         if any("requires owner-approved" in r for r in reasons):
             return self.escalate(gh, repo, n, labels, cid, st, "gate: " + "; ".join(reasons), context=context)
-        if any("label" in r for r in reasons) and CLEAR not in labels and len(reasons) == 1:
-            self.label(gh, repo, n, labels, add=[CLEAR])
+        # The gate counts a label only when it was added after the last commit, so one from an older head is renewed.
+        if any("label" in r for r in reasons) and len(reasons) == 1 and clear_label(self, gh, repo, n, labels, cid, st, pr["head"]["sha"], {}):
             return self.say(repo, n, "labeled agent-approved")
         if any(re.search(r"running|pending|not finished", r, re.I) for r in reasons):
             return self.waiting(gh, repo, n, labels, cid, st, pol, "; ".join(reasons))
