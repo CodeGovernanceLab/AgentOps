@@ -7,8 +7,8 @@
 // 3. IGNORED_WORKFLOW_REGISTRY + GLOBAL_IGNORED_WORKFLOW_FILES (explicit with reasons):
 //    never page Telegram (research, observation, docs, CI, audit, digest, report, autofix).
 // 4. Fail-safe default for `schedule` on the default branch: EVERY scheduled workflow NOT
-//    explicitly ignored alerts after 2 consecutive failures, with per-signal UTC-day dedupe
-//    and 1 recovery notice.
+//    explicitly ignored alerts on the first failure if new or over 36 hours apart, otherwise
+//    after 2 consecutive failures, with per-signal UTC-day dedupe and 1 recovery notice.
 // 5. Non-schedule (`push` / `workflow_dispatch` / `repository_dispatch`) on default branch:
 //    alerts only for explicit trading-path or production deploy/runtime workflow files.
 

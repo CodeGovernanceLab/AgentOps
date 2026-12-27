@@ -80,7 +80,7 @@ function monitorByDefault({ repo, event, workflowPath, file, name, loweredName }
   // 2) Explicit IGNORE registry (repo + workflow file, plus standard CI/governance filenames).
   if (workflowPath && lookupIgnoredWorkflow(repo, workflowPath)) return false;
 
-  // 3) Fail-safe rule for default-branch `schedule`: every non-ignored scheduled workflow alerts (threshold = 2).
+  // 3) Fail-safe rule for default-branch `schedule`: every non-ignored scheduled workflow alerts.
   if (event === "schedule") {
     if (workflowPath) return true;
     if (LEGACY_IGNORED_WORKFLOW_NAMES.has(loweredName) || LEGACY_IGNORED_NAME_RE.test(name)) return false;
@@ -142,14 +142,30 @@ function signalPolicy(currentRun, opts) {
   const threshold = Number.isInteger(opts.threshold) && opts.threshold >= 1
     ? opts.threshold
     : (tradingPath || immediateSchedule ? 1 : 2);
-  return { threshold, tradingPath, scheduleOnly: immediateSchedule };
+  const scheduleOnly = !tradingPath && currentRun.event === "schedule";
+  return { threshold, tradingPath, scheduleOnly };
+}
+
+// Use creation times so a late completion does not shorten a weekly gap.
+function rareSchedule(runs, current) {
+  const start = r => Date.parse(r.created_at || r.updated_at);
+  const now = start(current);
+  return !runs.some(r => {
+    if (r?.event !== "schedule" || runKey(r) === runKey(current)) return false;
+    const gap = now - start(r);
+    return gap > 0 && gap <= 36 * 60 * 60 * 1000;
+  });
 }
 
 export function evaluateRuntimeWorkflowSignal(runs, currentRun, opts = {}) {
   if (!currentRun || typeof currentRun !== "object") {
     return { action: "suppress", reason: "missing_run", threshold: 2 };
   }
-  const { threshold, tradingPath, scheduleOnly } = signalPolicy(currentRun, opts);
+  const policy = signalPolicy(currentRun, opts);
+  const { tradingPath, scheduleOnly } = policy;
+  const thresholdFor = run => scheduleOnly && !opts.threshold && rareSchedule(runs || [], run)
+    ? 1 : policy.threshold;
+  const threshold = thresholdFor(currentRun);
   const curConclusion = String(currentRun.conclusion || "");
   const isFailure = ALERT_WORKFLOW_CONCLUSIONS.has(curConclusion);
   const isSuccess = curConclusion === "success";
@@ -162,7 +178,7 @@ export function evaluateRuntimeWorkflowSignal(runs, currentRun, opts = {}) {
   const curIdx = ordered.findIndex(r => runKey(r) === curKey);
   if (curIdx < 0) return { action: "suppress", reason: "not_found", threshold, tradingPath };
 
-  if (isFailure) return failureSignal(ordered, curIdx, threshold, tradingPath);
+  if (isFailure) return failureSignal(ordered, curIdx, threshold, tradingPath, thresholdFor);
   // Success path: emit ONE recovery notice only if immediately preceded by an alerted failure streak (>= threshold).
   let priorFailures = 0;
   for (let i = curIdx + 1; i < ordered.length; i += 1) {
@@ -172,13 +188,14 @@ export function evaluateRuntimeWorkflowSignal(runs, currentRun, opts = {}) {
       break;
     }
   }
-  if (priorFailures >= threshold) {
-    return { action: "recover", priorFailures, threshold, tradingPath };
+  const priorThreshold = priorFailures ? thresholdFor(ordered[curIdx + 1]) : threshold;
+  if (priorFailures >= priorThreshold) {
+    return { action: "recover", priorFailures, threshold: priorThreshold, tradingPath };
   }
   return { action: "suppress", reason: "healthy", priorFailures, threshold, tradingPath };
 }
 
-function failureSignal(ordered, curIdx, threshold, tradingPath) {
+function failureSignal(ordered, curIdx, threshold, tradingPath, thresholdFor) {
   const currentRun = ordered[curIdx];
   // Count unbroken failure streak ending at currentRun (walking backwards in time = increasing index).
   const streak = [];
@@ -203,7 +220,7 @@ function failureSignal(ordered, curIdx, threshold, tradingPath) {
   const oldestFirst = [...streak].reverse();
   for (let pos = 0; pos < oldestFirst.length - 1; pos += 1) {
     const streakCountAtPos = pos + 1;
-    if (streakCountAtPos >= threshold) {
+    if (streakCountAtPos >= thresholdFor(oldestFirst[pos])) {
       const dayAtPos = utcDayKey(oldestFirst[pos].updated_at || oldestFirst[pos].created_at);
       if (dayAtPos === today) {
         return {
@@ -241,10 +258,12 @@ async function workflowHistory(env, repo, run, defaultBranch, fetchImpl) {
     try {
       const { owner, name, token } = await installationTokenForRepo(env, repo, { actions: "read" }, fetchImpl);
       const branchQ = defaultBranch ? `&branch=${encodeURIComponent(defaultBranch)}` : "";
+      const scheduleQ = run.event === "schedule" && !isTradingPathWorkflow(repo, run.path || run.workflow_path)
+        ? "&event=schedule" : "";
       const data = await gh(
         fetchImpl,
         "GET",
-        `/repos/${owner}/${name}/actions/workflows/${run.workflow_id}/runs?per_page=10${branchQ}`,
+        `/repos/${owner}/${name}/actions/workflows/${run.workflow_id}/runs?per_page=10${branchQ}${scheduleQ}`,
         token,
       );
       runs = Array.isArray(data?.workflow_runs) ? data.workflow_runs : [];
@@ -270,13 +289,13 @@ export async function resolveWorkflowRunAlert(
 
   const workflowPath = run.path || run.workflow_path || "";
   const tradingPath = isTradingPathWorkflow(repo, workflowPath);
-  const immediateSchedule = !tradingPath && isImmediateScheduleWorkflow(run, repo, workflowPath);
+
   const runs = await workflowHistory(env, repo, run, defaultBranch, fetchImpl);
 
   if (runs === null) {
     // Without run history (e.g. unconfigured GitHub App creds or transient API outage):
-    // alert fail-closed only for threshold=1 workflows; never alert unverified single flakes or recoveries.
-    if (ALERT_WORKFLOW_CONCLUSIONS.has(conclusion) && (tradingPath || immediateSchedule)) {
+    // Missing history cannot rule out a first or rare scheduled failure.
+    if (ALERT_WORKFLOW_CONCLUSIONS.has(conclusion) && (tradingPath || run.event === "schedule")) {
       return formatWorkflowAlert(repo, run, locale, { consecutiveFailures: 1 });
     }
     return null;

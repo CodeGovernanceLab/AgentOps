@@ -33,7 +33,7 @@ test("TRADING_PATH_WORKFLOWS is an explicit 6-entry registry (no regex, excludes
       `expected alert eligibility for ${repo}:${file}`,
     );
     const dec = evaluateRuntimeWorkflowSignal(
-      [],
+      [{ id: 0, event: "schedule", conclusion: "success", updated_at: "2026-12-13T10:00:00Z" }],
       { id: 1, name: "Any Title", path, conclusion: "failure", event, updated_at: "2026-12-14T18:00:00Z" },
       { repo },
     );
@@ -63,7 +63,7 @@ test("TRADING_PATH_WORKFLOWS is an explicit 6-entry registry (no regex, excludes
   );
 });
 
-test("fail-safe schedule selection covers all required production and business schedules at threshold 2", () => {
+test("fail-safe schedule selection covers all required production and business schedules at daily cadence", () => {
   const requiredCovered = [
     ["QuantStrategyLab/SchwabTokenAutoRefresher", "main.yml", "Schwab Token Auto Refresher"],
     ["Pigbibi/PhotoCull", "cloudflare-token-health.yml", "Cloudflare API Token Health Check"],
@@ -99,22 +99,23 @@ test("fail-safe schedule selection covers all required production and business s
       true,
       `expected fail-safe schedule coverage for ${repo}:${file}`,
     );
+    const previous = { id: 0, event: "schedule", conclusion: "success", updated_at: "2026-12-13T10:00:00Z" };
     const first = evaluateRuntimeWorkflowSignal(
-      [],
+      [previous],
       { id: 1, name, path, conclusion: "failure", event: "schedule", updated_at: "2026-12-14T10:00:00Z" },
       { repo },
     );
     assert.equal(first.action, "suppress", `${repo}:${file} must suppress 1st transient failure`);
     assert.equal(first.threshold, 2);
     const second = evaluateRuntimeWorkflowSignal(
-      [{ id: 1, name, path, conclusion: "failure", event: "schedule", updated_at: "2026-12-14T10:00:00Z" }],
+      [previous, { id: 1, name, path, conclusion: "failure", event: "schedule", updated_at: "2026-12-14T10:00:00Z" }],
       { id: 2, name, path, conclusion: "failure", event: "schedule", updated_at: "2026-12-14T11:00:00Z" },
       { repo },
     );
     assert.equal(second.action, "alert", `${repo}:${file} must alert on 2nd consecutive failure`);
   }
 
-  // Fail-safe: any brand-new unknown scheduled workflow on default branch alerts at threshold 2 unless ignored.
+  // Fail-safe: any brand-new unknown scheduled workflow on default branch is monitored unless ignored.
   assert.equal(
     shouldAlertWorkflowRun(
       {
@@ -200,5 +201,21 @@ test("IGNORED_WORKFLOW_REGISTRY suppresses research, observation, audit, docs, C
       false,
       `expected ${repo}:${file} to be ignored`,
     );
+  }
+});
+
+test("first, weekly and monthly failures alert immediately, daily and 36h need two", () => {
+  const failure = { id: 2, event: "schedule", conclusion: "failure", created_at: "2027-02-01T12:00:00Z" };
+  const manual = { ...failure, id: 3, event: "workflow_dispatch", created_at: "2027-02-01T11:59:00Z" };
+  for (const hours of [0, 24, 36, 37, 168, 744]) {
+    const previous = { id: 1, event: "schedule", conclusion: "success",
+      created_at: new Date(Date.parse(failure.created_at) - hours * 3600000).toISOString() };
+    const history = hours ? [previous, manual] : [manual];
+    const immediate = !hours || hours > 36;
+    assert.equal(evaluateRuntimeWorkflowSignal(history, failure).action, immediate ? "alert" : "suppress");
+    const next = { ...failure, id: 4, created_at: "2027-02-01T13:00:00Z" };
+    assert.equal(evaluateRuntimeWorkflowSignal([failure, ...history], next).action, immediate ? "suppress" : "alert");
+    assert.equal(evaluateRuntimeWorkflowSignal([failure, ...history], { ...next, conclusion: "success" }).action,
+      immediate ? "recover" : "suppress");
   }
 });
