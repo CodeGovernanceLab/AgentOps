@@ -1351,9 +1351,8 @@ def classify_pr_tier(
         # 4. Secrets / IAM paths and diff constructs.
         what, is_cred_diff = credential_change(repo, pol, paths, changed)
         if what:
-            allow_auth = auto_code and not is_cred_diff
-            mark(TIER_YELLOW if allow_auth else TIER_RED, f"{what} `{fname}`", "auth_code" if allow_auth else "secrets_iam")
-            if not allow_auth:
+            mark(TIER_YELLOW if (allow := auto_code and not is_cred_diff) else TIER_RED, f"{what} `{fname}`", "auth_code" if allow else "secrets_iam")
+            if not allow:
                 continue
 
         # 5. Safety bypasses / test weakening anywhere.
