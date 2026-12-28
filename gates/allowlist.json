@@ -3,13 +3,15 @@
   "canonical_gate": {
     "repo": "CodeGovernanceLab/PrGovernance",
     "path": "local/merge_gate.py",
-    "ref": "a956acd1bdb0fd0b36aa0991c19d5a3f5f6fbbf0",
-    "sha256": "d9e0b9ff557d10d4c875f0bac734ce3d4246aadf96fc94f64b7fdd8a37a2e0cb"
+    "ref": "f138a5808082018e3da4255b46c4bbf528f33ed5",
+    "sha256": "653e3d5008c58b227f61d12227eecb7a66b67d7c4b4e8afee664123fd3e51481"
   },
   "provenance": {
-    "d9e0b9ff557d10d4c875f0bac734ce3d4246aadf96fc94f64b7fdd8a37a2e0cb": "PrGovernance local/merge_gate.py at a956acd1 (canonical_gate)"
+    "d9e0b9ff557d10d4c875f0bac734ce3d4246aadf96fc94f64b7fdd8a37a2e0cb": "PrGovernance local/merge_gate.py at a956acd1 (previous canonical_gate)",
+    "653e3d5008c58b227f61d12227eecb7a66b67d7c4b4e8afee664123fd3e51481": "PrGovernance local/merge_gate.py at f138a580 (PR #145, adds ai_review: advisory)"
   },
   "merge_gate_sha256": [
-    "d9e0b9ff557d10d4c875f0bac734ce3d4246aadf96fc94f64b7fdd8a37a2e0cb"
+    "d9e0b9ff557d10d4c875f0bac734ce3d4246aadf96fc94f64b7fdd8a37a2e0cb",
+    "653e3d5008c58b227f61d12227eecb7a66b67d7c4b4e8afee664123fd3e51481"
   ]
 }
