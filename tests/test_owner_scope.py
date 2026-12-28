@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import unittest
+import unittest.mock
 
 from gates.notification_tier import analyze_policy_json_change, classify_pr_tier
-from gates.owner_scope import opt_ins
+from gates.owner_scope import opt_ins, settings_reader
 
 OLD, NEW = "1" * 40, "2" * 40
 OPTED_IN = {"auto_pins": True, "auto_code_paths": ["src", "app/src"]}
@@ -160,6 +161,32 @@ class OwnerScopeTests(unittest.TestCase):
         files[("acme/bad", path)] = '{"funds_path_repo": true}'
         login = changed("src/login/AuthService.java", "x")
         self.assertEqual(self.tier(login, pol=opt_ins(read, "acme/bad")), "RED")
+
+    def test_settings_reader_keeps_one_token_per_account(self):
+        asked = []
+        read = settings_reader(lambda *a: a, lambda owner: asked.append(owner) or f"t-{owner}", {"acme": "t"})
+        self.assertEqual(read("acme/app", "p", "HEAD"), ("t", "acme/app", "p", "HEAD"))
+        self.assertEqual([read("ops/a", "p", "HEAD")[0], read("ops/b", "p", "HEAD")[0]], ["t-ops", "t-ops"])
+        self.assertEqual(asked, ["ops"])
+
+    def test_reaudit_reads_protected_paths_and_private_overrides(self):
+        files = {
+            ("acme/.github", ".github/governance/autoland.json"): '{"auto_workflows": true, "owner_paths": ["a"]}',
+            ("acme/app", ".github/governance/policy.json"): '{"owner_approval_paths": [".github/workflows/"]}',
+            ("acme/inner", "governance/policy.json"): '{"autoland": {"auto_workflows": false}}',
+            ("ops/records", "autoland/policy-overrides.json"):
+                '{"Acme/App": {"owner_paths": ["b"]}, "acme/inner": {"auto_code_paths": ["src"]}}',
+        }
+
+        def read(source, name, _ref):
+            return files.get((source, name))
+
+        self.assertEqual(opt_ins(read, "acme/inner"), {"auto_workflows": False, "owner_paths": ["a"]})
+        with unittest.mock.patch.dict("os.environ", {"AGENTOPS_POLICY_OVERRIDES_REPO": "ops/records"}):
+            app = opt_ins(read, "acme/app")
+            self.assertEqual(opt_ins(read, "acme/inner")["auto_code_paths"], ["src"])
+        self.assertEqual(app, {"auto_workflows": True, "owner_paths": ["a", "b"], "_owner_approval_paths": [".github/workflows/"]})
+        self.assertEqual(self.workflow("collect.py", "other.py", pol=app), "RED")
 
 
 if __name__ == "__main__":
