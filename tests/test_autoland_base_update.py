@@ -213,7 +213,7 @@ class BaseUpdateTests(unittest.TestCase):
         ))
         self.assertIn(("PUT", self.update[1], {"expected_head_sha": new_sha}), changed.writes)
 
-    def test_gate_outdated_does_not_override_other_blockers_or_funds(self):
+    def test_gate_outdated_does_not_override_other_blockers(self):
         outdated = dict(risk_ok, state="failure", description="R1: base-outdated")
         for kwargs in ({"runs": [bad_run]}, {"reasons": ["tests failed"], "statuses": [outdated]},
                        {"statuses": [dict(ai_ok, state="failure", description="review failed")]}):
@@ -221,10 +221,12 @@ class BaseUpdateTests(unittest.TestCase):
                 fake, result = self.gate_run(**kwargs)
                 self.assertIn("needs fix", result)
                 self.assertNotIn(self.update, fake.writes)
+
+    def test_owner_approved_funds_path_pr_is_updated_when_the_approval_carries(self):
         funds = {"filename": "src/interactive_brokers_platform/application/rebalance.py", "status": "modified"}
         fake, result = self.gate_run(owner=True, extra={f"/repos/{REPO}/pulls/1/files": [funds]})
-        self.assertIn("skipped automatic branch update", result)
-        self.assertNotIn(self.update, fake.writes)
+        self.assertIn("updated owner-approved branch", result)
+        self.assertIn(self.update, fake.writes)
 
     def test_blocked_statuses_require_only_base_failures(self):
         ai = dict(ai_ok, state="failure", description="base-outdated: re-evaluate")

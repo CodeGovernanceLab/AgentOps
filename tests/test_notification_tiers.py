@@ -1229,7 +1229,7 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
         notes = [w[2]["body"] for w in fake.writes if w[0] == "POST" and w[1].endswith("/comments")]
         self.assertTrue(any("skipped automatic update-branch" in body and "Builder" in body and "Owner" in body for body in notes), notes)
 
-    def test_owner_approved_behind_funds_path_pr_skips_auto_update_branch(self):
+    def test_owner_approved_funds_path_pr_is_not_updated_without_same_diff_proof(self):
         ib_file = make_file("src/interactive_brokers_platform/application/rebalance.py", "@@ -1,1 +1,1 @@\n-round_step = 1\n+round_step = 2\n")
         ib_file["sha"] = "9" * 40
         owner_timeline = [
@@ -1260,10 +1260,8 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
             out=lambda *_: None,
         )
         res = coord.evaluate(REPO, 1)
-        self.assertIn("skipped automatic branch update", res)
         self.assertFalse(any(w[0] == "PUT" and w[1].endswith("/update-branch") for w in fake.writes))
-        notes = [w[2]["body"] for w in fake.writes if w[0] == "POST" and w[1].endswith("/comments")]
-        self.assertTrue(any("skipped automatic update-branch" in body and "Builder" in body and "Owner" in body for body in notes), notes)
+        self.assertNotIn("skipped automatic branch update", res)
 
     def test_behind_pr_with_incomplete_or_unreadable_file_list_skips_update_branch(self):
         benign = make_file("src/app.py", "@@ -1,1 +1,1 @@\n-x = 1\n+x = 2\n")
@@ -1327,8 +1325,10 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
                     out=lambda *_: None,
                 )
                 res = coord.evaluate(REPO, 1)
-                self.assertIn("skipped automatic branch update", res, label)
                 self.assertFalse(any(w[0] == "PUT" and w[1].endswith("/update-branch") for w in fake.writes), label)
+                if label.startswith("owner-approved"):
+                    continue  # stopped by the missing same-diff proof instead
+                self.assertIn("skipped automatic branch update", res, label)
                 notes = [w[2]["body"] for w in fake.writes if w[0] == "POST" and w[1].endswith("/comments")]
                 self.assertTrue(any("skipped automatic update-branch" in body for body in notes), notes)
 
