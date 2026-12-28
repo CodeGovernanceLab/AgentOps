@@ -2,7 +2,9 @@
 """Health check for event-driven Autoland: detect stale cleared PRs or silent
 webhook routing, auto-backfill Autoland, and maintain a deduplicated alert issue."""
 
+import base64
 import datetime as dt
+import functools
 import json
 import os
 import subprocess
@@ -17,6 +19,7 @@ if str(BIN_DIR.parent) not in sys.path:
     sys.path.insert(0, str(BIN_DIR.parent))
 
 from gates.autoland_state import blocked_by_autoland  # noqa: E402
+from gates.timers import run_timers  # noqa: E402
 
 API = "https://api.github.com"
 ALERT_TITLE = "[Alert] Autoland event routing degraded"
@@ -191,13 +194,13 @@ def format_health_report(
     return "\n".join(lines)
 
 
-def token_for(owner: str) -> str:
+def token_for(owner: str, role: str = "coordinator") -> str:
     out = subprocess.check_output(
-        [str(BIN_DIR / "agentops-token"), "coordinator", owner],
+        [str(BIN_DIR / "agentops-token"), role, owner],
         text=True,
     ).strip()
     if not out:
-        raise RuntimeError(f"empty coordinator token for {owner}")
+        raise RuntimeError(f"empty {role} token for {owner}")
     return out
 
 
@@ -412,6 +415,27 @@ def dispatch_autoland_backfill(
     return "dispatched autoland"
 
 
+def start_due_workflows(owners, request_fn=gh_request, token_fn=token_for) -> int:
+    """Start the workflows whose timer in the private Owner overrides is due."""
+    repo = os.environ.get("AGENTOPS_POLICY_OVERRIDES_REPO", "").strip()
+    if not repo:
+        return 0
+    path = os.environ.get("AGENTOPS_POLICY_OVERRIDES_PATH", "").strip() or "autoland/policy-overrides.json"
+    try:
+        file = request_fn(token_fn(repo.split("/")[0]), "GET", f"/repos/{repo}/contents/{path.lstrip('/')}")
+        overrides = json.loads(base64.b64decode(file["content"]))
+        # Only the CI identity may start workflows.
+        started, problems = run_timers(
+            overrides, owners, lambda owner: functools.partial(request_fn, token_fn(owner, "ci")))
+    except Exception as exc:
+        print(f"::error::Workflow timers could not be read ({type(exc).__name__})")
+        return 1
+    print(f"Workflow timers: {started} started, {len(problems)} failed")
+    for problem in problems:
+        print(f"::error::{problem}")
+    return 1 if problems else 0
+
+
 def main() -> int:
     owners = os.environ.get("AGENTOPS_OWNERS", "").split()
     authors = (
@@ -490,7 +514,8 @@ def main() -> int:
         include_pr_details=False,
     )
     sync_alert_issue(gh_token, agentops_repo, result["healthy"], public_alert)
-    return 0
+    # Last, so that a timer problem never hides the routing check.
+    return start_due_workflows(owners)
 
 
 if __name__ == "__main__":

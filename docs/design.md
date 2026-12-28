@@ -338,6 +338,12 @@ on the card.
   fallback + watchdog hourly (`:07` UTC), while
   `.github/workflows/autoland-health.yml` keeps a 6-hour schedule fallback
   (`17 */6 * * *`).
+- GitHub starts scheduled runs hours late and drops many. For workflows where that
+  matters, the Owner overrides hold `timers`: a workflow file with `every_minutes`
+  (30 to 1440) and optional `inputs`. The health check starts it with the CI identity
+  when its newest run on the default branch is older than that (`gates/timers.py`).
+  Keep the workflow's own `schedule` as a fallback, and make sure that a manual run
+  with these inputs behaves like a scheduled one.
 - When GitHub returns `mergeable_state=unknown`, Autoland retries with backoff
   `(5s, 10s, 15s)` (`DEFAULT_MERGEABLE_RETRY_DELAYS`, configurable via
   `AGENTOPS_MERGEABLE_RETRY_DELAYS`) before waiting so transient GitHub
