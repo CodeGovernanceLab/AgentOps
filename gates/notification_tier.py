@@ -22,7 +22,7 @@ import urllib.parse
 from typing import Any
 
 # Re-exported: callers and tests import these from this module.
-from gates.owner_scope import deletes_data, is_auto_code, routine_pin, untrusted_uses
+from gates.owner_scope import credential_change, deletes_data, is_auto_code, routine_change, untrusted_uses
 from gates.codeowners_change import (  # noqa: F401
     _is_removed_exact_path,
     _parse_codeowners,
@@ -52,8 +52,6 @@ from gates.tier_patterns import (  # noqa: F401
     MONEY_TRADING_DIFF_RE,
     SAFE_BINARY_EXTS,
     SAFETY_BYPASS_RE,
-    SECRETS_IAM_DIFF_RE,
-    SECRETS_IAM_PATH_RE,
     SECURITY_CONFIG_PATH_RE,
     TEST_PATH_RE,
     TEST_SKIP_RE,
@@ -811,6 +809,7 @@ _STRICTER_WHEN_TRUE_DEFAULTS = {
 _STRICTER_WHEN_FALSE_DEFAULTS = {
     "dependabot_template_exemption": False,
     "auto_pins": False,
+    "auto_workflows": False,
 }
 _PROTECTED_LIST_KEYS = frozenset({
     "r2_paths", "owner_paths", "owner_approval_paths", "red_paths", "funds_paths",
@@ -1303,9 +1302,10 @@ def classify_pr_tier(
         if not is_doc and deletes_data(paths, added):
             mark(TIER_RED, f"deletes stored data in `{fname}`", "data_deletion")
             continue
-        if routine_pin(repo, pol, f, head_contents.get(fname), parse_fn=parse_pure_workflow_sha_patch,
-                       trusted=trusted_actions, verify_fn=verify_sha_targets_fn):
-            mark(TIER_YELLOW, f"SHA-only pin bump of trusted action(s) in `{fname}`", "trusted_action_sha_pin")
+        routine = routine_change(repo, pol, f, base_contents.get(fname), head_contents.get(fname), trusted=trusted_actions,
+                                 parse_fn=parse_pure_workflow_sha_patch, verify_fn=verify_sha_targets_fn)
+        if routine:
+            mark(TIER_YELLOW, *routine)
             continue
         auto_code = is_auto_code(repo, pol, paths)
 
@@ -1349,9 +1349,8 @@ def classify_pr_tier(
             continue
 
         # 4. Secrets / IAM paths and diff constructs.
-        auth_path = any(SECRETS_IAM_PATH_RE.search(_norm_path(p)) for p in paths)
-        if auth_path or not is_doc and any(SECRETS_IAM_DIFF_RE.search(ln) for ln in changed):
-            what = "touches secrets/IAM/auth path" if auth_path else "diff touches secrets/IAM/OIDC in"
+        what = credential_change(repo, pol, paths, changed)
+        if what:
             mark(TIER_YELLOW if auto_code else TIER_RED, f"{what} `{fname}`", "auth_code" if auto_code else "secrets_iam")
             if not auto_code:
                 continue

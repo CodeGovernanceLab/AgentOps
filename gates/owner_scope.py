@@ -1,6 +1,6 @@
 """Narrow what needs the Owner in repositories that opt in.
 
-Two Autoland settings, both off by default and ignored in repositories on the funds path:
+Three Autoland settings, all off by default and ignored in repositories on the funds path:
 
 - `auto_pins`: a workflow change that only moves trusted actions to verified commits is
   routine, also in a deploy workflow or on an `owner_approval_paths` entry. The pinned
@@ -8,20 +8,28 @@ Two Autoland settings, both off by default and ignored in repositories on the fu
 - `auto_code_paths`: source files below these paths may contain login or token code
   without needing the Owner. List only paths that do not go live when they merge.
   Keys, `.env` files, manifests and other configuration are not source files.
+- `auto_workflows`: an edited workflow is routine when it gains no secret, permission,
+  environment, trigger, runner or action, and loses no condition. Deploy workflows,
+  `red_paths` and `owner_paths` still need the Owner.
+
+Outside the funds path, a picture, document or test is not a credential because of its name.
 
 Deleting stored data needs the Owner in every repository.
 """
 from __future__ import annotations
 
+from collections import Counter
 import json
 import re
 
 from gates.tier_patterns import (
-    _USES_RE, TEST_PATH_RE, WORKFLOW_PATH_RE, _matches_rule, is_funds_path_repo, is_trusted_action,
+    _PRIVILEGED_WORKFLOW_RES, _USES_RE, DEPLOY_WORKFLOW_PATH_RE, DOC_EXT_RE, SAFE_BINARY_EXTS,
+    SAFETY_BYPASS_RE, SECRETS_IAM_DIFF_RE, SECRETS_IAM_PATH_RE, TEST_PATH_RE, WORKFLOW_PATH_RE, _matches_rule,
+    _norm_path, is_deploy_workflow_content, is_funds_path_repo, is_trusted_action,
 )
 
-# Settings the re-audit needs: the two opt-ins, and what marks a funds-path repository.
-AUDIT_KEYS = ("auto_pins", "auto_code_paths", "funds_path_repo", "funds_paths", "unattended_funds_deny_paths")
+# Settings the re-audit needs: the opt-ins, and what marks a funds-path repository.
+AUDIT_KEYS = ("auto_pins", "auto_code_paths", "auto_workflows", "funds_path_repo", "funds_paths", "unattended_funds_deny_paths")
 
 SOURCE_EXT_RE = re.compile(
     r"\.(?:java|kt|swift|py|m?js|cjs|jsx|tsx?|vue|css|less|scss|html|wxml|wxss|wxs)$", re.I)
@@ -68,6 +76,74 @@ def is_auto_code(repo: str, pol: dict, paths: list[str]) -> bool:
     return all(SOURCE_EXT_RE.search(p) and any(_matches_rule(p, rule) for rule in rules) for p in paths)
 
 
+def plain_names(repo: str, pol: dict, paths: list[str]) -> bool:
+    """True when every path is a picture, document or test source, so a word like "secret" is only a name."""
+    if not paths or is_funds_path_repo(repo, pol):
+        return False
+    return all(p.lower().endswith(SAFE_BINARY_EXTS) or DOC_EXT_RE.search(p)
+               or TEST_PATH_RE.search(p) and SOURCE_EXT_RE.search(p) for p in paths)
+
+
+def credential_change(repo: str, pol: dict, paths: list[str], changed: list[str]) -> str:
+    """What makes this file a credential or access change, or "" when nothing does."""
+    if plain_names(repo, pol, paths):
+        return ""
+    if any(SECRETS_IAM_PATH_RE.search(_norm_path(p)) for p in paths):
+        return "touches secrets/IAM/auth path"
+    if not all(DOC_EXT_RE.search(p) for p in paths) and any(SECRETS_IAM_DIFF_RE.search(ln) for ln in changed):
+        return "diff touches secrets/IAM/OIDC in"
+    return ""
+
+
+# Lines that grant something: a new one needs the Owner.
+_TRIGGER_RE = re.compile(
+    r"^\s*['\"]?(?:pull_request|issue_comment|issues|discussion\w*|repository_dispatch|workflow_call|fork|watch)\b")
+_GRANT_RES = (*(rx for rx, _ in _PRIVILEGED_WORKFLOW_RES), _USES_RE, _TRIGGER_RE,
+              re.compile(r"\bruns-on\b|\bgithub\.token\b|^\s*['\"]?on['\"]?\s*:"))
+# Lines that hold something back: losing one needs the Owner.
+_GUARD_RE = re.compile(r"^\s*(?:-\s+)?['\"]?(?:if|needs|branches|permissions|environment)['\"]?\s*:|:\s*(?:read|none)\b")
+
+
+def _count(text: str, patterns) -> Counter:
+    lines = (re.sub(r"\s+#.*$", "", line) for line in text.splitlines() if not line.lstrip().startswith("#"))
+    return Counter(" ".join(line.split()) for line in lines if any(rx.search(line) for rx in patterns))
+
+
+def _guards(text: str) -> Counter:
+    """Each condition with the lines below it, because an `if` or a branch list can span several lines."""
+    lines = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    found = Counter()
+    for i, line in enumerate(lines):
+        if not _GUARD_RE.search(line):
+            continue
+        depth, block = len(line) - len(line.lstrip()), [line.strip()]
+        for below in lines[i + 1:]:
+            indent = len(below) - len(below.lstrip())
+            if indent < depth or indent == depth and not below.lstrip().startswith("- ") or line.lstrip().startswith("- ") and indent <= depth + 2:
+                break
+            block.append(below.strip())
+        found["\n".join(block)] += 1
+    return found
+
+
+def routine_workflow(repo: str, pol: dict, file: dict, base_text, head_text) -> bool:
+    """True when an edited workflow can do no more than before and keeps every condition."""
+    path = str(file.get("filename") or "")
+    if (
+        pol.get("auto_workflows") is not True or is_funds_path_repo(repo, pol)
+        or not WORKFLOW_PATH_RE.match(path) or DEPLOY_WORKFLOW_PATH_RE.match(path)
+        or file.get("status") != "modified" or file.get("previous_filename")
+        or not isinstance(base_text, str) or not isinstance(head_text, str)
+        or any(_matches_rule(path, rule) for key in ("red_paths", "owner_paths", "_owner_approval_paths")
+               for rule in _rules(pol, key))
+        or is_deploy_workflow_content(base_text) or is_deploy_workflow_content(head_text)
+    ):
+        return False
+    gained = _count(head_text, (*_GRANT_RES, SAFETY_BYPASS_RE)) - _count(base_text, (*_GRANT_RES, SAFETY_BYPASS_RE))
+    lost = _guards(base_text) - _guards(head_text)
+    return not gained and not lost
+
+
 def routine_pin(repo: str, pol: dict, file: dict, head_text, *, parse_fn, trusted, verify_fn) -> bool:
     """True when the file is a workflow that only repins trusted actions to verified commits.
 
@@ -85,6 +161,16 @@ def routine_pin(repo: str, pol: dict, file: dict, head_text, *, parse_fn, truste
     if not pure or not pairs or not all(is_trusted_action(r, trusted) for r, _ in pairs):
         return False
     return verify_fn is None or bool(verify_fn(pairs)[0])
+
+
+def routine_change(repo: str, pol: dict, file: dict, base_text, head_text, *, parse_fn, trusted, verify_fn):
+    """(reason, category) when an opted-in repository's workflow change is routine, else None."""
+    name = str(file.get("filename") or "")
+    if routine_pin(repo, pol, file, head_text, parse_fn=parse_fn, trusted=trusted, verify_fn=verify_fn):
+        return f"SHA-only pin bump of trusted action(s) in `{name}`", "trusted_action_sha_pin"
+    if routine_workflow(repo, pol, file, base_text, head_text):
+        return f"workflow edit without new access in `{name}`", "workflow_routine"
+    return None
 
 
 def deletes_data(paths: list[str], added: list[str]) -> bool:

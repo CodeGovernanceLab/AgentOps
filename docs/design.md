@@ -211,9 +211,10 @@ removes each label, acts once, comments the result, and closes the issue when
 every action succeeded. For Builder requests, include a note such as
 `Note: per Owner decision` in the issue body. Successful toggles with a note
 share one informational Telegram message per ten-minute window. Other ops
-disables alert immediately. The daily job checks workflows still disabled by
-GitHub inactivity or manually disabled without a matching Coordinator ops
-receipt in the previous reporting day ending at 01:00 UTC.
+disables alert immediately. The daily job also reports a paused `Builder autofix`
+(for example, quota used up) on its first day and then every Monday. It checks
+workflows still disabled by GitHub inactivity or manually disabled without a
+matching Coordinator ops receipt in the previous reporting day ending at 01:00 UTC.
 In Broker mode, development hosts request ops issues through the server-side
 `relay-ops` channel (`agentops-builder ops run|enable|disable`) without holding
 `issues: write` locally. A failed action is not retried; the agent asks again.
@@ -278,8 +279,8 @@ Hardened funds-path supervision proof (`verify_supervised_push_proof` and
   Builder/Autofix-bot-authored `<!-- agentops-claim {"agent":"actions-autofix@github",...} -->`
   comment.
 
-Fewer Owner approvals (`gates/owner_scope.py`): two Autoland settings move routine
-changes out of `RED`. Both are off by default, are read from the default branch, and are
+Fewer Owner approvals (`gates/owner_scope.py`): three Autoland settings move routine
+changes out of `RED`. All are off by default, are read from the default branch, and are
 ignored in funds-path repositories. Turning one on is a loosening and needs the Owner.
 - `auto_pins: true`: a workflow change that only moves trusted actions to verified
   commits is `YELLOW`, also in a deploy workflow or on an `owner_approval_paths` entry.
@@ -288,6 +289,14 @@ ignored in funds-path repositories. Turning one on is a loosening and needs the 
 - `auto_code_paths: ["src"]`: login and token source code below these paths is `YELLOW`.
   Keys, `.env` files, manifests and other configuration stay `RED`. Do not list paths
   that go live on merge without an automatic rollback.
+- `auto_workflows: true`: an edited workflow is `YELLOW` when it gains no secret, write
+  permission, environment, trigger, runner or action, and keeps every `if`, `needs`,
+  `branches` and `permissions` line. Deploy workflows, `red_paths`, `owner_paths` and
+  `owner_approval_paths` stay `RED`. A changed `run` step can use the secrets its job
+  already has, like the scripts that step calls.
+
+Outside funds-path repositories, a picture, document or test source file is not a
+credential because its name or text contains a word like `secret`.
 
 A change that drops tables or columns, or empties a table, is always `RED`.
 
