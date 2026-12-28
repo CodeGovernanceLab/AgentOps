@@ -268,10 +268,11 @@ Hardened funds-path supervision proof (`verify_supervised_push_proof` and
 - Missing, unreadable, incomplete (truncated/looped pagination), or ambiguous
   `/activity` data fails closed to `RED`. PR text, labels, and branch names are
   never treated as supervision proof.
-- When a funds-path PR is behind its base branch, Autoland skips automatic
+- When a funds-path PR without an Owner approval is behind its base branch, Autoland skips automatic
   Coordinator `update-branch` (which would create a Coordinator-pushed head) and
   posts a note asking the Builder (workstation via Broker) or Owner to update
-  the branch so supervised push proof is preserved.
+  the branch so supervised push proof is preserved. With an Owner approval, Autoland
+  updates the branch itself, but only when the approval carries over the same diff.
 - Existing unattended signals remain active as additional `RED` triggers:
   unattended author bot (`agentops-autofix[bot]`, `qsl-ai-fixer[bot]`), branch
   prefix (`ai-fix/`, `autofix/`, `builder-autofix/`, `chore/weekly-cleanup-`),

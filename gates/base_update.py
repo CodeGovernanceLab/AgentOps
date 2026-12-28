@@ -148,7 +148,8 @@ def update_behind_branch(coord, gh, repo, n, pr, labels, cid, st, pol, runs, sta
     ctx = {"pr": pr, "runs": runs, "statuses": statuses, "found": found}
     if approved and not _can_carry(coord, gh, repo, n, pr, labels, st, pol, statuses, sha):
         return coord.escalate(gh, repo, n, labels, cid, st, MANUAL, context=ctx)
-    if coord._pr_touches_funds_path(gh, repo, n, pol, expected_count=pr.get("changed_files")):
+    # An Owner approval that carries over the same diff replaces the supervised push proof.
+    if not approved and coord._pr_touches_funds_path(gh, repo, n, pol, expected_count=pr.get("changed_files")):
         return coord._skip_funds_update_branch(gh, repo, n, pr, cid, st, sha)
     carry = _carry_patch_id(coord, gh, repo, n, pr, sha) if approved else None
     if carry is PREVIEW_LAGS:
