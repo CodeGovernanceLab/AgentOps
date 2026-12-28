@@ -350,10 +350,12 @@ on the card.
   (`17 */6 * * *`).
 - GitHub starts scheduled runs hours late and drops many. For workflows where that
   matters, the Owner overrides hold `timers`: a workflow file with `every_minutes`
-  (30 to 1440) and optional `inputs`. The health check starts it with the CI identity
-  when its newest run on the default branch is older than that (`gates/timers.py`).
-  Keep the workflow's own `schedule` as a fallback, and make sure that a manual run
-  with these inputs behaves like a scheduled one.
+  (30 to 1440) or a UTC `cron` line, and optional `inputs`. The health check starts it
+  with the CI identity, up to 30 minutes after the planned time, when its newest run on
+  the default branch is older than that (`gates/timers.py`). Make sure that a manual run
+  with these inputs behaves like a scheduled one. The workflow's own `schedule` stays as a
+  fallback and starts a second run hours later; remove it where a second run does harm.
+  A failed timer run alerts like a scheduled one (`router/src/workflow_alerts.js`).
 - When GitHub returns `mergeable_state=unknown`, Autoland retries with backoff
   `(5s, 10s, 15s)` (`DEFAULT_MERGEABLE_RETRY_DELAYS`, configurable via
   `AGENTOPS_MERGEABLE_RETRY_DELAYS`) before waiting so transient GitHub
