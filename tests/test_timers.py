@@ -11,7 +11,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from gates.timers import run_timers
+from gates.timers import last_planned, parse_cron, run_timers
 
 ROOT = Path(__file__).resolve().parents[1]
 loader = importlib.machinery.SourceFileLoader("agentops_health_timers", str(ROOT / "bin" / "agentops-health"))
@@ -64,11 +64,47 @@ class TimerTests(unittest.TestCase):
 
     def test_invalid_entries_never_reach_github(self):
         bad = [overrides(t) for t in ({}, {"every_minutes": 5}, {"every_minutes": True}, {"every_minutes": "120"},
-                                      {"every_minutes": 120, "ref": "x"}, {"every_minutes": 120, "inputs": {"a": True}})]
+                                      {"every_minutes": 120, "ref": "x"}, {"every_minutes": 120, "inputs": {"a": True}},
+                                      {"cron": "0 25 * * *"}, {"cron": None}, {"cron": "0 1 * * *", "every_minutes": 120},
+                                      {"inputs": {}})]
         bad += [overrides(workflow="../x.yml"), overrides(repo="stranger/app")]
         for config in bad:
             github = FakeGitHub(error=AssertionError("must not be called"))
             self.assertEqual(self.run_one(github, config), (0, ["timer 1: invalid entry"]))
+
+    def test_cron_timer_starts_once_after_each_planned_time(self):
+        # NOW is Monday 06:07 UTC.
+        for line, minutes_ago, started in (
+            ("45 5 * * 1-5", 23, 1),   # planned 22 minutes ago, newest run before that
+            ("45 5 * * 1-5", 22, 0),   # started at the planned time
+            ("45 5 * * 1-5", 5, 0),    # started after it
+            ("45 5 * * 1-5", None, 1),
+            ("45 5 * * 2-5", 9999, 0),  # not planned on Mondays
+            ("10 6 * * *", 9999, 0),   # not yet
+            ("6 4 * * *", 9999, 0),    # missed for too long; the next day catches up
+            ("7 4 * * *", 9999, 1),
+        ):
+            github = FakeGitHub(minutes_ago)
+            with self.subTest(line=line, minutes_ago=minutes_ago):
+                self.assertEqual(self.run_one(github, overrides({"cron": line})), (started, []))
+                self.assertEqual(len(github.started), started)
+
+    def test_cron_lines_follow_the_usual_rules(self):
+        def planned(line, *moment):
+            return last_planned(line, dt.datetime(*moment, tzinfo=dt.timezone.utc)) is not None
+
+        self.assertTrue(planned("20 13 29-31 12 *", 2026, 12, 29, 13, 37))
+        self.assertFalse(planned("20 13 29-31 12 *", 2026, 12, 28, 13, 37))
+        self.assertTrue(planned("0 */3 * * *", 2026, 12, 28, 9, 7))
+        self.assertFalse(planned("0 */8 * * *", 2026, 12, 28, 12, 7))
+        self.assertTrue(planned("20 4,22 * * *", 2026, 12, 28, 22, 37))
+        self.assertTrue(planned("0 9 * * 0", 2026, 12, 27, 9, 7))
+        self.assertTrue(planned("0 9 * * 7", 2026, 12, 27, 9, 7))
+        self.assertTrue(planned("0 9 1 * 1", 2026, 12, 28, 9, 7))  # either day is enough
+        self.assertTrue(planned("50 23 * * *", 2026, 12, 29, 0, 7))
+        for line in (None, "", "* * * *", "60 * * * *", "0 24 * * *", "0 0 0 * *", "0 0 * JAN *", "5-1 * * * *",
+                     "*/0 * * * *", "0 0 * * 8", "@daily", "1, 0 * * *"):
+            self.assertIsNone(parse_cron(line), line)
 
     def test_one_failure_does_not_stop_the_others_or_name_the_repository(self):
         good = FakeGitHub()

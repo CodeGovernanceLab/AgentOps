@@ -252,27 +252,46 @@ function monitoredRun(env, p) {
   return { repo, run, defaultBranch };
 }
 
-async function workflowHistory(env, repo, run, defaultBranch, fetchImpl) {
-  let runs = null;
-  if (env.COORDINATOR_APP_ID && env.COORDINATOR_PRIVATE_KEY && run.workflow_id) {
-    try {
-      const { owner, name, token } = await installationTokenForRepo(env, repo, { actions: "read" }, fetchImpl);
-      const branchQ = defaultBranch ? `&branch=${encodeURIComponent(defaultBranch)}` : "";
-      const scheduleQ = run.event === "schedule" && !isTradingPathWorkflow(repo, run.path || run.workflow_path)
-        ? "&event=schedule" : "";
-      const data = await gh(
-        fetchImpl,
-        "GET",
-        `/repos/${owner}/${name}/actions/workflows/${run.workflow_id}/runs?per_page=10${branchQ}${scheduleQ}`,
-        token,
-      );
-      runs = Array.isArray(data?.workflow_runs) ? data.workflow_runs : [];
-    } catch (err) {
-      console.error("workflow_run history lookup failed:", String(err));
-      runs = null;
-    }
+async function listRuns(env, { repo, run, defaultBranch }, filters, fetchImpl) {
+  if (!env.COORDINATOR_APP_ID || !env.COORDINATOR_PRIVATE_KEY || !run.workflow_id) return null;
+  try {
+    const { owner, name, token } = await installationTokenForRepo(env, repo, { actions: "read" }, fetchImpl);
+    const branchQ = defaultBranch ? `&branch=${encodeURIComponent(defaultBranch)}` : "";
+    const pages = await Promise.all(filters.map((filter) => gh(
+      fetchImpl,
+      "GET",
+      `/repos/${owner}/${name}/actions/workflows/${run.workflow_id}/runs?per_page=10${branchQ}${filter}`,
+      token,
+    )));
+    return pages.flatMap((data) => (Array.isArray(data?.workflow_runs) ? data.workflow_runs : []));
+  } catch (err) {
+    console.error("workflow_run history lookup failed:", String(err));
+    return null;
   }
-  return runs;
+}
+
+// GitHub starts scheduled runs hours late, so timers start them as a bot (gates/timers.py).
+// For the alert rules such a run is a scheduled run, and a person's manual run is not.
+const startedByBot = (run) => run?.event === "workflow_dispatch" && run.actor?.type === "Bot";
+const asScheduled = (run) => (startedByBot(run) ? { ...run, event: "schedule" } : run);
+
+async function withTimerRunAsScheduled(env, p, fetchImpl) {
+  if (!startedByBot(p?.workflow_run)) return p;
+  const scheduled = { ...p, workflow_run: asScheduled(p.workflow_run) };
+  const target = monitoredRun(env, scheduled);
+  if (!target) return p;
+  // Agents also start diagnostics through a bot. Those workflows have no schedule.
+  const planned = await listRuns(env, target, ["&event=schedule"], fetchImpl);
+  return planned && !planned.length ? p : scheduled;
+}
+
+async function workflowHistory(env, target, fetchImpl) {
+  const { repo, run } = target;
+  if (run.event !== "schedule" || isTradingPathWorkflow(repo, run.path || run.workflow_path)) {
+    return listRuns(env, target, [""], fetchImpl);
+  }
+  const runs = await listRuns(env, target, ["&event=schedule", "&event=workflow_dispatch"], fetchImpl);
+  return runs && runs.map(asScheduled);
 }
 
 export async function resolveWorkflowRunAlert(
@@ -281,16 +300,16 @@ export async function resolveWorkflowRunAlert(
   fetchImpl = fetch,
   locale = "en",
 ) {
-  const target = monitoredRun(env, p);
-  if (!target) return null;
-  const { repo, run, defaultBranch } = target;
-  const conclusion = String(run.conclusion || "");
+  const conclusion = String(p?.workflow_run?.conclusion || "");
   if (conclusion !== "success" && !ALERT_WORKFLOW_CONCLUSIONS.has(conclusion)) return null;
+  const target = monitoredRun(env, await withTimerRunAsScheduled(env, p, fetchImpl));
+  if (!target) return null;
+  const { repo, run } = target;
 
   const workflowPath = run.path || run.workflow_path || "";
   const tradingPath = isTradingPathWorkflow(repo, workflowPath);
 
-  const runs = await workflowHistory(env, repo, run, defaultBranch, fetchImpl);
+  const runs = await workflowHistory(env, target, fetchImpl);
 
   if (runs === null) {
     // Without run history (e.g. unconfigured GitHub App creds or transient API outage):

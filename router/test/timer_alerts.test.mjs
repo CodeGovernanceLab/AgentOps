@@ -1,0 +1,55 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
+import { resolveWorkflowRunAlert } from "../src/index.js";
+
+const key = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" });
+const env = { ALLOWED_OWNERS: "acme", COORDINATOR_APP_ID: "1", COORDINATOR_PRIVATE_KEY: key };
+const bot = { login: "ci[bot]", type: "Bot" };
+const person = { login: "someone", type: "User" };
+const run = (id, conclusion, hour, event, actor) => ({
+  id, conclusion, event, actor, workflow_id: 7, name: "Guard", path: ".github/workflows/guard.yml", head_branch: "main",
+  created_at: `2026-12-28T${hour}:00:00Z`, updated_at: `2026-12-28T${hour}:01:00Z`,
+});
+const timer = (id, conclusion, hour) => run(id, conclusion, hour, "workflow_dispatch", bot);
+
+function resolve(current, { schedule = [], dispatch = [], down = false }) {
+  const fetchImpl = async (url) => {
+    if (url.includes("/runs?") && down) return new Response("{}", { status: 502 });
+    const body = url.endsWith("/installation") ? { id: 1 }
+      : url.endsWith("/access_tokens") ? { token: "t" }
+        : { workflow_runs: url.includes("event=schedule") ? schedule : url.includes("event=workflow_dispatch") ? dispatch : [...schedule, ...dispatch] };
+    return Response.json(body);
+  };
+  const payload = { action: "completed", workflow_run: current, repository: { full_name: "acme/app", default_branch: "main" } };
+  return resolveWorkflowRunAlert(env, payload, fetchImpl, "en");
+}
+
+test("a timer run alerts and recovers like a scheduled run", async () => {
+  const schedule = [run(1, "success", "01", "schedule", person)];
+  const first = timer(2, "failure", "03");
+  const second = timer(3, "failure", "05");
+  assert.equal(await resolve(first, { schedule, dispatch: [first] }), null);
+  assert.match(await resolve(second, { schedule, dispatch: [second, first] }), /Guard/);
+  const cured = timer(4, "success", "07");
+  assert.match(await resolve(cured, { schedule, dispatch: [cured, second, first] }), /Guard/);
+});
+
+test("a good timer run between two failed scheduled runs prevents the alert", async () => {
+  const late = run(3, "failure", "06", "schedule", person);
+  const schedule = [late, run(1, "failure", "01", "schedule", person), run(0, "success", "00", "schedule", person)];
+  assert.equal(await resolve(late, { schedule, dispatch: [timer(2, "success", "04")] }), null);
+  assert.match(await resolve(late, { schedule }), /Guard/);
+});
+
+test("manual runs and diagnostics without a schedule stay quiet", async () => {
+  const schedule = [run(1, "failure", "01", "schedule", person)];
+  const manual = run(2, "failure", "03", "workflow_dispatch", person);
+  assert.equal(await resolve(manual, { schedule, dispatch: [manual] }), null);
+  const diagnostic = timer(2, "failure", "03");
+  assert.equal(await resolve(diagnostic, { dispatch: [diagnostic] }), null);
+});
+
+test("a failed timer run alerts when its history cannot be read", async () => {
+  assert.match(await resolve(timer(2, "failure", "03"), { down: true }), /Guard/);
+});
