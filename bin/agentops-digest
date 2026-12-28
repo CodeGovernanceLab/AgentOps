@@ -17,6 +17,7 @@ from pathlib import Path
 BIN_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BIN_DIR.parent))
 from gates.public_output import hidden_count, private_repositories, public_note, without_private  # noqa: E402
+from gates.autofix_pause import pause_message
 from gates.daily import deliver_cards, live_checks
 
 API = "https://api.github.com"
@@ -353,6 +354,25 @@ def gh_get_pages(token: str, path: str, key: str | None = None):
     return items
 
 
+def gh_get(token: str, path: str):
+    req = urllib.request.Request(f"{API}{path}", headers={
+        "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "agentops-digest/1.0"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def alert_autofix_pause(tokens, tg_token, tg_chat, locale, now):
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    try:
+        token = tokens[repo.split("/")[0].lower()]
+        text = pause_message(lambda path: gh_get(token, path), repo, now, zh=locale.startswith("zh"))
+    except (OSError, ValueError, KeyError):
+        print("warning: cannot check the autofix job", file=sys.stderr)
+        return
+    if text and not send_telegram_digest(tg_token, tg_chat, text):
+        print("warning: autofix pause alert failed", file=sys.stderr)
+
+
 def list_owner_open_prs(owner, token, repositories):
     repos = []
     try:
@@ -554,6 +574,7 @@ def main() -> int:
                 print("warning: daily RED digest Telegram delivery failed", file=sys.stderr)
         send_coordinator_digest(coordinator_items, tg_token, tg_chat, locale, now, fetch_comments, patch_comment)
         alert_disables(repositories, owner_tokens, coordinator_login, tg_token, tg_chat)
+        alert_autofix_pause(owner_tokens, tg_token, tg_chat, locale, now)
 
     print(body or "No actionable exceptions.")
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")

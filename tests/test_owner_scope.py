@@ -80,8 +80,68 @@ class OwnerScopeTests(unittest.TestCase):
         self.assertEqual(self.tier(changed("src/ui/Menu.java", 'label("Delete from list");')), "GREEN")
         self.assertEqual(self.tier(changed("tests/test_db.py", "DROP TABLE users")), "GREEN")
 
+    def workflow(self, old, new, name=".github/workflows/collect.yml", **kw):
+        base = ("on:\n  push:\n    branches: [main]\npermissions:\n  contents: read\njobs:\n  a:\n    if: github.ref == 'refs/heads/main'\n"
+                "    runs-on: ubuntu-latest\n    env:\n      KEY: ${{ secrets.KEY }}\n    steps:\n      - run: python3 collect.py\n")
+        self.assertIn(old, base)
+        head = base.replace(old, new)
+        kw = {"pol": {"auto_workflows": True}, "repo": "acme/app", **kw}
+        return classify_pr_tier(
+            repo=kw["repo"], pr={"changed_files": 1}, pol=kw["pol"], base_contents={name: base}, head_contents={name: head},
+            pr_files=[changed(name, *new.splitlines(), removed=old.splitlines())])["tier"]
+
+    def test_workflow_edit_without_new_access_is_routine_only_when_opted_in(self):
+        edit = "python3 collect.py", "python3 collect.py --all"
+        self.assertEqual(self.workflow(*edit), "YELLOW")
+        self.assertEqual(self.workflow(*edit, pol={}), "RED")
+        self.assertEqual(self.workflow(*edit, repo="acme/trading-app"), "RED")
+        self.assertEqual(self.workflow(*edit, name=".github/workflows/deploy.yml"), "RED")
+        for key in ("red_paths", "owner_paths", "_owner_approval_paths"):
+            self.assertEqual(self.workflow(*edit, pol={"auto_workflows": True, key: [".github/workflows/"]}), "RED")
+        self.assertEqual(self.workflow("  push:\n", "  schedule:\n    - cron: '5 1 * * *'\n  push:\n"), "YELLOW")
+
+    def test_workflow_that_gains_access_or_loses_a_condition_needs_the_owner(self):
+        step, job = "      - run: python3 collect.py\n", "    runs-on: ubuntu-latest\n"
+        for old, new in (
+            (step, step + "        env:\n          OTHER: ${{ secrets.OTHER }}\n"),
+            (step, step + "        env:\n          AGAIN: ${{ secrets.KEY }}\n"),
+            (step, step + "        env:\n          T: ${{ github.token }}\n"),
+            (step, step + "      - uses: actions/checkout@" + NEW + "\n"),
+            (step, step + "        continue-on-error: true\n"),
+            (job, "    runs-on: self-hosted\n"), (job, "    runs-on: home\n"), (job, job + "    environment: private\n"),
+            ("contents: read", "contents: write"), ("  contents: read\n", "  contents: read\n  id-token: write\n"),
+            ("permissions:\n  contents: read\n", ""), ("    if: github.ref == 'refs/heads/main'\n", ""),
+            ("    branches: [main]\n", ""), ("  push:\n", "  pull_request_target:\n  push:\n"),
+            ("  push:\n", "  issue_comment:\n  push:\n"), ("  push:\n", "  pull_request:\n  push:\n"),
+        ):
+            with self.subTest(new=new):
+                self.assertEqual(self.workflow(old, new), "RED")
+
+    def test_a_condition_that_spans_lines_is_compared_whole(self):
+        name = ".github/workflows/collect.yml"
+        base = ("on:\n  push:\n    branches:\n      - main\n    tags:\n    - v1\njobs:\n  a:\n    if: >-\n      github.actor == 'me' &&\n      github.ref == 'refs/heads/main'\n"
+                "    steps:\n      - if: always()\n        run: |\n          echo one\n")
+        for old, new, want in (("      - main\n", "      - main\n      - dev\n", "RED"), (" &&\n      github.ref == 'refs/heads/main'", "", "RED"),
+                               ("== 'me'", "!= 'me'", "RED"), ("echo one", "echo two", "YELLOW")):
+            with self.subTest(new=new):
+                self.assertIn(old, base)
+                tier = classify_pr_tier(
+                    repo="acme/app", pr={"changed_files": 1}, pol={"auto_workflows": True},
+                    base_contents={name: base}, head_contents={name: base.replace(old, new)},
+                    pr_files=[changed(name, *new.splitlines(), removed=old.splitlines())])["tier"]
+                self.assertEqual(tier, want)
+
+    def test_a_name_is_not_a_credential(self):
+        for name in ("img/secret/wall.png", "docs/token-guide.md", "tests/test_auth_flow.py"):
+            with self.subTest(name=name):
+                self.assertNotEqual(self.tier(changed(name, "secrets = 1"), pol={}), "RED")
+                self.assertEqual(self.tier(changed(name, "secrets = 1"), pol={"funds_path_repo": True}), "RED")
+        for name in ("tests/auth/server.pem", "tests/.env", "tests/credentials.json", "src/auth/login.py"):
+            with self.subTest(name=name):
+                self.assertEqual(self.tier(changed(name, "x"), pol={}), "RED")
+
     def test_opting_in_is_a_loosening(self):
-        for change in ({"auto_pins": True}, {"auto_code_paths": ["src"]}):
+        for change in ({"auto_pins": True}, {"auto_workflows": True}, {"auto_code_paths": ["src"]}):
             self.assertEqual(analyze_policy_json_change({}, change)[0], "loosen")
             self.assertEqual(analyze_policy_json_change(change, {})[0], "tighten")
 
