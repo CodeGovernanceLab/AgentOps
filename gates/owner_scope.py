@@ -153,6 +153,15 @@ def _guards(text: str) -> Counter:
     return found
 
 
+def _workflow_blocked(repo: str, pol: dict, path: str, base_text: str, head_text: str) -> bool:
+    if any(_matches_rule(path, rule) for key in ("red_paths", "owner_paths", "_owner_approval_paths")
+           for rule in _rules(pol, key)):
+        return True
+    if is_deploy_workflow_content(base_text) or is_deploy_workflow_content(head_text):
+        return True
+    return bool(privileged_workflow_reason(base_text) or privileged_workflow_reason(head_text))
+
+
 def routine_workflow(repo: str, pol: dict, file: dict, base_text, head_text) -> bool:
     """True when an edited unprivileged workflow can do no more than before and keeps every condition."""
     path = str(file.get("filename") or "")
@@ -161,10 +170,7 @@ def routine_workflow(repo: str, pol: dict, file: dict, base_text, head_text) -> 
         or not WORKFLOW_PATH_RE.match(path) or DEPLOY_WORKFLOW_PATH_RE.match(path)
         or file.get("status") != "modified" or file.get("previous_filename")
         or not isinstance(base_text, str) or not isinstance(head_text, str)
-        or any(_matches_rule(path, rule) for key in ("red_paths", "owner_paths", "_owner_approval_paths")
-               for rule in _rules(pol, key))
-        or is_deploy_workflow_content(base_text) or is_deploy_workflow_content(head_text)
-        or privileged_workflow_reason(base_text) or privileged_workflow_reason(head_text)
+        or _workflow_blocked(repo, pol, path, base_text, head_text)
     ):
         return False
     gained = _count(head_text, (*_GRANT_RES, SAFETY_BYPASS_RE)) - _count(base_text, (*_GRANT_RES, SAFETY_BYPASS_RE))

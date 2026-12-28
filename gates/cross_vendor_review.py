@@ -182,6 +182,17 @@ def _resp_header(resp, name: str) -> str:
     return ""
 
 
+def _parse_openai_compatible_response(resp, wire_model: str) -> tuple[str, str, str]:
+    hdr_model = _resp_header(resp, "x-gateway-model")
+    hdr_vendor = _resp_header(resp, "x-gateway-vendor")
+    data = json.loads(resp.read().decode("utf-8", "replace"))
+    text = str((((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or "").strip()
+    gw = data.get("gateway") if isinstance(data.get("gateway"), dict) else {}
+    reported = str(gw.get("model") or "").strip() or hdr_model or str(data.get("model") or wire_model).strip()
+    reported_vendor = str(gw.get("vendor") or "").strip() or hdr_vendor
+    return text, reported, reported_vendor
+
+
 def _call_model_http_with_meta(
     api_url: str,
     api_key: str,
@@ -275,15 +286,6 @@ def _call_model_http_with_meta(
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         if resp.status < 200 or resp.status >= 300:
             raise RuntimeError(f"HTTP {resp.status}")
-        hdr_model = _resp_header(resp, "x-gateway-model")
-        hdr_vendor = _resp_header(resp, "x-gateway-vendor")
-        data = json.loads(resp.read().decode("utf-8", "replace"))
-    text = str((((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or "").strip()
-    gw = data.get("gateway") if isinstance(data.get("gateway"), dict) else {}
-    gw_model = str(gw.get("model") or "").strip()
-    gw_vendor = str(gw.get("vendor") or "").strip()
-    reported = gw_model or hdr_model or str(data.get("model") or wire_model).strip()
-    reported_vendor = gw_vendor or hdr_vendor
-    return text, reported, reported_vendor
+        return _parse_openai_compatible_response(resp, wire_model)
 
 

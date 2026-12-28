@@ -402,6 +402,22 @@ def summary_markdown(report: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _extract_model_call(cfg: dict, audit_model_fn, calls: dict, sys_prompt: str, evidence: str, model_name: str) -> tuple[str, str, str]:
+    if audit_model_fn is not None:
+        raw = audit_model_fn(cfg, sys_prompt, evidence)
+        if not isinstance(raw, dict):
+            return str(raw or ""), model_name, ""
+        reported_model = model_name
+        if isinstance(raw.get("_reported_model"), str):
+            reported_model = raw["_reported_model"].strip() or model_name
+            raw = {k: v for k, v in raw.items() if k != "_reported_model"}
+        return json.dumps(raw), reported_model, ""
+    meta = calls[id(cfg)].result()
+    if len(meta) == 3:
+        return str(meta[0] or ""), str(meta[1] or model_name), str(meta[2] or "")
+    return str(meta[0] or ""), str(meta[1] or model_name), ""
+
+
 def audit_pr_item(
     item: dict,
     pr_files: list[dict],
@@ -473,26 +489,11 @@ def audit_pr_item(
         )
         if not vendor or vendor in reviews_by_vendor:
             continue
-        reported_model = model_name
-        reported_vendor = ""
         try:
-            if audit_model_fn is not None:
-                raw = audit_model_fn(cfg, sys_prompt, evidence)
-                if isinstance(raw, dict):
-                    if isinstance(raw.get("_reported_model"), str):
-                        reported_model = raw["_reported_model"].strip() or model_name
-                        raw = {k: v for k, v in raw.items() if k != "_reported_model"}
-                    raw = json.dumps(raw)
-            else:
-                meta = calls[id(cfg)].result()
-                if len(meta) == 3:
-                    raw, reported_model, reported_vendor = meta
-                else:
-                    raw, reported_model = meta
-            runtime_vendor = resolve_vendor(
-                model=reported_model,
-                explicit_vendor=reported_vendor,
-            ) or vendor
+            raw, reported_model, reported_vendor = _extract_model_call(
+                cfg, audit_model_fn, calls, sys_prompt, evidence, model_name
+            )
+            runtime_vendor = resolve_vendor(model=reported_model, explicit_vendor=reported_vendor) or vendor
             parsed = parse_review(str(raw or ""), evidence)
             if parsed is None:
                 reviews_by_vendor[runtime_vendor] = {

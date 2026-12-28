@@ -288,19 +288,8 @@ ignored in funds-path repositories. Turning one on is a loosening and needs the 
   commits is `YELLOW`, also in a deploy workflow or on an `owner_approval_paths` entry.
   `red_paths` and `owner_paths` still win. Where `risk-gate` needs the Owner for
   workflows, the repository also needs a PrGovernance release that accepts such pins.
-- `auto_code_paths: ["src"]`: path-based login/auth/token source code matches below these
-  paths are `YELLOW`. Keys, `.env` files, manifests, other configuration, deploy/infra
-  script paths (`DEPLOY_PATH_RE`), and diff-based IAM/secret/OIDC constructs
-  (`SECRETS_IAM_DIFF_RE`) always stay `RED`. Do not list paths that go live on merge
-  without an automatic rollback.
-- `auto_workflows: true`: an edited unprivileged read-only workflow is `YELLOW` when it
-  gains no secret, write permission, environment, trigger (including `push`, `schedule`,
-  `workflow_dispatch`, `release`, `merge_group`), runner or action, and keeps every `if`,
-  `needs`, `branches` and `permissions` line. Any workflow that already uses `secrets.*`,
-  write permissions, `id-token`, environments, `self-hosted`, privileged triggers, or lacks
-  top-level `permissions:` stays `RED` (pure trusted SHA pin bumps still qualify via
-  `auto_pins`). Deploy workflows, `red_paths`, `owner_paths` and `owner_approval_paths`
-  always stay `RED`.
+- `auto_code_paths: ["src"]`: path-based login/auth/token source matches below these paths are `YELLOW`; keys, `.env`, manifests, deploy/infra paths (`DEPLOY_PATH_RE`), and diff-based IAM/secret/OIDC constructs (`SECRETS_IAM_DIFF_RE`) stay `RED`. Never list paths deploying without rollback.
+- `auto_workflows: true`: edited unprivileged read-only workflows are `YELLOW` when gaining no secret, write permission, environment, trigger (`push`/`schedule`/`workflow_dispatch`/`release`/`merge_group`), runner, or action, and losing no guard. Workflows with existing privileges/secrets, deploy workflows, `red_paths`, `owner_paths`, and `owner_approval_paths` stay `RED` (trusted SHA pins use `auto_pins`).
 
 Outside funds-path repositories, a picture, document or test source file is not a
 credential because its name or text contains a word like `secret`.
