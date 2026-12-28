@@ -273,7 +273,7 @@ async function listRuns(env, { repo, run, defaultBranch }, filters, fetchImpl) {
 // GitHub starts scheduled runs hours late, so timers start them as a bot (gates/timers.py).
 // For the alert rules such a run is a scheduled run, and a person's manual run is not.
 const startedByBot = (run) => run?.event === "workflow_dispatch" && run.actor?.type === "Bot";
-const asScheduled = (run) => (startedByBot(run) ? { ...run, event: "schedule" } : run);
+export const asScheduled = (run) => (startedByBot(run) ? { ...run, event: "schedule" } : run);
 
 async function withTimerRunAsScheduled(env, p, fetchImpl) {
   if (!startedByBot(p?.workflow_run)) return p;
@@ -357,8 +357,8 @@ export function formatAutolandCheck(env, kind, failures, error) {
   const zh = resolveLocale(env.TELEGRAM_LOCALE || "zh") === "zh";
   const repo = (env.DISPATCH_REPO || "AgentOps").split("/").pop();
   const subject = zh
-    ? { Autoland: "自动合并", Health: "健康检查调度", Watchdog: "运行监控", Reconcile: "定时补查调度" }[kind]
-    : { Autoland: "Autoland", Health: "Health dispatch", Watchdog: "Watchdog", Reconcile: "Reconciliation" }[kind];
+    ? { Autoland: "自动合并", Health: "健康检查调度", Watchdog: "运行监控", Reconcile: "定时补查调度", RunWatch: "定时任务检查" }[kind]
+    : { Autoland: "Autoland", Health: "Health dispatch", Watchdog: "Watchdog", Reconcile: "Reconciliation", RunWatch: "Scheduled job check" }[kind];
   if (!failures) return zh ? `✅ ${subject}已恢复 · ${repo}` : `✅ ${subject} recovered · ${repo}`;
   const status = String(error).match(/: (\d{3})$/);
   const reason = status ? "GitHub HTTP " + status[1] : displayLine(error, 64);

@@ -10,6 +10,7 @@ GitHub (checks done, review receipt comment, label, ops issue) --webhook--> agen
 agentops-router Cron Trigger (every 30 minutes)
     --repository_dispatch "autoland-health"--------------> Autoland health check (every 30m at :07/:37)
     --Autoland watchdog check----------------------------> Telegram alert if stale or failing (hourly at :07)
+    --run watch (private overrides)----------------------> Telegram alert if a listed job did not start or finish (daily, 09:07)
     --repository_dispatch "autoland-reconcile"-----------> Autoland workflow --> reconcile pass for missed events (hourly at :07)
 ```
 
