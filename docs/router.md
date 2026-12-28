@@ -45,10 +45,14 @@ agentops-router Cron Trigger (every 30 minutes)
    secrets `CLOUDFLARE_API_TOKEN` (single-account Cloudflare Account API Token,
    `Workers Scripts: Edit`), `CLOUDFLARE_ACCOUNT_ID`,
    `ROUTER_WEBHOOK_SECRET` (random), `ROUTER_COORDINATOR_PRIVATE_KEY`, and
-   optionally `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
-5. **`builder` environment** (deployment branch `main` only): secrets
+   optionally `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and `TIMER_WORKFLOWS`
+   (comma/newline-separated `owner/repo:file.yml` or `file.yml` list for private
+   timer-managed workflows without `event=schedule` history).
+5. **`builder` environment** (deployment branch `main` only): secret
    `AUTOFIX_APP_PRIVATE_KEY` (private key of the dedicated `agentops-autofix`
-   GitHub App, **never** the Builder App key) and `OPENCODE_API_KEY`.
+   GitHub App, **never** the Builder App key). AI calls use the central AI gateway
+   via GitHub Actions OIDC (`AI_GATEWAY_URL`); no upstream vendor LLM API keys are
+   stored here.
 6. **Deploy**: a merge to `main` that touches `router/` deploys automatically; run the
    "Deploy webhook router" workflow by hand for the first deploy or a redeploy. The log
    shows the `workers.dev` URL.
@@ -57,7 +61,9 @@ agentops-router Cron Trigger (every 30 minutes)
    *Pull request*, *Pull request review*, *Status*, *Workflow job*, *Workflow run*.
 8. **Repository rules**: do not require conversation resolution (review gating
    uses head-bound receipts; AI review defaults to `advisory`).
-9. Remove Coordinator keys from development hosts.
+9. Remove Coordinator keys from development hosts (VPS hosts stay completely
+   credential-free on GitHub via `AgentOpsBroker`; the Owner's Mac keeps the
+   personal Owner `gh` login only).
 
 ## Behaviour
 
@@ -86,8 +92,7 @@ in Telegram without opening GitHub:
 1. **Repository variables**:
    - `AGENTOPS_TELEGRAM_LOCALE`: `en` (default) or `zh`
    - `AGENTOPS_TELEGRAM_OWNER_USER_ID`: numeric Telegram user ID of the owner
-   - Optional `AGENTOPS_BRIEF_API_URL` and `AGENTOPS_BRIEF_MODEL`:
-     legacy endpoint for the pre-audit brief when the gateway is unavailable
+   - `AI_GATEWAY_URL`: central AI gateway base URL (used via short-lived OIDC token for pre-audit briefs, autofix, and monthly audit)
 2. **`router-production` environment secrets**:
    - `TELEGRAM_WEBHOOK_SECRET`: random secret token sent by Telegram in
      `X-Telegram-Bot-Api-Secret-Token` and used to HMAC-sign inline button payloads

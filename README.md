@@ -8,12 +8,11 @@ over without copying credentials around.
 
 | Role | Does | Runs on | Holds |
 | --- | --- | --- | --- |
-| developer (`workstation`) | coding agents push branches and open pull requests | any development host | Broker device token (Builder App key stays in `AgentOpsBroker` only), model logins |
-| autofix (`builder` env) | hosted `Builder autofix` fixes `agent:needs-fix` PRs unattended | the `Builder autofix` workflow (GitHub Actions) | dedicated `agentops-autofix` App key (`AUTOFIX_APP_PRIVATE_KEY`, no Builder/Coordinator keys) |
-| executor | runs coding agents for a developer host and returns patches | any host | model logins only |
+| developer (`workstation`) | coding agents push branches and open pull requests | Owner's Mac or credential-free VPS | `AgentOpsBroker` Unix socket proxy or revocable device token (Builder App key stays in `AgentOpsBroker` only), model logins |
+| autofix (`builder` env) | hosted `Builder autofix` fixes `agent:needs-fix` PRs unattended | the `Builder autofix` workflow (GitHub Actions) | dedicated `agentops-autofix` App key (`AUTOFIX_APP_PRIVATE_KEY`, no Builder/Coordinator keys), central AI gateway OIDC token |
 | coordinator | evaluates and merges green Builder pull requests | the `Autoland` workflow (GitHub Actions) | Coordinator key in a main-only environment secret |
 | reviewer | advisory AI review comments (optional receipt-based bots) | GitHub reviewer App (e.g. Codex) | its own keys |
-| owner | approvals, settings, secrets, deploys | personal account | personal login |
+| owner | approvals, settings, secrets, deploys | personal account (full Owner `gh` login on the Owner's Mac) | personal login |
 
 Development flow: [docs/workflow.md](docs/workflow.md). Design: [docs/design.md](docs/design.md). Details and authority limits: [docs/roles.md](docs/roles.md). Unattended AI maintenance limits: [docs/ai-maintenance.md](docs/ai-maintenance.md).
 
@@ -22,8 +21,8 @@ Development flow: [docs/workflow.md](docs/workflow.md). Design: [docs/design.md]
 ```sh
 git clone https://github.com/CodeGovernanceLab/AgentOps
 cd AgentOps
-./bootstrap.sh workstation      # or executor
-# fill in ~/.config/agentops/config, place the Builder key, then:
+./bootstrap.sh workstation
+# fill in ~/.config/agentops/config and configure AgentOpsBroker (no Builder PEM on the host), then:
 ./bootstrap.sh workstation
 ```
 
@@ -36,7 +35,6 @@ Agent-specific setup: [docs/agents.md](docs/agents.md).
 agentops gh builder pr create -R <owner>/<repo> ...
 agentops doctor
 agentops-pr land <owner>/<repo> 12              # coordinator: merge once green
-agentops-executor run <task-id> [brief.md]       # developer host: run a task on the executor
 agentops tasks                                   # PRs waiting for a fix by an agent; `agentops tasks claim <repo> <n>`
 ```
 

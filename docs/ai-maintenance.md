@@ -18,7 +18,7 @@ AI maintains the system; it never makes trading decisions. Orders are computed o
 |---|---|---|
 | Run allowlisted read-only diagnostics; read logs | Any change under the funds-path deny-list (below) | Enable trading switches, enable features, deploy to live |
 | Fix docs, tests and non-funds code | Governance files, workflows, branch rules | Change limits, approvals, risk tier, capital |
-| Dependency patch/minor updates (existing Dependabot policy) | Deployment configuration and environment variables | Release or reset loss locks, bypass FUSE or the halt |
+| Dependency patch/minor updates (existing Dependabot policy) | Deployment configuration and environment variables | Release or reset loss locks, or bypass the halt |
 | Re-run failed workflows; re-enable allowlisted monitors (`ops enable`) | Disabling a monitor (`ops disable`, Owner notified) | Touch secrets, IAM, tokens or broker credentials |
 | Open issues and summaries | Strategy, research parameters, admission decisions | Merge its own funds-path changes |
 
@@ -27,14 +27,11 @@ Unattended agents (no coordinator session in the loop) must not get an automatic
 - IB: `src/interactive_brokers_platform/application/` (pilot, pre-submit guard, execution, rebalance), `entrypoints/`, `main.py`, order/settlement routes.
 - QPK: `src/quant_platform_kit/common/` (execution state, pilot reservations, cap port), `risk/`, `ibkr/`.
 - QRS: runtime control, halt, account facts receivers.
-- Frozen items: `v2_policy_v1.json`, `FuseControl/goldens/`, trading switches.
-Such PRs are labelled `needs-human` and carry a `[RED]` risk card. Enforcing this boundary uses a separate `agentops-autofix` GitHub App for `builder-autofix` (keeping the Builder App key exclusively in `AgentOpsBroker`) plus positive GitHub `/repos/{owner}/{repo}/activity` push-actor verification: a funds-path PR stays `GREEN` (merging via `agent-approved` after CI, with advisory AI review) **only** when the push actor of `head_sha` is the Builder App or Owner and no later commit was pushed by `agentops-autofix[bot]` or `qsl-ai-fixer[bot]`; missing or ambiguous activity data fails closed to `RED`.
+- Frozen items: `v2_policy_v1.json`, trading switches.
+Such PRs are labelled `needs-human` and carry a `[RED]` risk card. Enforcing this boundary uses a separate `agentops-autofix` GitHub App for `builder-autofix` (keeping the Builder App key exclusively in `AgentOpsBroker`) plus positive GitHub `/repos/{owner}/{repo}/activity` push-actor verification: a funds-path PR stays `GREEN` (merging via `agent-approved` after CI, with advisory AI review) **only** when the push actor of `head_sha` is the Builder App or Owner and no later commit was pushed by `agentops-autofix[bot]` (or legacy `qsl-ai-fixer[bot]`); missing or ambiguous activity data fails closed to `RED`.
 
 ## Budget and models
-Level 1 uses the cheap gateway models; the monthly cross-model audit is the only flagship-API use. Each agent run is bounded: one issue, one PR, a fixed token/time budget; no retries beyond one.
+Level 1 autofix uses the central AI gateway's `coding_agent` scenario; the monthly multi-model audit uses the gateway's flagship scenarios (`flagship_audit`, `flagship_second`). Each agent run is bounded: one issue, one PR, a fixed token/time budget; no retries beyond one.
 
-## Implementation steps (Batch 1, no trading-code change)
-1. Adopt this document (AgentOps docs; Owner approval because it is governance).
-2. Add the funds-path deny-list to the unattended autofix agent (`AgentOps` `builder-autofix`): matching PRs → `needs-human` + risk card.
-3. Wire detect → issue → allowlisted diagnostic → issue comment.
-4. Telegram card one-tap approve/reject (previously planned after Stage A; moved forward).
+## Implementation status
+Adopted and implemented: funds-path deny-list enforcement in `gates/notification_tier.py`, dedicated `agentops-autofix` App with positive push-activity proof, allowlisted diagnostics via `agentops-builder ops run`, and Telegram one-tap Owner approval/rejection cards.

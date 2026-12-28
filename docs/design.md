@@ -16,19 +16,19 @@ Status: accepted (owner, 2026-12-04). Implementation follows this document; late
 | Concern | Mature pattern | Adopted as |
 | --- | --- | --- |
 | Who fixes a failing PR | Copilot coding agent: the agent that owns the PR iterates on review comments and failing checks on the same branch | the author agent owns its PR until merge |
-| Endless patch loops | OpenHands stuck detector: stop on repetition and lack of progress, not on a fixed count | progress fingerprints; no round limit |
+| Endless patch loops | OpenHands stuck detector: stop on repetition, lack of progress, or bounded retries | progress fingerprints + `stuck.max_fix_rounds` (default 5) |
 | Per-repository merge rules | Prow/Tide, Mergify, Kodiak: declarative per-repo config, one bot enforces, blocking labels | `autoland` block in each repository's policy |
 
 ## Roles
 
 | Role | Runs on | Identity | Does |
 | --- | --- | --- | --- |
-| Developer | any development host (interactive agents) | Builder App | writes code, opens PRs, fixes its own PRs |
-| Executor | any host, no GitHub credentials | none | runs a task for a developer and returns a patch |
+| Developer | Owner's Mac or credential-free VPS (interactive agents via `AgentOpsBroker`) | Builder App | writes code, opens PRs, fixes its own PRs |
+| Autofix | `Builder autofix` workflow (GitHub Actions) | Autofix App (`agentops-autofix`) | unattended fixes for `agent:needs-fix` PRs outside funds-path deny-list |
 | Reviewer | GitHub reviewer App (e.g. Codex) | reviewer App | advisory PR review comments (optional receipt-based bots listed in `AGENTOPS_REVIEWER_LOGINS`) |
 | Coordinator | `Autoland` workflow + webhook router | Coordinator App | evaluates PRs, labels state, merges green PRs, escalates |
-| CI rerunner | `Autoland` workflow | CI App (`actions: write` only) | reruns failed jobs classified as infrastructure flakes |
-| Owner | personal account | personal login | major decisions only (see Escalation) |
+| CI rerunner | `Autoland` workflow | CI App (`actions: write` only) | reruns failed jobs classified as infrastructure flakes, starts due timers and allowlisted workflows |
+| Owner | personal account (full `gh` login on the Owner's Mac) | personal login | major decisions only (see Escalation) |
 
 ## Pull request lifecycle
 
@@ -38,7 +38,8 @@ Labels carry the state; the Coordinator sets them after every evaluation.
 opened ──> checks + review ──> green ──────────────────────────> merged
                │
                ├─ infra flake ──> CI rerun ──> (re-evaluate)
-               ├─ behind/conflict ──> agent:needs-fix (update branch)
+               ├─ behind base ──> Autoland updates branch (except unapproved funds-path) ──> (re-evaluate)
+               ├─ merge conflict ──> agent:needs-fix ──> author pushes ──> (re-evaluate)
                ├─ failing check / blocking finding ──> agent:needs-fix ──> author pushes ──> (re-evaluate)
                ├─ no progress (stuck) ──> needs-human
                └─ owner path / merge deploys / major ──> needs-human
@@ -250,7 +251,7 @@ unreadable policy, or unknown keys), Autoland **defaults to `RED`**.
 
 | Tier | Scope | Handling | Notification |
 | --- | --- | --- | --- |
-| **RED** | Money/trading (live switches, limits, approval files, frozen items `v2_policy_v1.json` / `FuseControl/goldens/`, risk tier, and any funds-path deny-list change from `docs/ai-maintenance.md` that lacks positive GitHub push-activity proof from the Builder App or Owner, or triggers any unattended signal), production deploys (`merge_deploys`, deploy workflows/infra), secrets/IAM, any change that loosens a safety or governance rule, changes to the Coordinator repository itself, or uncertain classification | Always the Owner (`owner-approved`); an independent AI pre-audit writes the plain-language brief while the decision stays human | Immediate single Owner Decision Card showing `[RED]` |
+| **RED** | Money/trading (live switches, limits, approval files, frozen items `v2_policy_v1.json`, risk tier, and any funds-path deny-list change from `docs/ai-maintenance.md` that lacks positive GitHub push-activity proof from the Builder App or Owner, or triggers any unattended signal), production deploys (`merge_deploys`, deploy workflows/infra), secrets/IAM, stored-data deletion (`DROP`/`TRUNCATE`/unconditioned `DELETE`), any change that loosens a safety or governance rule, changes to the Coordinator repository itself, or uncertain classification | Always the Owner (`owner-approved`); an independent AI pre-audit writes the plain-language brief while the decision stays human | Urgent RED: immediate Owner Decision Card with sound (2+ READY non-deploy PRs batch); non-urgent RED: silent card + daily digest reminder |
 | **YELLOW** | Governance changes that strictly tighten rules or only touch docs (without weakening mandatory rules), SHA-only pin bumps of trusted actions (`CodeGovernanceLab/PrGovernance`, `actions/*`, `github/*`, or default-branch configured `trusted_actions`), workflow version bumps, or adding an unprivileged read-only CI workflow | Merges like GREEN once the required checks and `risk-gate` pass. AI reviews are advice and never a condition (unless the repository sets `ai_review: required`) | No card; listed separately in the weekly merge report |
 | **GREEN** | Ordinary code, ordinary docs, verified patch/minor dependency updates, and Coordinator-supervised business PRs (including IB/QPK funds-path code with positive GitHub push-activity proof from the Builder App or Owner and no unattended signal, which merge via `agent-approved` after CI passes; AI review remains advisory by default) | Existing Autoland auto-merge once CI and policy checks pass | No card; listed in the weekly merge report (`bin/agentops-weekly-report`, `.github/workflows/weekly-report.yml`) |
 
@@ -287,14 +288,19 @@ ignored in funds-path repositories. Turning one on is a loosening and needs the 
   commits is `YELLOW`, also in a deploy workflow or on an `owner_approval_paths` entry.
   `red_paths` and `owner_paths` still win. Where `risk-gate` needs the Owner for
   workflows, the repository also needs a PrGovernance release that accepts such pins.
-- `auto_code_paths: ["src"]`: login and token source code below these paths is `YELLOW`.
-  Keys, `.env` files, manifests and other configuration stay `RED`. Do not list paths
-  that go live on merge without an automatic rollback.
-- `auto_workflows: true`: an edited workflow is `YELLOW` when it gains no secret, write
-  permission, environment, trigger, runner or action, and keeps every `if`, `needs`,
-  `branches` and `permissions` line. Deploy workflows, `red_paths`, `owner_paths` and
-  `owner_approval_paths` stay `RED`. A changed `run` step can use the secrets its job
-  already has, like the scripts that step calls.
+- `auto_code_paths: ["src"]`: path-based login/auth/token source code matches below these
+  paths are `YELLOW`. Keys, `.env` files, manifests, other configuration, deploy/infra
+  script paths (`DEPLOY_PATH_RE`), and diff-based IAM/secret/OIDC constructs
+  (`SECRETS_IAM_DIFF_RE`) always stay `RED`. Do not list paths that go live on merge
+  without an automatic rollback.
+- `auto_workflows: true`: an edited unprivileged read-only workflow is `YELLOW` when it
+  gains no secret, write permission, environment, trigger (including `push`, `schedule`,
+  `workflow_dispatch`, `release`, `merge_group`), runner or action, and keeps every `if`,
+  `needs`, `branches` and `permissions` line. Any workflow that already uses `secrets.*`,
+  write permissions, `id-token`, environments, `self-hosted`, privileged triggers, or lacks
+  top-level `permissions:` stays `RED` (pure trusted SHA pin bumps still qualify via
+  `auto_pins`). Deploy workflows, `red_paths`, `owner_paths` and `owner_approval_paths`
+  always stay `RED`.
 
 Outside funds-path repositories, a picture, document or test source file is not a
 credential because its name or text contains a word like `secret`.
@@ -353,9 +359,13 @@ on the card.
   (30 to 1440) or a UTC `cron` line, and optional `inputs`. The health check starts it
   with the CI identity, up to 30 minutes after the planned time, when its newest run on
   the default branch is older than that (`gates/timers.py`). Make sure that a manual run
-  with these inputs behaves like a scheduled one. The workflow's own `schedule` stays as a
-  fallback and starts a second run hours later; remove it where a second run does harm.
-  A failed timer run alerts like a scheduled one (`router/src/workflow_alerts.js`).
+  with these inputs behaves like a scheduled one. Manually disabled workflows
+  (`disabled_manually`) are skipped; workflows auto-disabled by GitHub inactivity
+  (`disabled_inactivity`) are reported as a timer problem so `autoland-health` alerts.
+  Where a second run from GitHub's own `schedule` does harm, remove that `schedule` and
+  register the workflow in `TIMER_MANAGED_WORKFLOW_ENTRIES` (`router/src/alert_registries.js`)
+  or the router's `TIMER_WORKFLOWS` variable so bot-dispatched failures still alert even
+  with zero `event=schedule` history (`router/src/workflow_alerts.js`).
 - When GitHub returns `mergeable_state=unknown`, Autoland retries with backoff
   `(5s, 10s, 15s)` (`DEFAULT_MERGEABLE_RETRY_DELAYS`, configurable via
   `AGENTOPS_MERGEABLE_RETRY_DELAYS`) before waiting so transient GitHub
@@ -365,11 +375,11 @@ on the card.
   Owner approved this head, and otherwise asks with a Decision Card
   (`gates/ci_wait.py`). It never merges on silence alone, because silence can also
   mean broken CI. A missing required check or a running check still waits.
-- Telegram fallbacks: when `AGENTOPS_BRIEF_*` is unset or fails, Owner Decision
-  Cards fall back cleanly to the PR author note; when interactive Telegram
-  secrets are unset, cards retain plain-text next-step instructions; when
-  `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` are unset or Telegram returns an
-  error, delivery fails open without blocking Autoland state updates.
+- Telegram fallbacks: when the central AI gateway (`AI_GATEWAY_URL` /
+  `AI_GATEWAY_TOKEN`) is unset or fails, Owner Decision Cards fall back cleanly to the PR
+  author note; when interactive Telegram secrets are unset, cards retain plain-text
+  next-step instructions; when `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` are unset or
+  Telegram returns an error, delivery fails open without blocking Autoland state updates.
 - `owner_approval_paths` in repository policies cover trust roots only; business
   and funds-path PRs outside those paths clear via `agent-approved` after CI
   passes (subject to the positive supervision proof above).

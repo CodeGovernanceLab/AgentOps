@@ -17,12 +17,12 @@ GitHub: CI checks + advisory AI review (e.g. Codex App)
 
 | Actor | Where | Does | Holds |
 | --- | --- | --- | --- |
-| Interactive agents (Claude Code, Codex, Antigravity, ...) | any development host | write code, push branches, open and update pull requests | Broker Unix socket proxy or revocable device token (Builder App key stays in `AgentOpsBroker` only), model logins |
-| Unattended autofix (`Builder autofix`) | GitHub Actions (`builder` environment) | claim and fix `agent:needs-fix` PRs unattended | dedicated `agentops-autofix` App key (`AUTOFIX_APP_PRIVATE_KEY`), `OPENCODE_API_KEY` |
-| Central AI gateway (`AiTaskService`) | shared Cloudflare Worker | route scenario-based workflow AI calls (`cheap_text`, `vision`, `quality_text`, `review`, `flagship_audit`) | vendor API keys in gateway production environment only; callers use GitHub Actions OIDC (`refs/heads/main`) |
+| Interactive agents (Claude Code, Codex, Antigravity, ...) | Owner's Mac or credential-free VPS | write code, push branches, open and update pull requests | `AgentOpsBroker` Unix socket proxy or revocable device token (Builder App key stays in `AgentOpsBroker` only; VPS hosts hold no GitHub credentials), model logins |
+| Unattended autofix (`Builder autofix`) | GitHub Actions (`builder` environment) | claim and fix `agent:needs-fix` PRs unattended | dedicated `agentops-autofix` App key (`AUTOFIX_APP_PRIVATE_KEY`), central AI gateway OIDC token (`AI_GATEWAY_URL`; no static LLM API keys) |
+| Central AI gateway (`AiTaskService`) | shared Cloudflare Worker | route scenario-based workflow AI calls (`cheap_text`, `vision`, `quality_text`, `review`, `coding_agent`, `flagship_audit`, `flagship_second`) | vendor API keys in gateway production environment only; callers use GitHub Actions OIDC (`refs/heads/main`) |
 | AI reviewers | GitHub reviewer App (e.g. Codex) | post advisory PR review comments (optional receipt-based bots if listed in `AGENTOPS_REVIEWER_LOGINS`) | their own App keys |
 | Coordinator | `Autoland` workflow + router Worker | merge green Builder pull requests through each repository's gate | Coordinator key in encrypted secrets only |
-| Owner | personal account | deploys, secrets, IAM, settings, authority grants, merges that deploy | personal login |
+| Owner | personal account (full `gh` login on the Owner's Mac) | deploys, secrets, IAM, settings, authority grants, merges that deploy | personal login |
 
 ## Rules for agents
 
@@ -75,7 +75,8 @@ GitHub: CI checks + advisory AI review (e.g. Codex App)
   2-hour scheduled poll as a safety fallback), and any development host can also
   run `bin/agentops-fix-worker` with `AGENTOPS_FIX_RUNNER` set to any local
   coding CLI. Before claiming anything it probes the gateway's `coding_agent`
-  scenario; while no vendor answers, the run ends without a claim, so an outage
+  scenario (failing closed when `AI_GATEWAY_URL` is configured without
+  `AI_GATEWAY_TOKEN`); while no vendor answers, the run ends without a claim, so an outage
   or an exhausted subscription never spends a PR's attempts and the loop resumes
   by itself. A used-up subscription is a quiet pause (autofix is optional and has
   no paid fallback); any other refusal turns the scheduled poll red. It claims one eligible PR via `agentops-claim`, checks out the
