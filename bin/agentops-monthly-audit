@@ -1,18 +1,11 @@
 #!/usr/bin/env python3
 """Monthly multi-model audit for AgentOps auto-approved (YELLOW and GREEN) merges.
 
-Why this job stays in AgentOps rather than extending QuantAIService's public
-monthly-orchestrator.yml:
-  1. Cross-org token isolation: QuantAIService's orchestrator uses GITHUB_TOKEN
-     and QSL_AI_FIXER_APP_PRIVATE_KEY scoped to three public QuantStrategyLab
-     repositories, whereas AgentOps governs all AGENTOPS_OWNERS orgs (including
-     private repositories) via COORDINATOR_PRIVATE_KEY.
-  2. Public/private boundary: QuantAIService publishes evidence excerpts and
-     summaries into a public GitHub issue in QuantStrategyLab/QuantAIService;
-     private-repo PR diffs from other organizations must not cross that boundary.
+Runs inside AgentOps `coordinator` environment so all AGENTOPS_OWNERS (including
+private repositories) can be audited via COORDINATOR_PRIVATE_KEY without leaking
+private-repo diffs into any public issue.
 
-Instead of inventing a second incompatible audit pipeline, this script reuses
-QuantAIService's exact monthly audit contract:
+Audit contract:
   - Arbitration policy: `union_of_blockers_no_majority_override`
   - Roster format: `monthly-audit-models.json` (`standard` / `complex` tiers +
     `rate_caps`, switching to `complex` at 50,000 UTF-8 bytes)
@@ -68,8 +61,7 @@ TELEGRAM_API = "https://api.telegram.org"
 STATE_MARK = "<!-- agentops-state "
 ALERT_TITLE = "[Alert] Monthly multi-model audit flagged potential RED merges"
 
-# Exact contract mirrored from QuantAIService/scripts/monthly_api_audit.py and
-# QuantAIService/scripts/monthly_audit_consensus.py.
+# Monthly audit arbitration and structured review contract.
 ARBITRATION_POLICY = "union_of_blockers_no_majority_override"
 COMPLEX_EVIDENCE_BYTES = 50_000
 SEVERITIES = ["minor", "major", "blocker"]
@@ -102,7 +94,16 @@ REVIEW_SCHEMA = {
     },
 }
 
-# Exact schema mirrored from QuantAIService/config/monthly-audit-models.json.
+GATEWAY_RESPONSE_FORMAT = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "monthly_audit_review",
+        "strict": True,
+        "schema": REVIEW_SCHEMA,
+    },
+}
+
+# Default fallback roster (`standard` / `complex` tiers + rate caps).
 DEFAULT_MONTHLY_AUDIT_ROSTER = {
     "standard": {
         "openai": ["gpt-6-luna", "gpt-5.6-luna", "gpt-5.4-mini", "gpt-5.4-mini-2026-03-17"],
@@ -122,7 +123,7 @@ DEFAULT_MONTHLY_AUDIT_ROSTER = {
 
 
 def evidence_tier(evidence: str) -> str:
-    """Match QuantAIService monthly_api_audit.evidence_tier (>=50,000 UTF-8 bytes -> complex)."""
+    """Select evidence tier (>=50,000 UTF-8 bytes -> complex, else standard)."""
     return "complex" if len(str(evidence or "").encode("utf-8")) >= COMPLEX_EVIDENCE_BYTES else "standard"
 
 
@@ -215,9 +216,9 @@ def resolve_audit_endpoints(
     tier: str = "standard",
     roster: dict | None = None,
 ) -> list[dict]:
-    """Resolve distinct-vendor audit endpoints from QuantAIService roster + existing AgentOps AI config.
+    """Resolve distinct-vendor audit endpoints from the central AI gateway and configured rosters.
 
-    Never relies on removed AGENTOPS_YELLOW_REVIEWER_* or custom secret blobs.
+    Never routes private code audits through legacy brief/DeepSeek endpoints.
     Derives vendor at runtime from each resolved model id so rotation cannot silently
     collapse two entries onto the same vendor.
     """
@@ -258,7 +259,7 @@ def resolve_audit_endpoints(
     for slot, url, token, scenario, vendor in gateway_flagships(env):
         _add(slot, url, token, scenario, explicit_vendor=vendor)
 
-    # 1. QuantAIService monthly-audit-models.json roster providers (when keys exist in env)
+    # 1. Direct roster providers (when keys exist in env)
     for prov, key_names, url_fn in (
         ("openai", ("OPENAI_API_KEY",), lambda _m: "https://api.openai.com/v1/chat/completions"),
         ("anthropic", ("ANTHROPIC_API_KEY",), lambda _m: ANTHROPIC_MESSAGES_URL),
@@ -288,21 +289,11 @@ def resolve_audit_endpoints(
             if m:
                 _add(role_slot, oc_url, oc_key, m)
 
-    # 3. Existing coordinator AGENTOPS_BRIEF_* read-only endpoint
-    brief_url = str(env.get("AGENTOPS_BRIEF_API_URL") or "").strip()
-    brief_key = str(env.get("AGENTOPS_BRIEF_API_KEY") or "").strip()
-    brief_model = str(env.get("AGENTOPS_BRIEF_MODEL") or ("deepseek-flash" if brief_url else "")).strip()
-    if brief_url and brief_key and brief_model:
-        _add("agentops_brief", brief_url, brief_key, brief_model, allow_host_fallback=True)
-
     return endpoints
 
 
 def parse_review(output: str, evidence: str) -> dict | None:
-    """Validate structured review JSON and verify verbatim evidence quotes.
-
-    Exact contract from QuantAIService/scripts/monthly_audit_consensus.py.
-    """
+    """Validate structured review JSON and verify verbatim evidence quotes."""
     text = str(output or "").strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.I)
@@ -341,10 +332,7 @@ def _matches(left: str, right: str) -> bool:
 
 
 def merge_reviews(reviews: dict[str, dict]) -> dict:
-    """Group quote-verified findings across vendors under union_of_blockers_no_majority_override.
-
-    Exact contract from QuantAIService/scripts/monthly_audit_consensus.py.
-    """
+    """Group quote-verified findings across vendors under union_of_blockers_no_majority_override."""
     groups: list[list[tuple[str, dict]]] = []
     unverified = 0
     for provider, review in reviews.items():
@@ -388,7 +376,7 @@ def _cell(value: str) -> str:
 
 
 def summary_markdown(report: dict) -> str:
-    """Render concise Markdown summary without raw model prose (matches QuantAIService)."""
+    """Render concise Markdown summary without raw model prose."""
     lines = [
         f"Audit mode: {report['audit_mode']} (policy: `{ARBITRATION_POLICY}`)",
         "",
@@ -412,6 +400,22 @@ def summary_markdown(report: dict) -> str:
             )
     lines.extend(["", f"Unverified quotes: {report['unverified_count']}"])
     return "\n".join(lines) + "\n"
+
+
+def _extract_model_call(cfg: dict, audit_model_fn, calls: dict, sys_prompt: str, evidence: str, model_name: str) -> tuple[str, str, str]:
+    if audit_model_fn is not None:
+        raw = audit_model_fn(cfg, sys_prompt, evidence)
+        if not isinstance(raw, dict):
+            return str(raw or ""), model_name, ""
+        reported_model = model_name
+        if isinstance(raw.get("_reported_model"), str):
+            reported_model = raw["_reported_model"].strip() or model_name
+            raw = {k: v for k, v in raw.items() if k != "_reported_model"}
+        return json.dumps(raw), reported_model, ""
+    meta = calls[id(cfg)].result()
+    if len(meta) == 3:
+        return str(meta[0] or ""), str(meta[1] or model_name), str(meta[2] or "")
+    return str(meta[0] or ""), str(meta[1] or model_name), ""
 
 
 def audit_pr_item(
@@ -473,6 +477,7 @@ def audit_pr_item(
     calls = {} if audit_model_fn is not None else call_in_parallel(models, lambda cfg: _call_model_http_with_meta(
         cfg["api_url"], cfg["api_key"], cfg["model"], sys_prompt, evidence,
         timeout=90.0, max_tokens=1200,  # a flagship model thinks before it answers
+        response_format=GATEWAY_RESPONSE_FORMAT if str(cfg.get("slot") or "").startswith("gateway.") else None,
     ))
     reviews_by_vendor: dict[str, dict] = {}
     for cfg in models:
@@ -484,18 +489,11 @@ def audit_pr_item(
         )
         if not vendor or vendor in reviews_by_vendor:
             continue
-        reported_model = model_name
         try:
-            if audit_model_fn is not None:
-                raw = audit_model_fn(cfg, sys_prompt, evidence)
-                if isinstance(raw, dict):
-                    if isinstance(raw.get("_reported_model"), str):
-                        reported_model = raw["_reported_model"].strip() or model_name
-                        raw = {k: v for k, v in raw.items() if k != "_reported_model"}
-                    raw = json.dumps(raw)
-            else:
-                raw, reported_model = calls[id(cfg)].result()
-            runtime_vendor = vendor_from_model_id(reported_model) or vendor
+            raw, reported_model, reported_vendor = _extract_model_call(
+                cfg, audit_model_fn, calls, sys_prompt, evidence, model_name
+            )
+            runtime_vendor = resolve_vendor(model=reported_model, explicit_vendor=reported_vendor) or vendor
             parsed = parse_review(str(raw or ""), evidence)
             if parsed is None:
                 reviews_by_vendor[runtime_vendor] = {
@@ -560,7 +558,7 @@ def format_audit_report(
     distinct_vendors = sorted({m["vendor"] for m in models if m.get("vendor")})
     lines = [
         f"### AgentOps Monthly Multi-Model Audit ({days}d)",
-        f"- Arbitration policy: `{ARBITRATION_POLICY}` (shared with QuantAIService monthly audit)",
+        f"- Arbitration policy: `{ARBITRATION_POLICY}`",
         f"- Auto-approved merges looked up (random subset per owner): **{total_auto_approved}**",
         f"- Sampled & audited: **{len(results)}**",
         f"- Audit model vendors: **{', '.join(distinct_vendors) or 'rule-only (configure >=2 distinct vendors)'}**",

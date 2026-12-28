@@ -129,9 +129,10 @@ class MonthlyAuditTests(unittest.TestCase):
         clean = json.dumps({"summary": "ok", "findings": []})
 
         def answer(url, key, model, *args, **kwargs):
+            self.assertEqual(kwargs.get("response_format"), monthly.GATEWAY_RESPONSE_FORMAT)
             if model == "flagship_second" and second_down:
                 raise TimeoutError
-            return clean, model  # the gateway reports the scenario name
+            return clean, model, ""  # the gateway reports the scenario name
 
         for second_down, mode, errors in ((False, "dual_ai", 0), (True, "single_ai", 1)):
             with mock.patch.object(monthly, "_call_model_http_with_meta", side_effect=answer):
@@ -139,7 +140,55 @@ class MonthlyAuditTests(unittest.TestCase):
             self.assertEqual(result["consensus_report"]["audit_mode"], mode)
             self.assertEqual(len(result["audit_errors"]), errors)
 
-    def test_multi_model_audit_reuses_quant_contract_and_respects_private_boundary(self):
+    def test_gateway_http_call_passes_schema_and_reads_gateway_metadata(self):
+        import io
+        from gates.cross_vendor_review import _call_model_http_with_meta
+
+        seen_bodies = []
+
+        class FakeResp(io.BytesIO):
+            def __init__(self, payload: bytes, headers: dict):
+                super().__init__(payload)
+                self.status = 200
+                self.headers = headers
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        def fake_urlopen(req, timeout=0):
+            seen_bodies.append(json.loads(req.data.decode("utf-8")))
+            if len(seen_bodies) == 1:
+                body = json.dumps({
+                    "model": "flagship_audit",
+                    "gateway": {"model": "gpt-5.4", "vendor": "openai"},
+                    "choices": [{"message": {"content": '{"summary":"ok","findings":[]}'}}],
+                }).encode("utf-8")
+                return FakeResp(body, {})
+            body = json.dumps({
+                "model": "flagship_second",
+                "choices": [{"message": {"content": '{"summary":"ok","findings":[]}'}}],
+            }).encode("utf-8")
+            return FakeResp(body, {"X-Gateway-Model": "claude-opus-4-6", "X-Gateway-Vendor": "anthropic"})
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            text1, model1, vendor1 = _call_model_http_with_meta(
+                "https://gw.example.test/v1/chat/completions", "tok", "flagship_audit",
+                "sys", "user", response_format=monthly.GATEWAY_RESPONSE_FORMAT,
+            )
+            text2, model2, vendor2 = _call_model_http_with_meta(
+                "https://gw.example.test/v1/chat/completions", "tok", "flagship_second",
+                "sys", "user", response_format=monthly.GATEWAY_RESPONSE_FORMAT,
+            )
+        self.assertEqual((model1, vendor1), ("gpt-5.4", "openai"))
+        self.assertEqual((model2, vendor2), ("claude-opus-4-6", "anthropic"))
+        self.assertIn("summary", text1)
+        self.assertIn("summary", text2)
+        self.assertEqual(seen_bodies[0]["response_format"], monthly.GATEWAY_RESPONSE_FORMAT)
+
+    def test_multi_model_audit_respects_private_boundary_and_ignores_legacy_brief_fallback(self):
         self.assertEqual(monthly.ARBITRATION_POLICY, "union_of_blockers_no_majority_override")
         models = monthly.resolve_audit_endpoints({
             "OPENAI_API_KEY": "k-openai",
@@ -151,7 +200,7 @@ class MonthlyAuditTests(unittest.TestCase):
             "AGENTOPS_BRIEF_MODEL": "deepseek-flash",
             "AGENTOPS_BRIEF_API_KEY": "k-brief",
         })
-        self.assertEqual([m["vendor"] for m in models], ["openai", "anthropic", "google", "deepseek"])
+        self.assertEqual([m["vendor"] for m in models], ["openai", "anthropic", "google"])
 
         clean_item = {"repo": "acme/app", "number": 21, "title": "Fix typo", "tier": "GREEN", "auto_approved": True, "private": False, "url": "https://github.com/acme/app/pull/21"}
         sneaky_item = {"repo": "acme/secret-repo", "number": 22, "title": "Minor tweak", "tier": "YELLOW", "auto_approved": True, "private": True, "url": "https://github.com/acme/secret-repo/pull/22"}

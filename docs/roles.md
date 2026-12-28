@@ -49,7 +49,7 @@ Rules come from each repository's policy; see [design.md](design.md) and
 - Secrets, IAM, environments, organization settings, branch rules, and trust-root
   `owner_approval_paths`.
 - Money and trading controls: live switches, limits, approval/frozen files
-  (`v2_policy_v1.json`, `FuseControl/goldens/`), risk tier, and any funds-path
+  (`v2_policy_v1.json`), risk tier, and any funds-path
   deny-list change that lacks positive GitHub push-activity proof from the
   Builder App or Owner (ordinary supervised business/funds-path PRs outside
   trust-root `owner_approval_paths` merge via `agent-approved` after CI passes).
@@ -68,8 +68,9 @@ why, and continue with the rest of the work.
 - Agents' private memory is a cache, not the source of truth: durable rules
   belong in this repository or in the organization `.github` repositories.
 
-## Credential-free hosts and central AI gateway
+## Host credential boundaries and central AI gateway
 
-- Development workstations hold no personal GitHub credentials and no Builder App private key; agents connect through `AgentOpsBroker` (local Unix socket proxy or revocable device token) to request short-lived, single-repository tokens.
+- **Owner's Mac**: keeps the full personal Owner `gh` login for Owner operations, while Builder App private keys stay exclusively in `AgentOpsBroker` (never on development hosts).
+- **VPS / remote development hosts**: stay completely credential-free on GitHub (no personal `gh` login, no Builder App private key); agents connect through the `AgentOpsBroker` local Unix socket proxy to request short-lived, single-repository tokens.
 - Downstream workflow AI calls route through the central AI gateway (`CodeGovernanceLab/AiTaskService`, OIDC `refs/heads/main`) by scenario rather than storing vendor API keys in individual repositories.
-- Legacy remote executor tooling (`dsh` / `agentops-executor`) is retired.
+- Legacy remote executor tooling (`dsh` / `agentops-executor`) and direct-PEM host setups are retired.

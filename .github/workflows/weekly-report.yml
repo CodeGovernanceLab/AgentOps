@@ -1,7 +1,7 @@
 name: Weekly merge report
 
-# Lists GREEN ordinary/dependency merges and YELLOW dual-vendor auto-approved merges
-# from the past 7 days without sending per-PR Owner decision cards.
+# Lists GREEN and YELLOW auto-approved merges from the past 7 days
+# without sending per-PR Owner decision cards.
 on:
   schedule:
     - cron: "0 1 * * 1"

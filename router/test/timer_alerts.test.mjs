@@ -13,7 +13,7 @@ const run = (id, conclusion, hour, event, actor) => ({
 });
 const timer = (id, conclusion, hour) => run(id, conclusion, hour, "workflow_dispatch", bot);
 
-function resolve(current, { schedule = [], dispatch = [], down = false }) {
+function resolve(current, { schedule = [], dispatch = [], down = false, repo = "acme/app", envOverrides = {} }) {
   const fetchImpl = async (url) => {
     if (url.includes("/runs?") && down) return new Response("{}", { status: 502 });
     const body = url.endsWith("/installation") ? { id: 1 }
@@ -21,8 +21,8 @@ function resolve(current, { schedule = [], dispatch = [], down = false }) {
         : { workflow_runs: url.includes("event=schedule") ? schedule : url.includes("event=workflow_dispatch") ? dispatch : [...schedule, ...dispatch] };
     return Response.json(body);
   };
-  const payload = { action: "completed", workflow_run: current, repository: { full_name: "acme/app", default_branch: "main" } };
-  return resolveWorkflowRunAlert(env, payload, fetchImpl, "en");
+  const payload = { action: "completed", workflow_run: current, repository: { full_name: repo, default_branch: "main" } };
+  return resolveWorkflowRunAlert({ ...env, ...envOverrides }, payload, fetchImpl, "en");
 }
 
 test("a timer run alerts and recovers like a scheduled run", async () => {
@@ -52,4 +52,29 @@ test("manual runs and diagnostics without a schedule stay quiet", async () => {
 
 test("a failed timer run alerts when its history cannot be read", async () => {
   assert.match(await resolve(timer(2, "failure", "03"), { down: true }), /Guard/);
+});
+
+test("explicitly registered timer-managed workflows alert even with zero schedule history", async () => {
+  const autofixFail = {
+    ...timer(10, "failure", "03"),
+    name: "Builder Autofix",
+    path: ".github/workflows/builder-autofix.yml",
+  };
+  const alert = await resolve(autofixFail, {
+    repo: "CodeGovernanceLab/AgentOps",
+    envOverrides: { ALLOWED_OWNERS: "CodeGovernanceLab" },
+    schedule: [],
+    dispatch: [autofixFail],
+  });
+  assert.match(alert, /Builder Autofix/);
+
+  // Private timer-managed workflows configured via TIMER_WORKFLOWS also alert without schedule history.
+  const first = timer(20, "failure", "03");
+  const second = timer(21, "failure", "05");
+  const prevOk = timer(19, "success", "01");
+  const timerEnv = { TIMER_WORKFLOWS: "acme/app:guard.yml" };
+  assert.equal(await resolve(first, { schedule: [], dispatch: [first, prevOk], envOverrides: timerEnv }), null);
+  assert.match(await resolve(second, { schedule: [], dispatch: [second, first, prevOk], envOverrides: timerEnv }), /Guard/);
+  const cured = timer(22, "success", "07");
+  assert.match(await resolve(cured, { schedule: [], dispatch: [cured, second, first, prevOk], envOverrides: timerEnv }), /Guard/);
 });

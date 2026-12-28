@@ -90,6 +90,23 @@ export const IMMEDIATE_SCHEDULE_WORKFLOW_ENTRIES = Object.freeze([
 
 export const IMMEDIATE_SCHEDULE_WORKFLOWS = buildRegistryMap(IMMEDIATE_SCHEDULE_WORKFLOW_ENTRIES);
 
+// Explicit timer-managed workflows (started via workflow_dispatch by a bot, may have no `schedule` history).
+// Private repositories managed by timers can also be configured via the router `TIMER_WORKFLOWS` env var.
+export const TIMER_MANAGED_WORKFLOW_ENTRIES = Object.freeze([
+  {
+    repo: "CodeGovernanceLab/AgentOps",
+    file: "builder-autofix.yml",
+    reason: "autofix worker may be started by timers without schedule run history",
+  },
+  {
+    repo: "PigbibiGovOps/12345HotlineBots",
+    file: "guangdong-event.yml",
+    reason: "timer-managed recruitment event workflow",
+  },
+]);
+
+export const TIMER_MANAGED_WORKFLOWS = buildRegistryMap(TIMER_MANAGED_WORKFLOW_ENTRIES);
+
 // Standard governance, CI, and security scan filenames ignored across all repositories.
 export const GLOBAL_IGNORED_WORKFLOW_FILES = new Map([
   ["risk-gate.yml", "PR governance risk gate"],
@@ -115,10 +132,6 @@ export const IGNORED_WORKFLOW_ENTRIES = Object.freeze([
   { repo: "CodeGovernanceLab/AgentOpsRecords", file: "broker-policy-ci.yml", reason: "broker policy CI check" },
   { repo: "CodeGovernanceLab/PrGovernance", file: "weekly-org-audit.yml", reason: "weekly org drift audit" },
 
-  // Pigbibi / PigbibiGovOps non-production maintenance/nudge workflows
-  { repo: "Pigbibi/TelecomMonthlyClaim", file: "codex-nudge.yml", reason: "PR review nudge automation" },
-  { repo: "PigbibiGovOps/PersonalAIService", file: "refresh-api-models.yml", reason: "model roster refresh" },
-
   // QuantStrategyLab docs, research, observation, audit, CI, and manual diagnostic workflows
   { repo: "QuantStrategyLab/.github", file: "cross-repo-links.yml", reason: "cross-repo docs link check" },
   { repo: "QuantStrategyLab/FirstradePlatform", file: "fee-schedule-check.yml", reason: "periodic fee schedule audit" },
@@ -128,10 +141,6 @@ export const IGNORED_WORKFLOW_ENTRIES = Object.freeze([
   { repo: "QuantStrategyLab/InteractiveBrokersPlatform", file: "inspect-historical-execution.yml", reason: "workflow_dispatch historical diagnostic" },
   { repo: "QuantStrategyLab/InteractiveBrokersPlatform", file: "probe-live-permission.yml", reason: "workflow_dispatch permission probe" },
   { repo: "QuantStrategyLab/InteractiveBrokersPlatform", file: "secret-inventory.yml", reason: "secret metadata audit" },
-  { repo: "QuantStrategyLab/QuantAIService", file: "ai-fixer.yml", reason: "weekly background AI fixer" },
-  { repo: "QuantStrategyLab/QuantAIService", file: "monthly-orchestrator.yml", reason: "monthly audit evidence report" },
-  { repo: "QuantStrategyLab/QuantAIService", file: "q04-shadow.yml", reason: "Q04 read-only shadow observation" },
-  { repo: "QuantStrategyLab/QuantAIService", file: "refresh-api-models.yml", reason: "model roster refresh" },
   { repo: "QuantStrategyLab/QuantAdvisorResearch", file: "cross_repo_smoke.yml", reason: "advisory research smoke CI" },
   { repo: "QuantStrategyLab/QuantAdvisorResearch", file: "monthly_advisory_review.yml", reason: "monthly research advisory report" },
   { repo: "QuantStrategyLab/QuantAdvisorResearch", file: "weekly_advisory_review.yml", reason: "weekly research advisory report" },
@@ -190,6 +199,11 @@ export function lookupTradingPathWorkflow(repo = "", workflowPath = "") {
 export function lookupImmediateScheduleWorkflow(repo = "", workflowPath = "") {
   const key = workflowRegistryKey(repo, workflowPath);
   return key ? IMMEDIATE_SCHEDULE_WORKFLOWS.get(key) || null : null;
+}
+
+export function lookupTimerManagedWorkflow(repo = "", workflowPath = "") {
+  const key = workflowRegistryKey(repo, workflowPath);
+  return key ? TIMER_MANAGED_WORKFLOWS.get(key) || null : null;
 }
 
 export function lookupIgnoredWorkflow(repo = "", workflowPath = "") {

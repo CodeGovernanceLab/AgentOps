@@ -29,7 +29,7 @@ class PolicyChangeTests(unittest.TestCase):
     def test_ranked_rules(self):
         for key, values in (
             ("mode", ("local", "report-only", "enforce")),
-            ("ai_review", ("advisory", "required")),
+            ("ai_review", ("advisory", "block-severe", "required")),
             ("dependabot_major", ("review", "owner")),
             ("merge_deploys_urgency", ("daily_digest", "immediate")),
             ("blocking_severity", ("P0", "P1", "P2", "P3")),

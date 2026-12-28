@@ -62,6 +62,11 @@ class TimerTests(unittest.TestCase):
             self.assertEqual(self.run_one(github), (0, []))
             self.assertEqual(github.started, [])
 
+    def test_disabled_inactivity_is_reported_as_a_problem(self):
+        github = FakeGitHub(400, state="disabled_inactivity")
+        self.assertEqual(self.run_one(github), (0, ["timer 1: workflow disabled_inactivity"]))
+        self.assertEqual(github.started, [])
+
     def test_invalid_entries_never_reach_github(self):
         bad = [overrides(t) for t in ({}, {"every_minutes": 5}, {"every_minutes": True}, {"every_minutes": "120"},
                                       {"every_minutes": 120, "ref": "x"}, {"every_minutes": 120, "inputs": {"a": True}},

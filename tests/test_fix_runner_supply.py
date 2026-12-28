@@ -60,6 +60,14 @@ class FixRunnerSupplyTests(unittest.TestCase):
         self.assertEqual(supply.gateway_unavailable_reason(env, opener=lambda req, timeout: io.BytesIO(b"{}")), "")
         # Direct-vendor and local runners configure no gateway and are not probed.
         self.assertEqual(supply.gateway_unavailable_reason({}, opener=down), "")
+        # Gateway URL configured without token fails closed so no PR is claimed without credentials.
+        self.assertEqual(
+            supply.gateway_unavailable_reason({"AI_GATEWAY_URL": "https://gw.example/"}, opener=down),
+            "missing AI_GATEWAY_TOKEN",
+        )
+        msg, needs_attention = supply.paused_notice({"AI_GATEWAY_URL": "https://gw.example/", "AI_GATEWAY_TOKEN": ""})
+        self.assertIn("missing AI_GATEWAY_TOKEN", msg)
+        self.assertTrue(needs_attention)
         with mock.patch.object(supply, "gateway_unavailable_reason", return_value="HTTP 502"):
             with mock.patch.object(fw.al, "load_config", return_value={"AGENTOPS_AGENT": "codex@host"}):
                 with mock.patch.object(fw.FixWorker, "run_once", side_effect=AssertionError("must not claim")):

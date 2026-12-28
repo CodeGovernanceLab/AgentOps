@@ -8,9 +8,9 @@ Three Autoland settings, all off by default and ignored in repositories on the f
 - `auto_code_paths`: source files below these paths may contain login or token code
   without needing the Owner. List only paths that do not go live when they merge.
   Keys, `.env` files, manifests and other configuration are not source files.
-- `auto_workflows`: an edited workflow is routine when it gains no secret, permission,
-  environment, trigger, runner or action, and loses no condition. Deploy workflows,
-  `red_paths` and `owner_paths` still need the Owner.
+- `auto_workflows`: an edited unprivileged read-only workflow is routine when it gains
+  no secret, permission, environment, trigger, runner or action, and loses no condition.
+  Privileged workflows, deploy workflows, `red_paths` and `owner_paths` still need the Owner.
 
 Outside the funds path, a picture, document or test is not a credential because of its name.
 
@@ -27,7 +27,7 @@ from gates.policy_layers import merge_layers
 from gates.tier_patterns import (
     _PRIVILEGED_WORKFLOW_RES, _USES_RE, DEPLOY_WORKFLOW_PATH_RE, DOC_EXT_RE, SAFE_BINARY_EXTS,
     SAFETY_BYPASS_RE, SECRETS_IAM_DIFF_RE, SECRETS_IAM_PATH_RE, TEST_PATH_RE, WORKFLOW_PATH_RE, _matches_rule,
-    _norm_path, is_deploy_workflow_content, is_funds_path_repo, is_trusted_action,
+    _norm_path, is_deploy_workflow_content, is_funds_path_repo, is_trusted_action, privileged_workflow_reason,
 )
 
 # Settings the re-audit needs: the opt-ins, the protected paths, and what marks a funds-path repository.
@@ -106,20 +106,25 @@ def plain_names(repo: str, pol: dict, paths: list[str]) -> bool:
                or TEST_PATH_RE.search(p) and SOURCE_EXT_RE.search(p) for p in paths)
 
 
-def credential_change(repo: str, pol: dict, paths: list[str], changed: list[str]) -> str:
-    """What makes this file a credential or access change, or "" when nothing does."""
+def credential_change(repo: str, pol: dict, paths: list[str], changed: list[str]) -> tuple[str, bool]:
+    """Return (reason, is_diff) when this file is a credential or access change, else ("", False).
+
+    Diff-based IAM/secret/OIDC matches take precedence over path matches so `auto_code_paths`
+    can never downgrade them.
+    """
     if plain_names(repo, pol, paths):
-        return ""
-    if any(SECRETS_IAM_PATH_RE.search(_norm_path(p)) for p in paths):
-        return "touches secrets/IAM/auth path"
+        return "", False
     if not all(DOC_EXT_RE.search(p) for p in paths) and any(SECRETS_IAM_DIFF_RE.search(ln) for ln in changed):
-        return "diff touches secrets/IAM/OIDC in"
-    return ""
+        return "diff touches secrets/IAM/OIDC in", True
+    if any(SECRETS_IAM_PATH_RE.search(_norm_path(p)) for p in paths):
+        return "touches secrets/IAM/auth path", False
+    return "", False
 
 
 # Lines that grant something: a new one needs the Owner.
 _TRIGGER_RE = re.compile(
-    r"^\s*['\"]?(?:pull_request|issue_comment|issues|discussion\w*|repository_dispatch|workflow_call|fork|watch)\b")
+    r"^\s*['\"]?(?:pull_request|issue_comment|issues|discussion\w*|repository_dispatch|workflow_call|fork|watch|"
+    r"push|schedule|workflow_dispatch|release|merge_group)\b")
 _GRANT_RES = (*(rx for rx, _ in _PRIVILEGED_WORKFLOW_RES), _USES_RE, _TRIGGER_RE,
               re.compile(r"\bruns-on\b|\bgithub\.token\b|^\s*['\"]?on['\"]?\s*:"))
 # Lines that hold something back: losing one needs the Owner.
@@ -148,17 +153,24 @@ def _guards(text: str) -> Counter:
     return found
 
 
+def _workflow_blocked(repo: str, pol: dict, path: str, base_text: str, head_text: str) -> bool:
+    if any(_matches_rule(path, rule) for key in ("red_paths", "owner_paths", "_owner_approval_paths")
+           for rule in _rules(pol, key)):
+        return True
+    if is_deploy_workflow_content(base_text) or is_deploy_workflow_content(head_text):
+        return True
+    return bool(privileged_workflow_reason(base_text) or privileged_workflow_reason(head_text))
+
+
 def routine_workflow(repo: str, pol: dict, file: dict, base_text, head_text) -> bool:
-    """True when an edited workflow can do no more than before and keeps every condition."""
+    """True when an edited unprivileged workflow can do no more than before and keeps every condition."""
     path = str(file.get("filename") or "")
     if (
         pol.get("auto_workflows") is not True or is_funds_path_repo(repo, pol)
         or not WORKFLOW_PATH_RE.match(path) or DEPLOY_WORKFLOW_PATH_RE.match(path)
         or file.get("status") != "modified" or file.get("previous_filename")
         or not isinstance(base_text, str) or not isinstance(head_text, str)
-        or any(_matches_rule(path, rule) for key in ("red_paths", "owner_paths", "_owner_approval_paths")
-               for rule in _rules(pol, key))
-        or is_deploy_workflow_content(base_text) or is_deploy_workflow_content(head_text)
+        or _workflow_blocked(repo, pol, path, base_text, head_text)
     ):
         return False
     gained = _count(head_text, (*_GRANT_RES, SAFETY_BYPASS_RE)) - _count(base_text, (*_GRANT_RES, SAFETY_BYPASS_RE))
@@ -197,7 +209,7 @@ def routine_change(repo: str, pol: dict, file: dict, base_text, head_text, *, pa
 
 def deletes_data(paths: list[str], added: list[str]) -> bool:
     """True when new non-test lines drop tables or columns, or empty a table."""
-    if any(TEST_PATH_RE.search(p) for p in paths):
+    if paths and all(TEST_PATH_RE.search(p) for p in paths):
         return False
     text = "\n".join(added)
     delete_all = DELETE_ALL_SQL_RE if any(SQL_FILE_RE.search(p) for p in paths) else DELETE_ALL_RE
