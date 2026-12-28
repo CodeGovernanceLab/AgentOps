@@ -348,13 +348,15 @@ on the card.
   (30 to 1440) or a UTC `cron` line, and optional `inputs`. The health check starts it
   with the CI identity, up to 30 minutes after the planned time, when its newest run on
   the default branch is older than that (`gates/timers.py`). Make sure that a manual run
-  with these inputs behaves like a scheduled one. Manually disabled workflows
-  (`disabled_manually`) are skipped; workflows auto-disabled by GitHub inactivity
-  (`disabled_inactivity`) are reported as a timer problem so `autoland-health` alerts.
-  Where a second run from GitHub's own `schedule` does harm, remove that `schedule` and
-  register the workflow in `TIMER_MANAGED_WORKFLOW_ENTRIES` (`router/src/alert_registries.js`)
-  or the router's `TIMER_WORKFLOWS` variable so bot-dispatched failures still alert even
-  with zero `event=schedule` history (`router/src/workflow_alerts.js`).
+  with these inputs behaves like a scheduled one. `disabled_manually` workflows are skipped;
+  `disabled_inactivity` is reported as a timer problem (`autoland-health`). Where a late
+  GitHub `schedule` run does harm, remove it and register the workflow in
+  `TIMER_MANAGED_WORKFLOW_ENTRIES` (`router/src/alert_registries.js`) or `TIMER_WORKFLOWS`
+  so failures alert with zero `event=schedule` history (`router/src/workflow_alerts.js`).
+- A run that never starts, or waits for an offline runner, sends no webhook. For workflows
+  under `run_watch` in Owner overrides, the router checks once daily (09:07 UTC) without a
+  runner (`max_open_hours`, `max_age_days`), alerting, reminding weekly, and reporting
+  recovery (`router/src/run_watch.js`).
 - When GitHub returns `mergeable_state=unknown`, Autoland retries with backoff
   `(5s, 10s, 15s)` (`DEFAULT_MERGEABLE_RETRY_DELAYS`, configurable via
   `AGENTOPS_MERGEABLE_RETRY_DELAYS`) before waiting so transient GitHub
