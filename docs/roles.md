@@ -71,6 +71,12 @@ why, and continue with the rest of the work.
 ## Host credential boundaries and central AI gateway
 
 - **Owner's Mac**: keeps the full personal Owner `gh` login for Owner operations, while Builder App private keys stay exclusively in `AgentOpsBroker` (never on development hosts).
-- **VPS / remote development hosts**: stay completely credential-free on GitHub (no personal `gh` login, no Builder App private key); agents connect through the `AgentOpsBroker` local Unix socket proxy to request short-lived, single-repository tokens.
+- **VPS / remote development hosts (`dev` account)**: stay completely credential-free on GitHub and cloud admin APIs (no personal `gh` login, no Builder App private key, no cloud admin tokens); supervised coding agents (`Claude Code`, `Codex`, `Antigravity`, ...) connect through the `AgentOpsBroker` local Unix socket proxy to request short-lived, single-repository tokens.
+- **Gated Owner box (optional remote Owner-approval box)**: when Owner-level cloud provisioning (for example `gcloud`), Owner `gh` actions, or authenticated browser audits are needed away from the Mac, a remote host may maintain a separate, locked-by-default Linux account isolated from the daily development account:
+  - **Locked by default**: zero processes run while locked; the development account cannot read its home directory, secrets, or local browser/viewer sockets, and host firewall rules block it from the tailnet and browser debugging interfaces.
+  - **Explicit Owner unlock only**: unlocked solely by the Owner tapping an approval card on a dedicated Telegram bot (separate from the webhook router), with automatic lock on task completion or timeout.
+  - **Agent-agnostic, single-agent model**: no separate coding agent runs inside the box; once unlocked, any coding agent under the development account submits approved commands or browser automation through the root-owned gate runner while raw credentials stay unreadable to the development account.
+  - **Live browser takeover**: interactive sign-in or verification uses a tailnet-only web/VNC viewer so the Owner can complete login from a phone browser and immediately hand the session back.
+  - **Hard limits unchanged**: broker, banking, primary email, and password-manager logins remain prohibited inside the box, and it never bypasses `PrGovernance`, `owner-approved`, or funds-path controls.
 - Downstream workflow AI calls route through the central AI gateway (`CodeGovernanceLab/AiTaskService`, OIDC `refs/heads/main`) by scenario rather than storing vendor API keys in individual repositories.
 - Legacy remote executor tooling (`dsh` / `agentops-executor`) and direct-PEM host setups are retired.
