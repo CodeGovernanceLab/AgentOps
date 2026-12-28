@@ -64,6 +64,7 @@ export class BatchStoreCore {
 
   callBatch(op, a) {
     switch (op) {
+      case "run_seen": return this.run(() => this.runSeen(a));
       case "owner": return this.run(() => ownerTransition(this.storage, a));
       case "batch_active": return this.run(() => this.batchActive(a.nowSec));
       case "batch_create": return this.run(() => this.batchCreate(a.batch, a.nowSec));
@@ -74,6 +75,13 @@ export class BatchStoreCore {
       case "batch_claim": return this.run(() => this.batchClaim(a.id, a.ver, a.nowSec));
       default: return { ok: false, error: "bad_op" };
     }
+  }
+
+  // Run records get deleted, so keep the newest start. An unknown job counts from its first check.
+  async runSeen({ key, startedMs, nowMs }) {
+    const at = Math.max(await this.storage.get("run-seen:" + key) ?? nowMs, startedMs ?? 0);
+    await this.storage.put("run-seen:" + key, at);
+    return { at };
   }
 
   async remember({ key, card }) {
