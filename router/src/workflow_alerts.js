@@ -2,8 +2,10 @@ import {
   PRODUCTION_NON_SCHEDULE_WORKFLOW_FILES,
   lookupIgnoredWorkflow,
   lookupImmediateScheduleWorkflow,
+  lookupTimerManagedWorkflow,
   lookupTradingPathWorkflow,
   normalizeWorkflowFile,
+  workflowRegistryKey,
 } from "./alert_registries.js";
 import { gh, installationTokenForRepo } from "./github.js";
 import { displayLine, formatWorkflowAlert, formatWorkflowRecovery, resolveLocale, workflowFailure } from "./telegram.js";
@@ -275,11 +277,38 @@ async function listRuns(env, { repo, run, defaultBranch }, filters, fetchImpl) {
 const startedByBot = (run) => run?.event === "workflow_dispatch" && run.actor?.type === "Bot";
 const asScheduled = (run) => (startedByBot(run) ? { ...run, event: "schedule" } : run);
 
+function matchesTimerWorkflowConfig(timerWorkflows, repo, workflowPath) {
+  const entries = String(timerWorkflows || "")
+    .split(/[\n,]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (!entries.length) return false;
+  const file = normalizeWorkflowFile(workflowPath);
+  const fullKey = workflowRegistryKey(repo, workflowPath);
+  return entries.some((entry) => {
+    if (entry.includes(":")) {
+      const idx = entry.indexOf(":");
+      return workflowRegistryKey(entry.slice(0, idx), entry.slice(idx + 1)) === fullKey;
+    }
+    return Boolean(file) && normalizeWorkflowFile(entry) === file;
+  });
+}
+
+function isTimerManagedWorkflow(env, repo, workflowPath) {
+  return Boolean(
+    lookupTimerManagedWorkflow(repo, workflowPath)
+    || lookupImmediateScheduleWorkflow(repo, workflowPath)
+    || matchesTimerWorkflowConfig(env?.TIMER_WORKFLOWS, repo, workflowPath)
+  );
+}
+
 async function withTimerRunAsScheduled(env, p, fetchImpl) {
   if (!startedByBot(p?.workflow_run)) return p;
   const scheduled = { ...p, workflow_run: asScheduled(p.workflow_run) };
   const target = monitoredRun(env, scheduled);
   if (!target) return p;
+  const workflowPath = target.run.path || target.run.workflow_path || "";
+  if (isTimerManagedWorkflow(env, target.repo, workflowPath)) return scheduled;
   // Agents also start diagnostics through a bot. Those workflows have no schedule.
   const planned = await listRuns(env, target, ["&event=schedule"], fetchImpl);
   return planned && !planned.length ? p : scheduled;

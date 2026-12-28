@@ -171,6 +171,17 @@ def build_diff_excerpt(pr_files: list[dict], *, redact_fn=None, budget: int = 12
     return "\n".join(chunks).strip()
 
 
+def _resp_header(resp, name: str) -> str:
+    headers = getattr(resp, "headers", None)
+    if not headers or not hasattr(headers, "items"):
+        return ""
+    target = name.lower()
+    for k, v in headers.items():
+        if str(k).lower() == target and v is not None:
+            return str(v).strip()
+    return ""
+
+
 def _call_model_http_with_meta(
     api_url: str,
     api_key: str,
@@ -179,10 +190,11 @@ def _call_model_http_with_meta(
     user_prompt: str,
     timeout: float = 20.0,
     max_tokens: int = 400,
-) -> tuple[str, str]:
-    """Call OpenAI-compatible (incl. OpenCode Go / DeepSeek), Anthropic, or Gemini HTTP API.
+    response_format: dict | None = None,
+) -> tuple[str, str, str]:
+    """Call OpenAI-compatible (incl. AI gateway / OpenCode Go), Anthropic, or Gemini HTTP API.
 
-    Returns `(response_text, reported_model_id)`.
+    Returns `(response_text, reported_model_id, reported_vendor)`.
     """
     parsed = urllib.parse.urlparse(api_url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -208,7 +220,7 @@ def _call_model_http_with_meta(
         parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts")) or []
         text = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
         reported = str(data.get("modelVersion") or model).strip()
-        return text, reported
+        return text, reported, "google"
 
     if (host == "api.anthropic.com" or host.endswith(".anthropic.com")) and "/messages" in parsed.path:
         body = {
@@ -234,7 +246,7 @@ def _call_model_http_with_meta(
             str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"
         ).strip()
         reported = str(data.get("model") or model).strip()
-        return text, reported
+        return text, reported, "anthropic"
 
     wire_model = strip_harness_prefix(model) if (host == "opencode.ai" or host.endswith(".opencode.ai")) else model
     body = {
@@ -246,6 +258,8 @@ def _call_model_http_with_meta(
             {"role": "user", "content": user_prompt},
         ],
     }
+    if response_format is not None:
+        body["response_format"] = response_format
     if wire_model.lower().startswith("deepseek") or host == "deepseek.com" or host.endswith(".deepseek.com"):
         body["thinking"] = {"type": "disabled"}
     req = urllib.request.Request(
@@ -254,16 +268,22 @@ def _call_model_http_with_meta(
         method="POST",
         headers={
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
             "User-Agent": "agentops-autoland",
         },
     )
+    req.add_unredirected_header("Authorization", f"Bearer {api_key}")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         if resp.status < 200 or resp.status >= 300:
             raise RuntimeError(f"HTTP {resp.status}")
+        hdr_model = _resp_header(resp, "x-gateway-model")
+        hdr_vendor = _resp_header(resp, "x-gateway-vendor")
         data = json.loads(resp.read().decode("utf-8", "replace"))
     text = str((((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or "").strip()
-    reported = str(data.get("model") or wire_model).strip()
-    return text, reported
+    gw = data.get("gateway") if isinstance(data.get("gateway"), dict) else {}
+    gw_model = str(gw.get("model") or "").strip()
+    gw_vendor = str(gw.get("vendor") or "").strip()
+    reported = gw_model or hdr_model or str(data.get("model") or wire_model).strip()
+    reported_vendor = gw_vendor or hdr_vendor
+    return text, reported, reported_vendor
 
 

@@ -790,7 +790,7 @@ def is_workflow_version_bump_patch(
 # ---- Policy JSON tightening vs loosening -----------------------------------
 
 _MODE_RANK = {"local": 0, "report-only": 1, "enforce": 2}
-_AI_REVIEW_RANK = {"advisory": 0, "required": 1}
+_AI_REVIEW_RANK = {"advisory": 0, "block-severe": 1, "required": 2}
 _SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}  # higher blocks more severities -> stricter
 _DEP_MAJOR_RANK = {"review": 0, "owner": 1}
 _DEPLOY_URGENCY_RANK = {"daily_digest": 0, "immediate": 1}
@@ -1344,15 +1344,16 @@ def classify_pr_tier(
                 continue
 
         # 3. Production deploy files and workflows.
-        if not auto_code and any(DEPLOY_WORKFLOW_PATH_RE.match(p) or DEPLOY_PATH_RE.search(_norm_path(p)) for p in paths):
+        if any(DEPLOY_WORKFLOW_PATH_RE.match(p) or DEPLOY_PATH_RE.search(_norm_path(p)) for p in paths):
             mark(TIER_RED, f"touches production deploy/infra path `{fname}`", "production_deploy")
             continue
 
         # 4. Secrets / IAM paths and diff constructs.
-        what = credential_change(repo, pol, paths, changed)
+        what, is_cred_diff = credential_change(repo, pol, paths, changed)
         if what:
-            mark(TIER_YELLOW if auto_code else TIER_RED, f"{what} `{fname}`", "auth_code" if auto_code else "secrets_iam")
-            if not auto_code:
+            allow_auth = auto_code and not is_cred_diff
+            mark(TIER_YELLOW if allow_auth else TIER_RED, f"{what} `{fname}`", "auth_code" if allow_auth else "secrets_iam")
+            if not allow_auth:
                 continue
 
         # 5. Safety bypasses / test weakening anywhere.

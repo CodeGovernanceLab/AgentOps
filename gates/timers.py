@@ -82,24 +82,27 @@ def valid_timer(workflow, timer) -> bool:
     )
 
 
-def _start_if_due(repo, workflow, timer, request, now) -> bool:
+def _start_if_due(repo, workflow, timer, request, now) -> tuple[bool, str]:
     if "cron" in timer:
         due_since = last_planned(timer["cron"], now)
         if due_since is None:
-            return False
+            return False, ""
     else:
         due_since = now - dt.timedelta(minutes=timer["every_minutes"]) + SLACK
     base = f"/repos/{repo}/actions/workflows/{workflow}"
-    if request("GET", base).get("state") != "active":
-        return False  # disabled on purpose
+    state = request("GET", base).get("state")
+    if state == "disabled_manually":
+        return False, ""  # disabled on purpose
+    if state != "active":
+        return False, f"workflow {state or 'unknown'}"
     branch = request("GET", f"/repos/{repo}")["default_branch"]
     runs = request("GET", f"{base}/runs?branch={branch}&per_page=1")["workflow_runs"]
     if runs:
         newest = dt.datetime.fromisoformat(runs[0]["created_at"].replace("Z", "+00:00"))
         if newest >= due_since:
-            return False
+            return False, ""
     request("POST", f"{base}/dispatches", {"ref": branch, "inputs": timer.get("inputs", {})})
-    return True
+    return True, ""
 
 
 def run_timers(overrides, owners, request_for, now=None) -> tuple[int, list[str]]:
@@ -118,7 +121,10 @@ def run_timers(overrides, owners, request_for, now=None) -> tuple[int, list[str]
             problems.append(f"timer {number}: invalid entry")
             continue
         try:
-            started += _start_if_due(repo, workflow, timer, request_for(owner), now)
+            did_start, issue = _start_if_due(repo, workflow, timer, request_for(owner), now)
+            started += int(did_start)
+            if issue:
+                problems.append(f"timer {number}: {issue}")
         except Exception as exc:
             status = getattr(exc, "code", "")
             problems.append(f"timer {number}: {type(exc).__name__} {status}".rstrip())

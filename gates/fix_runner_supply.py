@@ -64,8 +64,10 @@ def gateway_unavailable_reason(env=None, opener=urllib.request.urlopen) -> str:
     env = os.environ if env is None else env
     base = (env.get("AI_GATEWAY_URL") or "").strip().rstrip("/")
     token = (env.get("AI_GATEWAY_TOKEN") or "").strip()
-    if not base or not token:
+    if not base:
         return ""
+    if not token:
+        return "missing AI_GATEWAY_TOKEN"
     body = {"model": GATEWAY_SCENARIO, "stream": True, "max_tokens": 16, **PROBE_CONVERSATION}
     req = urllib.request.Request(
         f"{base}/v1/chat/completions", data=json.dumps(body).encode("utf-8"), method="POST",

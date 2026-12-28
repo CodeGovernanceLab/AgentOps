@@ -1,17 +1,14 @@
 name: Monthly multi-model audit
 
 # Post-merge governance check: samples auto-approved (YELLOW and GREEN) merges
-# across all AGENTOPS_OWNERS (including private repos) and reuses QuantAIService's
-# exact monthly audit contract (`union_of_blockers_no_majority_override`,
-# `monthly-audit-models.json` roster format, quote-verified consensus/summary,
-# and redaction rules) to flag any item that should have been classified RED.
+# across all AGENTOPS_OWNERS (including private repos) using the multi-model
+# audit contract (`union_of_blockers_no_majority_override`, quote-verified
+# consensus/summary, and redaction rules) to flag any item that should have
+# been classified RED.
 #
-# Runs in AgentOps `coordinator` environment because QuantAIService's public
-# `monthly-orchestrator.yml` cannot access private cross-org repositories without
-# exposing COORDINATOR_PRIVATE_KEY or leaking private diffs to a public issue.
-# Cross-environment model secrets (OPENAI_API_KEY, ANTHROPIC_API_KEY,
-# GEMINI_API_KEY in QuantAIService `ai-monthly-ops`; OPENCODE_API_KEY in
-# AgentOps `builder`) are NOT copied here without Owner authorization.
+# Runs in AgentOps `coordinator` environment so private cross-org repositories
+# can be audited via COORDINATOR_PRIVATE_KEY without leaking private diffs to
+# a public issue. Uses the central AI gateway via short-lived OIDC token.
 on:
   schedule:
     - cron: "0 2 1 * *"

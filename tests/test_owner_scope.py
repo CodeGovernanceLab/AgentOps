@@ -51,12 +51,27 @@ class OwnerScopeTests(unittest.TestCase):
         self.assertEqual(self.tier(file, changed("src/app.py", "x = 1"), heads=heads), "RED")
 
     def test_login_code_is_automatic_only_below_listed_paths(self):
-        login = changed("src/login/AuthService.java", "String secrets = read();")
+        login = changed("src/login/AuthService.java", "String token = issueSession();")
         self.assertEqual(self.tier(login), "YELLOW")
         self.assertEqual(self.tier(login, pol={}), "RED")
         self.assertEqual(self.tier(login, repo="acme/trading-app"), "RED")
         self.assertEqual(self.tier(changed("frontend/auth.js", "x")), "RED")
         self.assertEqual(self.tier({**login, "previous_filename": "worker/AuthService.java", "status": "renamed"}), "RED")
+
+    def test_auto_code_paths_never_downgrade_iam_diffs_or_deploy_scripts(self):
+        pol = {**OPTED_IN, "auto_code_paths": ["src", "scripts"]}
+        for line in (
+            "val = secrets.API_KEY",
+            "pool = 'projects/1/locations/global/workloadIdentityPools/gh'",
+            "sa = 'bot@proj.iam.gserviceaccount.com'",
+            "id-token: write",
+            "resource = aws_iam_role",
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(self.tier(changed("src/login/AuthService.java", line), pol=pol), "RED")
+                self.assertEqual(self.tier(changed("src/app.py", line), pol=pol), "RED")
+        self.assertEqual(self.tier(changed("scripts/deploy/rollout.py", "run()"), pol=pol), "RED")
+        self.assertEqual(self.tier(changed("src/infra/setup.py", "run()"), pol=pol), "RED")
 
     def test_credentials_and_configuration_are_not_source_code(self):
         for name in ("src/auth/server.pem", "src/.env", "src/auth/permissions.json", "src/iam/roles.tf", "src/Dockerfile"):
@@ -80,10 +95,24 @@ class OwnerScopeTests(unittest.TestCase):
         self.assertEqual(self.tier(changed("src/db/Dao.java", 'run("DELETE FROM users WHERE id = ?");')), "GREEN")
         self.assertEqual(self.tier(changed("src/ui/Menu.java", 'label("Delete from list");')), "GREEN")
         self.assertEqual(self.tier(changed("tests/test_db.py", "DROP TABLE users")), "GREEN")
+        renamed_from_test = {
+            **changed("src/db/migrate.sql", "DROP TABLE users;"),
+            "previous_filename": "tests/test_db.sql",
+            "status": "renamed",
+        }
+        self.assertEqual(self.tier(renamed_from_test), "RED")
+        renamed_within_tests = {
+            **changed("tests/test_db_v2.py", "DROP TABLE users"),
+            "previous_filename": "tests/test_db.py",
+            "status": "renamed",
+        }
+        self.assertEqual(self.tier(renamed_within_tests), "GREEN")
 
-    def workflow(self, old, new, name=".github/workflows/collect.yml", **kw):
-        base = ("on:\n  push:\n    branches: [main]\npermissions:\n  contents: read\njobs:\n  a:\n    if: github.ref == 'refs/heads/main'\n"
-                "    runs-on: ubuntu-latest\n    env:\n      KEY: ${{ secrets.KEY }}\n    steps:\n      - run: python3 collect.py\n")
+    def workflow(self, old, new, name=".github/workflows/collect.yml", base=None, **kw):
+        base = base if base is not None else (
+            "on:\n  push:\n    branches: [main]\npermissions:\n  contents: read\njobs:\n  a:\n    if: github.ref == 'refs/heads/main'\n"
+            "    runs-on: ubuntu-latest\n    steps:\n      - run: python3 collect.py\n"
+        )
         self.assertIn(old, base)
         head = base.replace(old, new)
         kw = {"pol": {"auto_workflows": True}, "repo": "acme/app", **kw}
@@ -99,7 +128,19 @@ class OwnerScopeTests(unittest.TestCase):
         self.assertEqual(self.workflow(*edit, name=".github/workflows/deploy.yml"), "RED")
         for key in ("red_paths", "owner_paths", "_owner_approval_paths"):
             self.assertEqual(self.workflow(*edit, pol={"auto_workflows": True, key: [".github/workflows/"]}), "RED")
-        self.assertEqual(self.workflow("  push:\n", "  schedule:\n    - cron: '5 1 * * *'\n  push:\n"), "YELLOW")
+
+    def test_privileged_workflows_never_qualify_for_auto_workflows(self):
+        edit = "python3 collect.py", "python3 collect.py --all"
+        privileged_bases = (
+            "on:\n  push:\npermissions:\n  contents: read\njobs:\n  a:\n    runs-on: ubuntu-latest\n    env:\n      KEY: ${{ secrets.KEY }}\n    steps:\n      - run: python3 collect.py\n",
+            "on:\n  push:\npermissions:\n  contents: write\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: python3 collect.py\n",
+            "on:\n  push:\npermissions:\n  contents: read\n  id-token: write\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: python3 collect.py\n",
+            "on:\n  push:\npermissions:\n  contents: read\njobs:\n  a:\n    runs-on: ubuntu-latest\n    environment: prod\n    steps:\n      - run: python3 collect.py\n",
+            "on:\n  push:\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: python3 collect.py\n",
+        )
+        for base in privileged_bases:
+            with self.subTest(base=base.splitlines()[2]):
+                self.assertEqual(self.workflow(*edit, base=base), "RED")
 
     def test_workflow_that_gains_access_or_loses_a_condition_needs_the_owner(self):
         step, job = "      - run: python3 collect.py\n", "    runs-on: ubuntu-latest\n"
@@ -114,13 +155,22 @@ class OwnerScopeTests(unittest.TestCase):
             ("permissions:\n  contents: read\n", ""), ("    if: github.ref == 'refs/heads/main'\n", ""),
             ("    branches: [main]\n", ""), ("  push:\n", "  pull_request_target:\n  push:\n"),
             ("  push:\n", "  issue_comment:\n  push:\n"), ("  push:\n", "  pull_request:\n  push:\n"),
+            ("  push:\n", "  schedule:\n    - cron: '5 1 * * *'\n  push:\n"),
+            ("  push:\n", "  workflow_dispatch:\n  push:\n"),
+            ("  push:\n", "  release:\n  push:\n"),
+            ("  push:\n", "  merge_group:\n  push:\n"),
         ):
             with self.subTest(new=new):
                 self.assertEqual(self.workflow(old, new), "RED")
+        schedule_base = (
+            "on:\n  schedule:\n    - cron: '5 1 * * *'\npermissions:\n  contents: read\njobs:\n  a:\n"
+            "    runs-on: ubuntu-latest\n    steps:\n      - run: python3 collect.py\n"
+        )
+        self.assertEqual(self.workflow("  schedule:\n", "  push:\n  schedule:\n", base=schedule_base), "RED")
 
     def test_a_condition_that_spans_lines_is_compared_whole(self):
         name = ".github/workflows/collect.yml"
-        base = ("on:\n  push:\n    branches:\n      - main\n    tags:\n    - v1\njobs:\n  a:\n    if: >-\n      github.actor == 'me' &&\n      github.ref == 'refs/heads/main'\n"
+        base = ("on:\n  push:\n    branches:\n      - main\n    tags:\n    - v1\npermissions:\n  contents: read\njobs:\n  a:\n    if: >-\n      github.actor == 'me' &&\n      github.ref == 'refs/heads/main'\n"
                 "    steps:\n      - if: always()\n        run: |\n          echo one\n")
         for old, new, want in (("      - main\n", "      - main\n      - dev\n", "RED"), (" &&\n      github.ref == 'refs/heads/main'", "", "RED"),
                                ("== 'me'", "!= 'me'", "RED"), ("echo one", "echo two", "YELLOW")):

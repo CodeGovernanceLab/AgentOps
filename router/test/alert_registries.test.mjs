@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 import {
   IGNORED_WORKFLOW_ENTRIES,
   IMMEDIATE_SCHEDULE_WORKFLOW_ENTRIES,
+  TIMER_MANAGED_WORKFLOW_ENTRIES,
   TRADING_PATH_WORKFLOW_ENTRIES,
   lookupIgnoredWorkflow,
   lookupImmediateScheduleWorkflow,
+  lookupTimerManagedWorkflow,
   lookupTradingPathWorkflow,
 } from "../src/alert_registries.js";
 import {
@@ -68,7 +70,6 @@ test("fail-safe schedule selection covers all required production and business s
     ["QuantStrategyLab/SchwabTokenAutoRefresher", "main.yml", "Schwab Token Auto Refresher"],
     ["Pigbibi/PhotoCull", "cloudflare-token-health.yml", "Cloudflare API Token Health Check"],
     ["PigbibiGovOps/MedicalClaimAssistant", "cloudflare-token-health.yml", "Cloudflare API Token Health Check"],
-    ["PigbibiGovOps/PersonalAIService", "cloudflare-token-health.yml", "Cloudflare API Token Health Check"],
     ["QuantStrategyLab/QuantPlatformKit", "qpk-github-app-health.yml", "QPK GitHub App Health"],
     ["QuantStrategyLab/UsEquitySnapshotPipelines", "snapshot-artifact-health.yml", "Snapshot Artifact Health"],
     ["QuantStrategyLab/HkEquitySnapshotPipelines", "hk-snapshot-artifact-health.yml", "HK Snapshot Artifact Health"],
@@ -83,7 +84,6 @@ test("fail-safe schedule selection covers all required production and business s
     ["Pigbibi/PushPlusSmsToTelegram", "delivery-monitor.yml", "Monitor SMS delivery path"],
     ["QuantStrategyLab/UsEquitySnapshotPipelines", "daily-research-schedule-watchdog.yml", "Daily Research Schedule Watchdog"],
     ["Pigbibi/GoogleVoicePulseBot", "main.yml", "Google Voice Keep Alive & Auto Log"],
-    ["Pigbibi/TelecomMonthlyClaim", "monthly-claim.yml", "Monthly Beijing Telecom Claim"],
     ["PigbibiGovOps/12345HotlineBots", "guangdong-main.yml", "广东 - 主体分类统一举报"],
     ["PigbibiGovOps/12345HotlineBots", "guangzhou-main.yml", "广州 - 12345 自动化举报任务"],
     ["PigbibiGovOps/MedicalClaimAssistant", "outpatient-claim-submit.yml", "outpatient-claim-submit"],
@@ -176,6 +176,8 @@ test("IMMEDIATE_SCHEDULE_WORKFLOWS alerts on 1st scheduled failure without treat
   );
   assert.equal(recovered.action, "recover");
   assert.equal(recovered.threshold, 1);
+  assert.ok(TIMER_MANAGED_WORKFLOW_ENTRIES.length >= 1);
+  assert.ok(lookupTimerManagedWorkflow("CodeGovernanceLab/AgentOps", ".github/workflows/builder-autofix.yml"));
 });
 
 test("IGNORED_WORKFLOW_REGISTRY suppresses research, observation, audit, docs, CI, and Run Russell Live Ledger with reasons", () => {
@@ -184,8 +186,6 @@ test("IGNORED_WORKFLOW_REGISTRY suppresses research, observation, audit, docs, C
     ["QuantStrategyLab/UsEquitySnapshotPipelines", "run-russell-live-ledger.yml", "workflow_dispatch"],
     ["QuantStrategyLab/UsEquitySnapshotPipelines", "soxl-v7-nonlive-forward-observation.yml", "schedule"],
     ["QuantStrategyLab/UsEquitySnapshotPipelines", "tqqq-p1-p3-daily-research.yml", "schedule"],
-    ["QuantStrategyLab/QuantAIService", "q04-shadow.yml", "schedule"],
-    ["QuantStrategyLab/QuantAIService", "monthly-orchestrator.yml", "schedule"],
     ["QuantStrategyLab/QuantRuntimeSettings", "publish-m0-research-ledger.yml", "schedule"],
     ["QuantStrategyLab/QuantPlatformKit", "mutation-test.yml", "schedule"],
     ["CodeGovernanceLab/AgentOps", "daily-digest.yml", "schedule"],
