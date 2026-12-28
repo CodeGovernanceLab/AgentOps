@@ -356,6 +356,11 @@ on the card.
   with these inputs behaves like a scheduled one. The workflow's own `schedule` stays as a
   fallback and starts a second run hours later; remove it where a second run does harm.
   A failed timer run alerts like a scheduled one (`router/src/workflow_alerts.js`).
+- A run that never starts, or that waits for an offline runner, sends no webhook. For
+  workflows listed under `run_watch` in the Owner overrides, the router looks once a day
+  (09:07 UTC) without using a runner: `max_open_hours` limits an unfinished run,
+  `max_age_days` limits the time since the last planned start, per part of the run title.
+  It alerts at once, reminds weekly and reports the recovery (`router/src/run_watch.js`).
 - When GitHub returns `mergeable_state=unknown`, Autoland retries with backoff
   `(5s, 10s, 15s)` (`DEFAULT_MERGEABLE_RETRY_DELAYS`, configurable via
   `AGENTOPS_MERGEABLE_RETRY_DELAYS`) before waiting so transient GitHub
