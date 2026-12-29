@@ -8,6 +8,8 @@ from urllib.parse import quote
 from gates.tier_patterns import is_funds_path_repo
 
 GATE_OUTDATED = "Base branch advanced since this head was built; update the branch first"
+# Autoland renews `agent-approved` itself, but only on the updated head.
+GATE_LABEL = "Protected paths need a live owner-approved or agent-approved label"
 MANUAL = "branch is behind base while owner-approved; update branch manually to avoid silently invalidating approval"
 
 
@@ -24,6 +26,8 @@ def only_base_outdated(pr, pol, statuses, reasons=(), *, dependabot=False):
         outdated = True
     for reason in reasons:
         if pol["ai_review"] == "advisory" and re.match(r"^(?:advisory: )?No AI review receipt\b", reason, re.I):
+            continue
+        if reason == GATE_LABEL:
             continue
         if reason != GATE_OUTDATED:
             return False

@@ -71,6 +71,12 @@ class BaseUpdateTests(unittest.TestCase):
                 again, _ = self.gate_run(owner=owner, comments=[comment])
                 self.assertEqual(again.writes, [])
 
+    def test_gate_updates_an_old_base_before_it_renews_the_label(self):
+        fake, result = self.gate_run(reasons=["Protected paths need a live owner-approved or agent-approved label"])
+        self.assertIn("updated", result)
+        self.assertEqual(fake.writes.count(self.update), 1)
+        self.assertFalse([w for w in fake.writes if w[1].endswith("/labels")])
+
     def test_owner_update_uses_the_live_base_when_the_pull_request_reports_an_old_one(self):
         # GitHub keeps pr.base.sha at the last push, so after a sibling merged it is behind main.
         live = "9" * 40
