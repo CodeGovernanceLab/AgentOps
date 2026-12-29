@@ -9,17 +9,26 @@
 //
 // `max_age_days` maps a part of the run title to the longest allowed time since the last
 // planned start; "" matches every run. The first check starts the clock.
+//
+// A workflow that runs often on an own machine also shows that the machine is online. Such a
+// rule names the machine and is checked with every router cron, twice an hour:
+//
+//   "run_watch": {"probe.yml": {"host": "office server", "max_idle_minutes": 75}}
 import { batchStoreClient } from "./batch_store.js";
 import { evaluateCronSignal } from "./cron_signal.js";
 import { gh, installationTokenForRepo } from "./github.js";
 import { displayLine, resolveLocale } from "./telegram.js";
 import { asScheduled, formatAutolandCheck } from "./workflow_alerts.js";
 
-const HOUR = 3_600_000;
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 const CHECK_HOUR_UTC = 9;
-const REMIND_AFTER_DAYS = 7;
+// Checks between two reminders: daily checks remind weekly, half-hourly checks daily.
+const REMIND_AFTER = { open: 7, age: 7, idle: 48 };
 const NOT_RUN = new Set(["cancelled", "skipped"]);
+const RAN = new Set(["success", "failure"]);
+const HOST_RE = /^[\w .-]{1,40}$/;
 const WORKFLOW_RE = /^[\w.-]+\.ya?ml$/;
 
 const isLimit = (value) => Number.isInteger(value) && value > 0;
@@ -30,8 +39,13 @@ export function isRunWatchTime(nowMs) {
   return now.getUTCHours() === CHECK_HOUR_UTC && now.getUTCMinutes() < 30;
 }
 
+const isHostRule = (rule) => isObject(rule) && "max_idle_minutes" in rule;
+
 function validRule(file, rule) {
   if (!WORKFLOW_RE.test(file) || !isObject(rule)) return false;
+  if (isHostRule(rule)) {
+    return Object.keys(rule).length === 2 && HOST_RE.test(rule.host) && isLimit(rule.max_idle_minutes);
+  }
   const { max_open_hours: open, max_age_days: ages, ...other } = rule;
   return !Object.keys(other).length && isLimit(open)
     && isObject(ages) && Object.keys(ages).length > 0 && Object.values(ages).every(isLimit);
@@ -53,6 +67,32 @@ export async function evaluateRuns(runs, rule, nowMs, seen) {
   return findings;
 }
 
+// A finished job proves that the machine was online, whatever its result was.
+export function evaluateHost(runs, rule, nowMs) {
+  const finished = runs.filter((run) => run.status === "completed" && RAN.has(run.conclusion));
+  const at = Math.max(...finished.map((run) => Date.parse(run.updated_at)));
+  const bad = !(nowMs - at <= rule.max_idle_minutes * MINUTE);
+  return { kind: "idle", title: "", limit: rule.max_idle_minutes, bad, at, host: rule.host };
+}
+
+function hostText(finding, nowMs, zh) {
+  const { host, limit, at, bad } = finding;
+  if (!bad) {
+    return zh ? [`✅ 机器恢复在线 · ${host}`, "", "状态：又能完成任务了"]
+      : [`✅ Machine is back online · ${host}`, "", "Status: It finishes jobs again"];
+  }
+  const minutes = Math.floor((nowMs - at) / MINUTE);
+  if (!Number.isFinite(minutes)) {
+    return zh ? [`🔌 机器可能断线 · ${host}`, "", "状态：查不到它完成过的任务", "下一步：检查这台机器的电源和网络"]
+      : [`🔌 Machine may be offline · ${host}`, "", "Status: No finished job found", "Next step: Check its power and network"];
+  }
+  return zh
+    ? [`🔌 机器可能断线 · ${host}`, "", `状态：已 ${minutes} 分钟没有完成任务（上限 ${limit} 分钟）`,
+      "影响：这台机器上的任务都在等待", "下一步：检查这台机器的电源和网络"]
+    : [`🔌 Machine may be offline · ${host}`, "", `Status: No job finished for ${minutes} min (limit ${limit} min)`,
+      "Effect: All jobs of this machine are waiting", "Next step: Check its power and network"];
+}
+
 function problemLines({ kind, limit, at }, nowMs, zh) {
   if (kind === "open") {
     const hours = Math.floor((nowMs - at) / HOUR);
@@ -70,6 +110,9 @@ function problemLines({ kind, limit, at }, nowMs, zh) {
 
 export function formatRunWatch(repo, file, finding, nowMs, localeRaw) {
   const zh = resolveLocale(localeRaw || "zh") === "zh";
+  if (finding.kind === "idle") {
+    return [...hostText(finding, nowMs, zh), `https://github.com/${repo}/actions/workflows/${file}`].join("\n");
+  }
   const name = repo.split("/").pop();
   const heading = finding.bad
     ? (zh ? `⏰ 定时任务异常 · ${name}` : `⏰ Scheduled job problem · ${name}`)
@@ -111,28 +154,33 @@ async function newestStart(env, { repo, file }, title, startedMs, nowMs) {
 async function report(env, { repo, file }, finding, nowMs, send) {
   const key = `run-watch:${repo}/${file}:${finding.kind}:${finding.title}`;
   const signal = await evaluateCronSignal(env, key, finding.bad, nowMs, 1);
-  // Checks are a day apart, so the count is in days: say it at once, then once a week.
-  const due = finding.bad ? signal.consecutiveFailures % REMIND_AFTER_DAYS === 1 : signal.action === "recover";
+  const due = finding.bad ? signal.consecutiveFailures % REMIND_AFTER[finding.kind] === 1 : signal.priorFailures > 0;
   if (!due) return;
   try {
     await send(env, formatRunWatch(repo, file, finding, nowMs, env.TELEGRAM_LOCALE));
   } catch (err) {
-    // Undo the unsent change, so that tomorrow's check reports it again.
+    // Undo the unsent change, so that the next check reports it again.
     await evaluateCronSignal(env, key, !finding.bad, nowMs, 1);
     throw err;
   }
 }
 
-export async function checkRunWatch(env, nowMs, send, fetchImpl = fetch) {
+async function findings(env, entry, nowMs, fetchImpl) {
+  const { repo, file, rule } = entry;
+  const runs = await plannedRuns(env, repo, file, fetchImpl);
+  if (isHostRule(rule)) return [evaluateHost(runs, rule, nowMs)];
+  return evaluateRuns(runs, rule, nowMs, (title, startedMs) => newestStart(env, entry, title, startedMs, nowMs));
+}
+
+// `hosts` selects the rules of machines, which are checked more often than the others.
+export async function checkRunWatch(env, nowMs, send, fetchImpl = fetch, hosts = false) {
   const owners = String(env.ALLOWED_OWNERS || "").toLowerCase().split(/[\s,]+/).filter(Boolean);
   let firstError;
-  for (const entry of await readRules(env, fetchImpl)) {
+  for (const entry of (await readRules(env, fetchImpl)).filter(({ rule }) => isHostRule(rule) === hosts)) {
     try {
       const { repo, file, rule } = entry;
       if (!owners.includes(repo.split("/")[0].toLowerCase()) || !validRule(file, rule)) throw new Error("invalid run_watch entry");
-      const runs = await plannedRuns(env, repo, file, fetchImpl);
-      const seen = (title, startedMs) => newestStart(env, entry, title, startedMs, nowMs);
-      for (const finding of await evaluateRuns(runs, rule, nowMs, seen)) {
+      for (const finding of await findings(env, entry, nowMs, fetchImpl)) {
         await report(env, entry, finding, nowMs, send);
       }
     } catch (err) {
@@ -142,17 +190,26 @@ export async function checkRunWatch(env, nowMs, send, fetchImpl = fetch) {
   if (firstError) throw firstError;
 }
 
-export async function scheduledRunWatch(env, nowMs, send) {
-  if (!isRunWatchTime(nowMs)) return;
+async function watchAndReport(env, nowMs, send, { hosts, key, name, threshold }) {
   let error;
   try {
-    await checkRunWatch(env, nowMs, send);
+    await checkRunWatch(env, nowMs, send, fetch, hosts);
   } catch (err) {
-    console.error("run watch failed:", String(err));
+    console.error(`${key} failed:`, String(err));
     error = err;
   }
-  const signal = await evaluateCronSignal(env, "cron-run-watch", Boolean(error), nowMs, 1);
+  const signal = await evaluateCronSignal(env, key, Boolean(error), nowMs, threshold);
   if (signal.action === "suppress") return;
-  await send(env, formatAutolandCheck(env, "RunWatch", error && signal.consecutiveFailures, error))
-    .catch((err) => console.error("run watch telegram alert failed:", String(err)));
+  await send(env, formatAutolandCheck(env, name, error && signal.consecutiveFailures, error))
+    .catch((err) => console.error(`${key} telegram alert failed:`, String(err)));
+}
+
+export async function scheduledHostWatch(env, nowMs, send) {
+  // One failed look at GitHub in half an hour is normal, two in a row are not.
+  await watchAndReport(env, nowMs, send, { hosts: true, key: "cron-host-watch", name: "HostWatch", threshold: 2 });
+}
+
+export async function scheduledRunWatch(env, nowMs, send) {
+  if (!isRunWatchTime(nowMs)) return;
+  await watchAndReport(env, nowMs, send, { hosts: false, key: "cron-run-watch", name: "RunWatch", threshold: 1 });
 }

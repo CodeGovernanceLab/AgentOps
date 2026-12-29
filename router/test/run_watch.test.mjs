@@ -4,7 +4,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { BatchStoreCore } from "../src/batch_store.js";
 import { resetRuntimeAlertState } from "../src/cron_signal.js";
 import worker from "../src/index.js";
-import { checkRunWatch, evaluateRuns, isRunWatchTime } from "../src/run_watch.js";
+import { checkRunWatch, evaluateHost, evaluateRuns, isRunWatchTime } from "../src/run_watch.js";
 
 const key = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" });
 let data;
@@ -142,6 +142,89 @@ test("one bad entry fails the check but does not hide the others", async () => {
     const options = { runs: [run(3, "weekly")], overrides: { ...first, "acme/app": good }, failRepo: "acme/broken/actions" };
     await assert.rejects(checkRunWatch(env, NOW, async (_env, text) => sent.push(text), github(options)), /502|invalid run_watch/);
     assert.equal(sent.length, 1);
+  }
+});
+
+const MINUTE = 60_000;
+const HOST = { host: "office server", max_idle_minutes: 75 };
+const ended = (minutesAgo, fields = {}) => run(0, "probe", { updated_at: new Date(NOW - minutesAgo * MINUTE).toISOString(), ...fields });
+const hostCheck = async (runs, now, { rules = { "scan.yml": HOST }, send } = {}) => {
+  const sent = [];
+  const options = { runs, overrides: { "acme/app": { run_watch: rules } } };
+  await checkRunWatch(env, now, send || (async (_env, text) => sent.push(text)), github(options), true);
+  return sent;
+};
+
+test("only a job that ended recently proves that a machine is online", () => {
+  const offline = (runs) => evaluateHost(runs, HOST, NOW).bad;
+  const queued = ended(1, { status: "queued", conclusion: null });
+  assert.equal(offline([ended(75)]), false);
+  assert.equal(offline([ended(74, { conclusion: "failure" }), queued]), false);
+  assert.equal(offline([queued, ended(76)]), true);
+  assert.equal(offline([ended(1, { conclusion: "cancelled" }), ended(76)]), true);
+  assert.equal(offline([]), true);
+});
+
+test("an offline machine is reported at once, then daily, and its return each time", async () => {
+  const ticks = [];
+  for (let tick = 0; tick < 50; tick += 1) {
+    const sent = await hostCheck([ended(80)], NOW + tick * 30 * MINUTE);
+    if (sent.length) ticks.push(tick);
+    if (tick === 0) assert.match(sent[0], /机器可能断线 · office server\n\n状态：已 80 分钟没有完成任务（上限 75 分钟）/);
+  }
+  assert.deepEqual(ticks, [0, 48]);
+  // A second outage on the same day is reported like the first one, and so is its end.
+  let now = NOW + 26 * 60 * MINUTE;
+  for (const [idle, text] of [[5, /恢复在线/], [90, /可能断线/], [5, /恢复在线/]]) {
+    now += 30 * MINUTE;
+    const minutesAgo = (NOW - now) / MINUTE + idle;
+    assert.match((await hostCheck([ended(minutesAgo)], now)).join(), text);
+  }
+  assert.match((await hostCheck([], now)).join(), /查不到它完成过的任务/);
+});
+
+test("an unsent machine alert is sent with the next check", async () => {
+  const down = async () => { throw new Error("Telegram sendMessage: 500"); };
+  await assert.rejects(hostCheck([ended(80)], NOW, { send: down }), /Telegram/);
+  assert.equal((await hostCheck([ended(80)], NOW + 30 * MINUTE)).length, 1);
+});
+
+test("machine rules and daily rules are checked separately, and a bad machine rule fails", async () => {
+  const rules = { "scan.yml": HOST };
+  assert.deepEqual(await check({ runs: [], overrides: { "acme/app": { run_watch: rules } } }), []);
+  assert.deepEqual(await hostCheck([], NOW, { rules: { "scan.yml": RULE } }), []);
+  for (const wrong of [{ max_idle_minutes: 75 }, { ...HOST, max_idle_minutes: 0 }, { ...HOST, host: "a\nb" }, { ...HOST, ...RULE }]) {
+    await assert.rejects(hostCheck([ended(5)], NOW, { rules: { "scan.yml": wrong } }), /invalid run_watch/);
+  }
+});
+
+test("the router checks machines twice an hour", async () => {
+  const realFetch = globalThis.fetch;
+  const texts = [];
+  let options;
+  globalThis.fetch = async (url, init) => {
+    if (url.startsWith("https://api.telegram.org/")) {
+      texts.push(JSON.parse(init.body).text);
+      return Response.json({ ok: true });
+    }
+    if (url.endsWith("/dispatches")) return new Response(null, { status: 204 });
+    if (url.includes("autoland.yml")) return Response.json({ workflow_runs: [{ conclusion: "success", updated_at: new Date().toISOString() }] });
+    return github(options)(url);
+  };
+  const tick = async (minutes, next) => {
+    options = { overrides: { "acme/app": { run_watch: { "scan.yml": HOST } } }, ...next };
+    texts.length = 0;
+    await worker.scheduled({ cron: "7,37 * * * *", scheduledTime: NOW + minutes * MINUTE }, env);
+    return texts.join("\n");
+  };
+  try {
+    assert.match(await tick(90, { runs: [ended(0)] }), /机器可能断线 · office server/);
+    assert.match(await tick(120, { runs: [ended(-100)] }), /机器恢复在线/);
+    const broken = { failRepo: "acme/app/actions" };
+    assert.equal(await tick(150, broken), "");
+    assert.match(await tick(180, broken), /机器在线检查失败[\s\S]*GitHub HTTP 502/);
+  } finally {
+    globalThis.fetch = realFetch;
   }
 });
 
