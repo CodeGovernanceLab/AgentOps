@@ -1,4 +1,5 @@
 """The limits that hold back unattended merging (gates/merge_limits.py)."""
+import json
 import unittest
 from datetime import datetime, timedelta, timezone
 
