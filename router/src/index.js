@@ -392,7 +392,7 @@ async function deliverDecision(env, card, locale, interactive) {
     try {
       const batch = await maybeBatchCard(env, card, { locale });
       if (batch?.closed) return false;
-      if (batch?.handled && batch.batch.items.some(it =>
+      if (batch?.held || batch?.handled && batch.batch.items.some(it =>
         it.repo === card.meta.repo && it.pr === card.meta.pr && it.head === card.meta.head_sha)) return true;
       afterSend = batch?.afterSend;
     } catch (err) {

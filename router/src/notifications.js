@@ -23,9 +23,9 @@ export function buildSilentCard(payload, coordinatorLogin = DEFAULT_COORDINATOR_
 async function joinBatch(env, card, interactive, locale, fetchImpl) {
   if (!interactive) return {};
   try {
-    const { handled, batch, afterSend, closed } = await maybeBatchCard(env, { ...card, silent: true }, { locale, fetchImpl });
+    const { handled, held, batch, afterSend, closed } = await maybeBatchCard(env, { ...card, silent: true }, { locale, fetchImpl });
     const { repo, pr, head_sha: head } = card.meta;
-    const shown = handled && batch.items.some(it => it.repo === repo && it.pr === pr && it.head === head);
+    const shown = held || handled && batch.items.some(it => it.repo === repo && it.pr === pr && it.head === head);
     return { afterSend, done: closed || shown };
   } catch {
     console.warn("silent batch failed");

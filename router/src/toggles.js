@@ -39,14 +39,19 @@ export function toggleSummary(receipts, zh) {
   return lines.join("\n");
 }
 
+// Everything in this object shares one alarm, so a later time never replaces an earlier one.
+export async function armBy(storage, at) {
+  const alarm = await storage.getAlarm();
+  if (!alarm || alarm > at) await storage.setAlarm(at);
+}
+
 export async function queueToggle(storage, receipt, now) {
   const end = (Math.floor(now / WINDOW) + 1) * WINDOW;
   const key = "ops:" + end;
   const pending = await storage.get(key) || {};
   pending[receipt.id] = receipt;
   await storage.put(key, pending);
-  const alarm = await storage.getAlarm();
-  if (!alarm || alarm > end) await storage.setAlarm(end);
+  await armBy(storage, end);
   return { ok: true };
 }
 
@@ -55,7 +60,7 @@ export async function flushToggles(storage, now, send) {
   for (const [key, entries] of windows) {
     const end = Number(key.slice(4));
     if (end > now) {
-      await storage.setAlarm(end);
+      await armBy(storage, end);
       break;
     }
     await send(Object.values(entries));
