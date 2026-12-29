@@ -19,6 +19,6 @@ export function stepSignal(previous, failed, nowMs, threshold) {
     state: { ...FRESH, lastAlertDay: cur.lastAlertDay },
     result: recovered
       ? { action: "recover", priorFailures: cur.failures, threshold }
-      : { action: "suppress", priorFailures: 0, threshold },
+      : { action: "suppress", priorFailures: cur.failures, threshold },
   };
 }
