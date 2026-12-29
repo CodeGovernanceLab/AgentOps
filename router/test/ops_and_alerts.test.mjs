@@ -205,7 +205,6 @@ test("scheduled dispatches autoland-health every 30m and isolates failure from h
       if (url.includes("/actions/workflows/autoland.yml/runs")) {
         return new Response(JSON.stringify({ workflow_runs: [{ conclusion: "success", updated_at: recentSuccess }] }), { status: 200 });
       }
-      if (url.endsWith("/autoland/policy-overrides.json")) return Response.json({ content: btoa("{}") });
       if (url.endsWith("/dispatches")) {
         dispatches.push(body);
         if (failHealth && body?.event_type === "autoland-health") {

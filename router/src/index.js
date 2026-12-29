@@ -23,7 +23,7 @@ export { resolveDeploymentApprovalAlert } from "./deploy_lookup.js";
 import { maybeBatchCard } from "./batch.js";
 import { ApprovalBatchStore, batchStoreClient } from "./batch_store.js";
 import { evaluateCronSignal } from "./cron_signal.js";
-import { scheduledHostWatch, scheduledRunWatch } from "./run_watch.js";
+import { scheduledRunWatch } from "./run_watch.js";
 export { resetRuntimeAlertState } from "./cron_signal.js";
 import {
   buildDecisionCardPayload,
@@ -477,7 +477,6 @@ export default {
       await scheduledRunWatch(env, nowMs, sendTelegramAlert);
       reconcileError = await scheduledReconcile(env, cron, nowMs);
     }
-    if (runHealth) await scheduledHostWatch(env, nowMs, sendTelegramAlert);
     if (healthError || reconcileError) throw healthError || reconcileError;
   },
 };
