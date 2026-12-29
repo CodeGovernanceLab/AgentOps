@@ -1,3 +1,4 @@
+import { briefLead } from "./brief.js";
 import { batchStoreClient, MAX_BATCH_ITEMS } from "./batch_store.js";
 import { batchItem, dailyBatch, maybeBatchCard, updatePrCards, validateReadyPr } from "./batch.js";
 import { buildDecisionCardPayload, buildInitialKeyboard, decisionCard, resolveLocale, resolveOwnerPat, tgApi } from "./telegram.js";
@@ -98,7 +99,7 @@ export async function updateNotifications(event, payload, env, fetchImpl = fetch
 }
 
 async function inspectDaily(env, item, locale, fetchImpl) {
-  const { repo, number: pr, head_sha, tier, title, reason, required, stale } = item;
+  const { repo, number: pr, head_sha, tier, title, brief, reason, required, stale } = item;
   if (!allowed(env, repo) || !Number.isSafeInteger(pr) || pr < 1 || !/^[0-9a-f]{40}$/.test(head_sha)
     || !["RED", "YELLOW"].includes(tier) || !Array.isArray(required)) return null;
   const pat = resolveOwnerPat(env, repo);
@@ -106,10 +107,10 @@ async function inspectDaily(env, item, locale, fetchImpl) {
   const live = await validateReadyPr(fetchImpl, pat, { repo, pr, head: head_sha, required, stale, daily: true }, locale, env);
   if (live.reason === "api_error") return null;
   if (!live.ok && live.reason !== "deploy") return { skip: true };
-  if (stale) return dailyRenewal(env, item, fetchImpl);
+  if (stale) return dailyRenewal(env, item, locale, fetchImpl);
   const deploy = item.deploy || live.reason === "deploy";
   const card = decisionCard({
-    meta: { repo, pr, head_sha, deploy }, tier, repo, pr, title, reason, locale,
+    meta: { repo, pr, head_sha, deploy }, tier, repo, pr, title, brief, reason, locale,
     url: "https://github.com/" + repo + "/pull/" + pr, canApprove: true, isPr: true, interactive: true,
   });
   const delivery = await reserveDecision(env, card.meta, card.heading, fetchImpl);
@@ -117,12 +118,12 @@ async function inspectDaily(env, item, locale, fetchImpl) {
   return { card: { ...card, required, daily: true }, delivery };
 }
 
-async function dailyRenewal(env, item, fetchImpl) {
+async function dailyRenewal(env, item, locale, fetchImpl) {
   const { repo, number: pr, head_sha: head } = item;
   const api = ownerApi(env, repo, fetchImpl);
   const live = await inspectOwnerPr(env, api, { repo, pr, head });
   if (live?.kind !== "renew") return null;
-  await publishOwnerCard(env, live, fetchImpl);
+  await publishOwnerCard(env, { ...live, title: briefLead(item.brief, locale) || live.title }, fetchImpl);
   return { skip: true };
 }
 

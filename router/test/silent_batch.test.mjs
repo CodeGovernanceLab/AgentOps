@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { ApprovalBatchStore, buildDecisionCardPayload } from "../src/index.js";
-import { deliverSilentCard } from "../src/notifications.js";
+import { daily, deliverSilentCard } from "../src/notifications.js";
 import { maybeBatchCard } from "../src/batch.js";
 
 const head = pr => String(pr).repeat(40);
@@ -137,4 +138,18 @@ test("a pull request that no longer fits into the shared card gets its own card"
   for (let n = 1; n <= 9; n++) await silent(env, world, n);
   assert.match(world.sends().at(-1).text, /app #9/);
   assert.match(world.sends().at(-1).reply_markup.inline_keyboard[0][0].callback_data, /^a2:a:/);
+});
+
+test("a Chinese daily card leads with the brief and keeps the title without one", async () => {
+  for (const [brief, lead] of [["1) 收紧下单限额。 2) 风险：正常订单可能被拒；可一键回滚", "收紧下单限额"], ["", "Change 1"]]) {
+    const env = { ...makeEnv(), TELEGRAM_LOCALE: "zh" };
+    const world = makeWorld();
+    const item = { repo: "acme/app", number: 1, head_sha: head(1), tier: "RED", title: "Change 1", brief, reason: "rule", required: ["tests"] };
+    const body = JSON.stringify({ ts: Math.floor(Date.now() / 1000), chat: "1001", items: [item] });
+    const signature = "sha256=" + createHmac("sha256", env.TELEGRAM_BOT_TOKEN).update("agentops-daily\n" + body).digest("hex");
+    const request = new Request("https://router.example/daily", { method: "POST", body, headers: { "x-agentops-digest": signature } });
+    assert.deepEqual((await (await daily(request, env, world.fetchImpl)).json()).handled, [0]);
+    assert.equal(world.sends()[0].text.split("\n")[1], lead);
+    assert.equal(/最坏情况：正常订单可能被拒$/m.test(world.sends()[0].text), Boolean(brief));
+  }
 });
