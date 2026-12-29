@@ -114,7 +114,7 @@ async function inspectDaily(env, item, locale, fetchImpl) {
   });
   const delivery = await reserveDecision(env, card.meta, card.heading, fetchImpl);
   if (!delivery) return { skip: true };
-  return { card: { ...card, required, daily: true }, single: deploy, delivery };
+  return { card: { ...card, required, daily: true }, delivery };
 }
 
 async function dailyRenewal(env, item, fetchImpl) {
@@ -154,7 +154,7 @@ async function sendDaily(env, store, items, now, fetchImpl) {
     const entry = await inspectDaily(env, item, locale, fetchImpl).catch(() => null);
     if (!entry) continue;
     if (entry.skip) handled.push(index);
-    else (entry.single ? singles : batch).push({ index, ...entry });
+    else batch.push({ index, ...entry });
   }
   if (batch.length >= 2) {
     try {

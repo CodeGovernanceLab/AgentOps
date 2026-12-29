@@ -57,7 +57,6 @@ export class BatchStoreCore {
       case "pool_set_msg": return this.run(() => this.poolSetMsg(a.key, a.head, a.messageId, a.chatId));
       case "pool_remove": return this.run(() => this.poolRemove(a.keys, a.heads));
       case "pool_mark_skipped": return this.run(() => this.poolMarkSkipped(a.key, a.head, a.item));
-      case "deploy_revoke": return this.run(() => this.deployRevoke(a.key, a.nowSec));
       default: return this.callBatch(op, a);
     }
   }
@@ -173,19 +172,6 @@ export class BatchStoreCore {
     return { ok: true };
   }
 
-  // A deploy marker appeared for a candidate: drop it from the pool and from the active batch
-  // (marked skipped, version bumped so older confirms are rejected).
-  async deployRevoke(key, nowSec) {
-    await this.storage.delete(POOL_PREFIX + key);
-    const id = await this.storage.get(ACTIVE_KEY);
-    const b = id ? await this.storage.get(BATCH_PREFIX + id) : null;
-    if (!b || b.used || nowSec > b.exp) return { ok: true, batch: null, changed: false };
-    if (!b.items.some((i) => i.key === key && !i.skipped)) return { ok: true, batch: b, changed: false };
-    const next = { ...b, ver: b.ver + 1, items: b.items.map((i) => (i.key === key ? { ...i, skipped: true, revoked: true } : i)) };
-    await this.storage.put(BATCH_PREFIX + id, next);
-    return { ok: true, batch: next, changed: true };
-  }
-
   // ---- batches ----
   async batchActive(nowSec) {
     const id = await this.storage.get(ACTIVE_KEY);
@@ -229,8 +215,9 @@ export class BatchStoreCore {
       const idx = b.items.findIndex((x) => x.key === it.key);
       if (idx >= 0) {
         const cur = b.items[idx];
-        if (cur.head === it.head) continue; // unchanged, and a skipped item stays skipped for that head
-        b.items[idx] = { ...it, skipped: false };
+        const same = cur.head === it.head;
+        if (same && (cur.deploy || !it.deploy)) continue; // unchanged, and a skipped item stays skipped for that head
+        b.items[idx] = same ? { ...cur, deploy: true } : { ...it, skipped: false };
         changed = true;
       } else if (b.items.length < MAX_BATCH_ITEMS) {
         b.items.push({ ...it, skipped: false });
