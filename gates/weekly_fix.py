@@ -26,6 +26,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from gates.fix_runner_supply import classify_runner_failure
+from gates.merge_limits import REVERT_PREFIX
 from gates.review_receipt import extract_codex_badge_severities
 from gates.tier_patterns import _is_governance_path, matches_unattended_funds_deny_list
 
@@ -50,21 +51,26 @@ def off_limits(path: str) -> bool:
     return bool(OFF_LIMITS_RE.search(clean)) or _is_governance_path(clean) or matches_unattended_funds_deny_list(clean)
 
 
-def is_weekly_pr(pr: dict, autofix_slug: str) -> bool:
-    """True for a repair pull request opened by the autofix App itself, never for a look-alike."""
+def _opened_by_app(pr: dict, slug: str, prefix: str) -> bool:
     user, head = pr.get("user") or {}, pr.get("head") or {}
     base_repo = ((pr.get("base") or {}).get("repo") or {}).get("full_name")
-    return (user.get("type") == "Bot" and user.get("login") == f"{autofix_slug}[bot]"
-            and str(head.get("ref") or "").startswith(BRANCH_PREFIX)
+    return (user.get("type") == "Bot" and user.get("login") == f"{slug}[bot]"
+            and str(head.get("ref") or "").startswith(prefix)
             and (base_repo is None or (head.get("repo") or {}).get("full_name") == base_repo))
 
 
-def accepts_author(coordinator, pr: dict) -> bool:
-    """Autoland handles known authors, plus the autofix App on its weekly branches only.
+def is_weekly_pr(pr: dict, autofix_slug: str) -> bool:
+    """True for a repair pull request opened by the autofix App itself, never for a look-alike."""
+    return _opened_by_app(pr, autofix_slug, BRANCH_PREFIX)
 
-    The App is not a known author: that would also let it request workflow runs.
+
+def accepts_author(coordinator, pr: dict) -> bool:
+    """Autoland handles known authors, plus the autofix App on its weekly branches and its own reverts.
+
+    The Apps are not known authors: that would also let them request workflow runs.
     """
-    return coordinator.is_author(pr.get("user") or {}) or is_weekly_pr(pr, coordinator.autofix)
+    return (coordinator.is_author(pr.get("user") or {}) or is_weekly_pr(pr, coordinator.autofix)
+            or _opened_by_app(pr, coordinator.coordinator, REVERT_PREFIX))
 
 
 def repaired_recently(gh, repo: str, autofix_slug: str, now: datetime) -> bool:

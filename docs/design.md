@@ -57,6 +57,7 @@ opened ──> checks + review ──> green ───────────�
   and the daily digest repeats those still open. `GREEN` PRs never send a card
   and appear only in the weekly report.
 - `do-not-merge/hold`: set by a person; the Coordinator never merges a held PR.
+- [Limits on unattended merging](#limits-on-unattended-merging) can hold a PR that is ready.
 - Autoland acts for the authors in `AGENTOPS_AUTHORS` (default: the Builder
   App). Adding a user account covers pull requests agents opened under it before
   the Builder identity existed; that account keeps drafts or `do-not-merge/hold`
@@ -92,6 +93,29 @@ cleanup.
 GitHub cannot update PRs and refs atomically. A reopen can race the last
 check, and a job timeout stops cleanup immediately, even during recovery.
 If the branch is missing, use **Restore branch** on the PR page.
+
+## Limits on unattended merging
+
+Three limits (`gates/merge_limits.py`) hold a ready PR back, also one the Owner approved. A hold is
+noted once in the state comment, asks nobody, and ends by itself.
+
+- **Stop switch.** One pinned Telegram message stops and restarts merging in all repositories. See
+  [router.md](router.md#stop-switch). When the switch cannot be read, nothing merges and the sweep
+  fails, which the router reports. A PR already handed to a GitHub merge queue is not called back.
+- **Red default branch.** Autoland reads the newest result of each required check on the last five
+  commits of the default branch. While one is a failure, a PR merges only when it contains the newest
+  commit, so a repair can get in. Cancelled and running checks do not count, and neither do checks
+  that are not required. A repository without required checks has no such brake.
+- **New versions.** A Dependabot PR waits until each proposed version is `dependabot_min_age_days`
+  (default 3) old, counted from the first proposal. Versions from the organizations in
+  `AGENTOPS_OWNERS` do not wait. Security updates cannot be told apart, so they wait as well, unless
+  the Owner approves the PR. A lower value counts as a loosened rule.
+
+The hourly sweep also looks for the merge that broke a default branch. It runs the failed jobs once
+more. When they fail again, and an earlier commit passed, it opens GitHub's own revert of that merge.
+Only merges by the Coordinator are reverted, each at most once, and a revert is never reverted. The
+revert is an ordinary PR with the same checks and tiers. If GitHub refuses it (a conflict, or workflow
+files), the Owner gets one message.
 
 ## Ownership and leases
 
@@ -240,6 +264,8 @@ With `dependabot[bot]` in `AGENTOPS_AUTHORS`:
   checks go to `agent:needs-fix`, so any developer agent adapts the code to the
   new version on the same branch; no progress escalates as usual. A repository
   that wants the owner to decide majors sets `dependabot_major: owner`.
+- All of them first wait `dependabot_min_age_days`
+  (see [Limits on unattended merging](#limits-on-unattended-merging)).
 
 ## Escalation and three-tier Owner notifications
 
