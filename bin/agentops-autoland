@@ -149,6 +149,7 @@ from gates.owner_carry import carried_forward, carried_note, normalized_patch_id
 from gates.ops_notifications import OpsNotice, format_disable_alert
 from gates.gateway_client import call_gateway_review
 from gates.merge_limits import MIN_AGE_DAYS, hold_merge, hold_new_version, repair_branches
+from gates.merge_refusal import merge_refused
 from gates.pr_files import settled_files
 from gates.private_gate import load_private_gate
 from gates.weekly_fix import accepts_author
@@ -2485,24 +2486,7 @@ class Coordinator:
             st["merged_at"] = iso(now())
             self.save_state(gh, repo, n, cid, st, f"merged `{sha[:7]}` (tier: {tier}){carried_note(st.get('owner_approval_carried'), sha)}")
             return self.say(repo, n, f"merged {((data or {}).get('sha') or sha)[:8]} ({tier})")
-        if status == 405:  # requirements not met yet (checks, labels, rules, or merge queue):
-            err_msg = str((data or {}).get("message") or "") if isinstance(data, dict) else ""
-            if "merge queue" in err_msg.lower() and pr.get("node_id"):
-                return self.enqueue_merge_queue(gh, repo, n, pr, labels, cid, st, pol)
-            return self.waiting(gh, repo, n, labels, cid, st, pol, "GitHub reports merge requirements not met (405)")
-        if status == 403:
-            workflow_files = [
-                p for p in (f.get("filename") for f in pr_files)
-                if p and (p == ".github/workflows" or p.startswith(".github/workflows/"))
-            ]
-            if workflow_files:
-                return self.escalate(gh, repo, n, labels, cid, st, workflow_reason, workflow_files[:5], context=card_ctx)
-        refusals = st.setdefault("refusals", {})
-        refusals[sha] = refusals.get(sha, 0) + 1
-        if refusals[sha] >= 3:
-            return self.escalate(gh, repo, n, labels, cid, st, f"GitHub refused the merge {refusals[sha]} times ({status})", context=card_ctx)
-        self.save_state(gh, repo, n, cid, st, f"merge refused ({status}); retrying on the next event")
-        return self.say(repo, n, f"merge refused ({status}); will retry on the next event")
+        return merge_refused(self, gh, repo, n, pr, labels, cid, st, pol, status, data, pr_files, workflow_reason, card_ctx)
 
     def enqueue_merge_queue(self, gh, repo, n, pr, labels, cid, st, pol):
         """Enqueue a green PR into GitHub Merge Queue via GraphQL enqueuePullRequest bound to head SHA."""

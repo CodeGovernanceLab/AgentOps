@@ -144,8 +144,15 @@ async function changesWorkflow(api, number) {
   }
 }
 
+// Autoland may pass the review rule and normally merges by itself right after the approval.
+// The Owner is needed only when GitHub refused that merge.
+function autolandMerges(item, state) {
+  return state._head === item.head && state.merge_refused_head !== item.head;
+}
+
 async function manualReason(api, pr, item, ci, state) {
-  if ((pr.mergeable_state === "blocked" || item.retryReview) && pr.user?.type === "Bot" && ci.review) return "review";
+  const blocked = pr.mergeable_state === "blocked" && !autolandMerges(item, state);
+  if ((blocked || item.retryReview) && pr.user?.type === "Bot" && ci.review) return "review";
   const reason = state.escalated_head === item.head ? state.escalated : "";
   if (/new governance policy/i.test(reason)) return "manual";
   const files = await api.pages("pulls/" + item.pr + "/files");
