@@ -11,6 +11,11 @@ on:
       - "router/**"
       - ".github/workflows/router-deploy.yml"
   workflow_dispatch:
+    inputs:
+      connect:
+        description: Do not deploy; point the GitHub App and the Telegram bot at the router in ROUTER_URL
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -22,7 +27,7 @@ concurrency:
 jobs:
   deploy:
     name: Deploy router
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && !inputs.connect
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: router-production
@@ -88,3 +93,23 @@ jobs:
           if [ -n "${OWNER_APPROVAL_PATS:-}" ]; then
             printf '%s' "$OWNER_APPROVAL_PATS" | $W secret put OWNER_APPROVAL_PATS
           fi
+
+  connect:
+    name: Connect router
+    if: github.ref == 'refs/heads/main' && inputs.connect
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: router-production
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Point the GitHub App and the Telegram bot at the router
+        env:
+          ROUTER_URL: ${{ secrets.ROUTER_URL }}
+          ROUTER_WEBHOOK_SECRET: ${{ secrets.ROUTER_WEBHOOK_SECRET }}
+          ROUTER_COORDINATOR_PRIVATE_KEY: ${{ secrets.ROUTER_COORDINATOR_PRIVATE_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
+          COORDINATOR_APP_ID: ${{ vars.AGENTOPS_COORDINATOR_APP_ID }}
+        run: node router/connect.mjs
