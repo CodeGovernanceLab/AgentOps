@@ -309,13 +309,15 @@ Changes are judged by their effect (`gates/owner_scope.py`, `gates/workflow_effe
 same rules in every repository, new ones included. The Owner decides what moves real money, gives new
 access, deletes data, loosens a rule, or goes live without a way back. What does none of that merges
 once its checks pass, and the weekly fix run and the monthly audit look at it afterwards. What the
-rules cannot tell stays `RED`.
+rules cannot tell stays `RED`. While GitHub has not listed all changed files, or when nothing changes
+any more, Autoland waits instead of asking (`gates/pr_files.py`); after `stuck.max_hours` it asks.
 
 - Words like `limit`, `approval` or `login` count only in funds-path repositories. Elsewhere they are
   ordinary code. Key files, `.env` files, permission files and new cloud grants count everywhere.
 - A workflow change needs the Owner when the workflow
   - gains a secret, a write permission, an environment, an own runner, code of a new third party, or,
-    while it holds access, a trigger that starts unreviewed code;
+    while it holds access, a trigger that starts unreviewed code (a workflow that already held a secret
+    or an environment may exchange one own runner for another);
   - loses its permission limit, its environment, or a condition on who or which branch may start it;
   - checks pull requests less than before, or is a deleted check;
   - deploys in a funds-path repository, or is named there after orders or money.

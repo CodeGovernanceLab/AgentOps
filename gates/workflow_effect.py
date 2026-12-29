@@ -3,7 +3,8 @@
 The same rules apply in every repository. A workflow change needs the Owner when the workflow
 
 - gains access: a secret, an environment, a write permission, a runner of our own, code of a
-  third party, or a trigger that starts unreviewed code with the access it already has;
+  third party, or a trigger that starts unreviewed code with the access it already has. A workflow
+  that already held a secret or an environment may exchange one own runner for another;
 - loses a guard: its environment, its permission limit, or a condition on who or which branch
   may start it while it holds access;
 - checks pull requests less than before;
@@ -213,8 +214,16 @@ def _on_funds_path(paths: list[str], texts) -> tuple[str, str] | None:
     return None
 
 
+def _moved_runner(before: dict, after: dict) -> bool:
+    """True when own runners were only exchanged in a workflow that was trusted with credentials before."""
+    old, new = before["own runner"], after["own runner"]
+    return len(new - old) <= len(old - new) and bool(before["secret"] or before["environment"])
+
+
 def _gains(before: dict, after: dict, base_text: str, head_text: str) -> str:
     for kind in after:
+        if kind == "own runner" and _moved_runner(before, after):
+            continue
         if gained := after[kind] - before[kind]:
             return f"gains the {kind} `{sorted(gained)[0][:60]}`"
     if any(after.values()):

@@ -13,7 +13,8 @@ function refusal(res, prefix = "❌ ") {
 }
 
 function unchangedPr(pr, card, approved) {
-  if (!eligible(pr, card) || pr.base.sha !== card.base || pr.base.ref !== card.ref) return false;
+  if (!eligible(pr, card) || pr.base.ref !== card.ref) return false;
+  if (card.kind !== "renew" && pr.base.sha !== card.base) return false;
   if (card.kind === "update" && !["blocked", "behind"].includes(pr.mergeable_state)) return false;
   const labels = pr.labels.map(l => l.name.toLowerCase()).sort();
   if (approved) return labels.includes("owner-approved") && labels.join("\n") === card.labels;

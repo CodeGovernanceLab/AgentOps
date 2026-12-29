@@ -224,7 +224,9 @@ using the configured Coordinator App ID and matching bot slug.
   for a manual update. Autoland retains responsibility for same-diff carry.
 - **Renew approval** is a separate two-step action for a stale Owner label.
   The confirmation explicitly replaces the previous label event. The router
-  rechecks the head and hold between removal and reapplication. If interrupted
+  rechecks the head and hold between removal and reapplication. A base branch that
+  moved on does not matter here: the approval belongs to the head, and Autoland
+  updates the branch and carries it over the same diff. If interrupted
   after removal, the PR can remain unapproved. Ordinary and batch approvals
   continue to add the label only.
 - **Review & merge** appears for a newly added governance policy or a blocked

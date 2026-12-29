@@ -271,6 +271,17 @@ class OwnerScopeTests(unittest.TestCase):
             with self.subTest(new=new):
                 self.assertEqual(self.workflow(old, new, base=self.HELD), want)
 
+    def test_only_a_trusted_workflow_may_change_its_own_runner(self):
+        job, held = "    runs-on: old-name\n", self.HELD.replace("runs-on: ubuntu-latest", "runs-on: old-name")
+        plain = held.replace("    environment: site\n    env:\n      KEY: ${{ secrets.KEY }}\n", "")
+        two = "    runs-on: new-name\n    steps:\n      - run: python3 collect.py\n  b:\n    runs-on: third\n"
+        for base, new, want in ((held, "    runs-on: new-name\n", "YELLOW"), (held, "    runs-on: [self-hosted, new-name]\n", "YELLOW"),
+                                (held, "    runs-on: ubuntu-latest\n", "YELLOW"), (held, two, "RED"),
+                                (plain, "    runs-on: new-name\n", "RED"), (self.HELD, "    runs-on: new-name\n", "RED"),
+                                (held, "    runs-on: new-name\n    env:\n      B: ${{ secrets.B }}\n", "RED")):
+            with self.subTest(new=new, base=base):
+                self.assertEqual(self.workflow(job if job in base else "    runs-on: ubuntu-latest\n", new, base=base), want)
+
     def test_workflow_that_loses_a_guard_needs_the_owner(self):
         for old, new, want in (
             ("permissions:\n  contents: read\n", "", "RED"), ("    environment: site\n", "", "RED"),

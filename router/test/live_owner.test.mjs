@@ -134,12 +134,7 @@ for (const [name, change] of Object.entries({
 for (const [name, change] of Object.entries({
   "wrong branch": w => { w.data.branch.name = "release"; },
   "invalid tip": w => { w.data.branch.commit.sha = "main"; },
-  "no commits behind": w => { w.behind = 0; },
   "failed tests": w => { w.data["check-runs"].check_runs.find(r => r.name === "test").conclusion = "failure"; },
-  "required cancelled job": w => {
-    w.data.branch.protection = { required_status_checks: { contexts: ["Evaluate PR governance"] } };
-  },
-  "untrusted gate": w => { w.data.statuses[0].creator.login = "other"; },
   "wrong approval actor": w => { w.env.OWNER_LOGIN = "other"; },
 })) {
   test("no update on " + name, async t => {
@@ -147,6 +142,24 @@ for (const [name, change] of Object.entries({
     change(w);
     await w.label();
     assert.equal(w.telegram.length, 0);
+    assert.equal(w.writes.length, 0);
+  });
+}
+
+// The base branch moved on, but nothing says that this branch must be updated. The Owner can
+// still renew the approval: it only writes the label, and all merge checks follow after it.
+for (const [name, change] of Object.entries({
+  "no commits behind": w => { w.behind = 0; },
+  "required cancelled job": w => {
+    w.data.branch.protection = { required_status_checks: { contexts: ["Evaluate PR governance"] } };
+  },
+  "untrusted gate": w => { w.data.statuses[0].creator.login = "other"; },
+})) {
+  test("renewal instead of an update on " + name, async t => {
+    const w = replay(t, 1107);
+    change(w);
+    await w.label();
+    oneCard(w, "✅ 重新批准");
     assert.equal(w.writes.length, 0);
   });
 }
@@ -164,7 +177,7 @@ test("owner_notify_skip logs structured reason for deduped and no_action", async
 
   logs.length = 0;
   const w2 = replay(t, 1107);
-  w2.behind = 0;
+  w2.data.branch.name = "release";
   await w2.label();
   assert.ok(logs.some(line => line.includes("owner_notify_skip") && line.includes("reason=no_action")));
 });
