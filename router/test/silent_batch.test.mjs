@@ -113,14 +113,15 @@ test("an urgent card that joins a silent batch is announced with a new message",
   assert.equal(world.sends().length, 3);
 });
 
-test("deployments stay single, closed ones send nothing, and a failed batch falls back to a single card", async () => {
+test("a release shares the card with a note, closed ones send nothing, and a failed batch falls back to a single card", async () => {
   const env = makeEnv();
   const world = makeWorld({ closed: [3] });
   await silent(env, world, 1);
   await silent(env, world, 2, { deploy: true });
   await silent(env, world, 3);
   assert.equal(world.sends().length, 2);
-  assert.ok(world.sends().every(m => !/Batch approval/.test(m.text)));
+  assert.match(world.sends()[1].text, /Batch approval/);
+  assert.match(world.sends()[1].text, /app #2 .*goes live after the merge/);
 
   const broken = makeWorld({ failBatch: true });
   const env2 = makeEnv();
@@ -128,4 +129,12 @@ test("deployments stay single, closed ones send nothing, and a failed batch fall
   assert.equal(await silent(env2, broken, 2), true);
   assert.match(broken.sends()[1].text, /app #2/);
   assert.match(broken.sends()[1].reply_markup.inline_keyboard[0][0].callback_data, /^a2:a:/);
+});
+
+test("a pull request that no longer fits into the shared card gets its own card", async () => {
+  const env = makeEnv();
+  const world = makeWorld();
+  for (let n = 1; n <= 9; n++) await silent(env, world, n);
+  assert.match(world.sends().at(-1).text, /app #9/);
+  assert.match(world.sends().at(-1).reply_markup.inline_keyboard[0][0].callback_data, /^a2:a:/);
 });

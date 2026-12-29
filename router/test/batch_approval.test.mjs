@@ -381,7 +381,7 @@ test("a single READY PR keeps today's single card and no batch is created", asyn
   }
 });
 
-test("PRs that are not READY (hold, red CI, deploy-flagged, no store/PAT) never join a batch", async () => {
+test("PRs that are not READY (hold, red CI, no store/PAT) never join a batch", async () => {
   for (const [label, prep, extra] of [
     ["hold", (w) => w.prs.get("acme/app#2").labels.push("do-not-merge/hold"), {}],
     ["red CI", (w) => { w.prs.get("acme/app#2").ci = "red"; }, {}],
@@ -399,13 +399,6 @@ test("PRs that are not READY (hold, red CI, deploy-flagged, no store/PAT) never 
     assert.equal(out.handled, false, label);
     assert.equal(world.tg.filter(([m]) => m === "sendMessage").length, 0, label);
   }
-  const world = makeWorld();
-  world.addPr("acme/app", 1);
-  world.addPr("acme/app", 2, { head: sha("b") });
-  const env = baseEnv({ APPROVAL_BATCH_STORE: makeStoreNs() });
-  await maybeBatchCard(env, cardFor("acme/app", 1, sha("a")), { fetchImpl: world.fetchImpl, nowSec: NOW });
-  const dep = await maybeBatchCard(env, cardFor("acme/app", 2, sha("b"), { deploy: true }), { fetchImpl: world.fetchImpl, nowSec: NOW + 1 });
-  assert.equal(dep.handled, false, "deploy-flagged PRs keep their single card with the deploy warning");
 });
 
 test("Skip removes one item from the batch and it is not approved; changed batch invalidates old confirm", async () => {
@@ -489,25 +482,24 @@ test("buildBatchKeyboard offers per-item Skip plus one Approve all button", asyn
   assert.deepEqual(buttons(kb).map((b) => b.text), ["Skip b #1", "Skip b #3", "✅ Approve all 2"]);
 });
 
-test("B6: a deploy marker or label that appears after the item entered a batch revokes it and is re-checked at confirm", async () => {
+test("B6: a release joins the batch with a note, and one the card did not name is never approved", async () => {
   const marker = (n, head) => `<!-- agentops-decision {"ci_passed":true,"deploy":true,"head_sha":"${head}","pr":${n},"repo":"acme/app","tier":"RED","urgency":"immediate"} -->`;
 
-  // (a) a later deploy-flagged card for an item already in the active batch removes it and bumps the version.
+  // (a) a later release card for an item of the batch adds the note, and an older confirm is refused.
   const a = await setupTwo();
-  a.world.addPr("acme/app", 3, { head: sha("c") });
-  await maybeBatchCard(a.env, cardFor("acme/app", 3, sha("c")), { fetchImpl: a.world.fetchImpl, nowSec: NOW + 2, locale: "en" });
-  const oldAll = findBtn(a.world.tg.filter(([m]) => m === "editMessageText").at(-1)[1].reply_markup, /Approve all 3/);
+  const oldAll = findBtn(batchMessage(a.world).reply_markup, /Approve all 2/);
   const out = await maybeBatchCard(a.env, cardFor("acme/app", 2, sha("b"), { deploy: true }), { fetchImpl: a.world.fetchImpl, nowSec: NOW + 3, locale: "en" });
-  assert.equal(out.handled, false);
+  assert.equal(out.handled, true);
   const refreshed = a.world.tg.filter(([m]) => m === "editMessageText").at(-1)[1];
-  assert.match(refreshed.text, /2 PRs/);
-  assert.match(refreshed.text, /app #2 Skipped/);
+  assert.match(refreshed.text, /app #2 .* · goes live after the merge/);
+  assert.doesNotMatch(refreshed.text, /app #1 .*goes live/);
   const stale = await tap(a.env, a.world, oldAll.callback_data);
   assert.match(lastAnswer(stale.calls).text, /batch changed/i);
-  const all = findBtn(refreshed.reply_markup, /Approve all 2/);
-  const st = await tap(a.env, a.world, all.callback_data);
+  a.world.prs.get("acme/app#2").comments = [marker(2, sha("b"))];
+  const st = await tap(a.env, a.world, findBtn(refreshed.reply_markup, /Approve all 2/).callback_data);
+  assert.match(lastEdit(st.calls).text, /goes live after the merge/);
   await tap(a.env, a.world, findBtn(lastEdit(st.calls).reply_markup, /Confirm/).callback_data);
-  assert.deepEqual(a.world.writes.map((w) => w.pr), [1, 3]);
+  assert.deepEqual(a.world.writes.map((w) => w.pr), [1, 2]);
 
   // (b) a deploy label added after batching is skipped at confirm.
   const b = await setupTwo();
@@ -515,15 +507,22 @@ test("B6: a deploy marker or label that appears after the item entered a batch r
   b.world.prs.get("acme/app#2").labels.push("deploy-prod");
   const d1 = await tap(b.env, b.world, findBtn(lastEdit(s1.calls).reply_markup, /Confirm/).callback_data);
   assert.deepEqual(b.world.writes.map((w) => w.pr), [1]);
-  assert.match(lastEdit(d1.calls).text, /app #2 Skipped: deploy-marked/);
+  assert.match(lastEdit(d1.calls).text, /app #2 Skipped: merging releases it/);
 
-  // (c) a deploy-marked decision comment for the same head is skipped at confirm; one for an older head is ignored.
+  // (c) a release marker for the same head is skipped at confirm; one for an older head is ignored.
   const c = await setupTwo();
   const s2 = await tap(c.env, c.world, findBtn(batchMessage(c.world).reply_markup, /Approve all 2/).callback_data);
   c.world.prs.get("acme/app#1").comments = [marker(1, sha("e"))];
   c.world.prs.get("acme/app#2").comments = [marker(2, sha("b"))];
   await tap(c.env, c.world, findBtn(lastEdit(s2.calls).reply_markup, /Confirm/).callback_data);
   assert.deepEqual(c.world.writes.map((w) => w.pr), [1]);
+
+  // (d) the next card adds the note to an item whose release only shows on GitHub.
+  const d = await setupTwo();
+  d.world.prs.get("acme/app#1").labels.push("deploy-prod");
+  d.world.addPr("acme/app", 3, { head: sha("c") });
+  await maybeBatchCard(d.env, cardFor("acme/app", 3, sha("c")), { fetchImpl: d.world.fetchImpl, nowSec: NOW + 2, locale: "en" });
+  assert.match(d.world.tg.filter(([m]) => m === "editMessageText").at(-1)[1].text, /app #1 .* · goes live after the merge/);
 });
 
 test("signed daily digest batches current RED and escalated YELLOW only, with mandatory checks", async () => {

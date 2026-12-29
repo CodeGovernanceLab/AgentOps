@@ -49,13 +49,14 @@ const COPY = {
     btnCancel: "Cancel",
     confirmEffect: (n) => `Next step: Confirm all ${n} within 5 min`,
     skippedMark: "Skipped",
+    releases: " · goes live after the merge",
     resultHeader: (n, total) => `${n ? "✅" : "⚠️"} Batch result · ${n} of ${total} approved`,
     resultStatus: n => n ? "Status: Approved PRs merge after checks pass" : "Status: No PRs approved",
     approved: (ref, sha) => `· ${ref} Approved · ${sha}`,
     batchApproved: "✅ Approved in batch, awaiting checks",
     skipped: (ref, why) => `· ${ref} Skipped: ${why}`,
     reasons: {
-      deploy: "deploy-marked PR (single card only)",
+      deploy: "merging releases it, which this card did not say",
       closed: "PR is no longer open",
       head_changed: "head changed since this card",
       resolved: "no longer awaiting review",
@@ -87,13 +88,14 @@ const COPY = {
     btnCancel: "取消",
     confirmEffect: (n) => `下一步：5 分钟内确认批准这 ${n} 项`,
     skippedMark: "已跳过",
+    releases: " · 合并后会上线",
     resultHeader: (n, total) => `${n ? "✅" : "⚠️"} 批量审批 · 已批准 ${n}/${total} 项`,
     resultStatus: n => n ? "状态：已批准项待检查通过后自动合并" : "状态：本次未批准任何 PR",
     approved: (ref, sha) => `· ${ref} 已批准 · ${sha}`,
     batchApproved: "✅ 已在批量中批准，等待检查",
     skipped: (ref, why) => `· ${ref} 已跳过：${why}`,
     reasons: {
-      deploy: "涉及部署，请单独审批",
+      deploy: "合并后会上线，但卡片上没有写明",
       closed: "PR 已关闭",
       head_changed: "已有新提交",
       resolved: "已无需审批",
@@ -211,7 +213,8 @@ async function latestDecisionMarker(read, item) {
   return null;
 }
 
-// Returns {ok:true} or {ok:false, reason} with reason one of COPY.reasons keys.
+// Returns {ok:true} or {ok:false, reason} with reason one of COPY.reasons keys. The reason "deploy" means:
+// ready, but merging releases it and the item does not say so.
 export async function validateReadyPr(fetchImpl, pat, item, locale = "en", env = null) {
   let readToken;
   const fallbackToken = () => (readToken ||= coordinatorReadToken(env, item.repo, fetchImpl));
@@ -242,7 +245,7 @@ export async function validateReadyPr(fetchImpl, pat, item, locale = "en", env =
   const status = await read(`/repos/${item.repo}/commits/${item.head}/status?per_page=100`, "batch_commit_status");
   if (!runs.ok || !status.ok) return { ok: false, reason: "api_error" };
   if (!evaluateLiveCi(runs.data, status.data, item.required)) return { ok: false, reason: "ci_not_green" };
-  if (deploy || marker.deploy || item.deploy) return { ok: false, reason: "deploy" };
+  if ((deploy || marker.deploy) && !item.deploy) return { ok: false, reason: "deploy" };
   return { ok: true };
 }
 
@@ -252,7 +255,7 @@ export function batchItem(card, nowSec) {
   return {
     key: repo + "#" + pr, repo, pr, head, org: orgOf(repo),
     heading: card.heading, summary: clip(card.summary || card.text.split("\n")[0], 110),
-    risk: clip(card.risk || "", 90), daily: !!card.daily, quiet: !!card.silent, tier: card.tier, required: card.required || [],
+    risk: clip(card.risk || "", 90), daily: !!card.daily, quiet: !!card.silent, deploy: !!card.meta.deploy, tier: card.tier, required: card.required || [],
     ts: nowSec, exp: nowSec + INITIAL_TTL_SEC,
   };
 }
@@ -280,7 +283,7 @@ export function renderBatchText(batch, localeRaw, extra = []) {
     if (it.skipped) lines.push(ref + (it.status || t.skippedMark));
     else {
       const risk = risks.size > 1 && it.risk ? " · " + worst + displayLine(it.risk) : "";
-      lines.push(ref + displayLine(it.summary, 48) + risk + (confirming ? " · " + shortSha(it.head) : ""));
+      lines.push(ref + displayLine(it.summary, 48) + (it.deploy ? t.releases : "") + risk + (confirming ? " · " + shortSha(it.head) : ""));
     }
   }
   const more = batch.items.length - MAX_BATCH_ITEMS;
@@ -332,28 +335,6 @@ export async function updatePrCards(env, change, locale, fetchImpl, nowSec = Mat
   }
 }
 
-// Remove a deploy-marked PR from the pool and the active batch, and refresh the batch card.
-async function revokeDeploy(env, store, ref, fetchImpl, nowSec) {
-  const key = ref.key || `${ref.repo}#${ref.pr}`;
-  const res = await store.call("deploy_revoke", { key, nowSec });
-  const batch = res.batch;
-  const token = String(env.TELEGRAM_BOT_TOKEN || "").trim();
-  const secret = String(env.TELEGRAM_WEBHOOK_SECRET || "").trim();
-  const chat = String(env.TELEGRAM_CHAT_ID || "").trim();
-  if (!res.changed || !batch?.message_id || !token || !secret || !chat || String(batch.chat_id) !== chat) return;
-  const locale = resolveLocale(env.TELEGRAM_LOCALE);
-  const left = activeItems(batch).length;
-  try {
-    await tgApi(fetchImpl, token, "editMessageText", {
-      chat_id: chat,
-      message_id: batch.message_id,
-      text: renderBatchText(batch, locale),
-      disable_web_page_preview: true,
-      reply_markup: left ? await buildBatchKeyboard(batch, secret, locale, nowSec) : { inline_keyboard: [] },
-    });
-  } catch { console.warn("Batch refresh failed"); }
-}
-
 // ---- forming / updating the batch when a READY card arrives ----
 // Returns {handled:true} when the batch card was sent/updated (caller must NOT send the single card);
 // otherwise {handled:false, afterSend(messageId)} so the single card can be remembered for later batching.
@@ -364,18 +345,17 @@ export async function maybeBatchCard(env, card, opts = {}) {
   const secret = String(env.TELEGRAM_WEBHOOK_SECRET || "").trim();
   const meta = card?.meta;
   const none = { handled: false };
-  if (store && secret && meta && meta.deploy) await revokeDeploy(env, store, meta, fetchImpl, nowSec);
-  if (!store || !secret || !meta || !card.isPr || !card.canApprove || !["RED", "YELLOW"].includes(card.tier) || meta.deploy) return none;
+  if (!store || !secret || !meta || !card.isPr || !card.canApprove || !["RED", "YELLOW"].includes(card.tier)) return none;
   const org = orgOf(meta.repo);
   const owners = String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((o) => o.toLowerCase());
   if (!owners.includes(org)) return none;
   const pat = resolveOwnerPat(env, meta.repo);
   if (!pat) return none;
   const locale = resolveLocale(opts.locale || env.TELEGRAM_LOCALE);
-  const first = await validateReadyPr(fetchImpl, pat, { repo: meta.repo, pr: meta.pr, head: meta.head_sha }, locale, env);
+  const first = await validateReadyPr(fetchImpl, pat, { repo: meta.repo, pr: meta.pr, head: meta.head_sha, deploy: meta.deploy }, locale, env);
   if (first.reason === "closed") return { handled: false, closed: true };
-  if (!first.ok) return none; // not READY: today's single card behaviour
-  const item = batchItem(card, nowSec);
+  if (!first.ok && first.reason !== "deploy") return none; // not READY: today's single card behaviour
+  const item = { ...batchItem(card, nowSec), deploy: !!meta.deploy || !first.ok };
   const added = await store.call("pool_add", { item, nowSec });
   if (!added.ok || added.skipped) return none;
   const afterSend = async (messageId) => {
@@ -390,7 +370,7 @@ export async function maybeBatchCard(env, card, opts = {}) {
     if (!owners.includes(other.org) || !otherPat) continue;
     const v = await validateReadyPr(fetchImpl, otherPat, other, locale, env);
     if (v.ok) ready.push(other);
-    else if (v.reason === "deploy") await revokeDeploy(env, store, other, fetchImpl, nowSec);
+    else if (v.reason === "deploy") ready.push({ ...other, deploy: true });
     else if (v.reason !== "api_error") stale.push(other.key);
   }
   if (stale.length) await store.call("pool_remove", { keys: stale });
@@ -408,6 +388,7 @@ export async function maybeBatchCard(env, card, opts = {}) {
     const up = await store.call("batch_upsert", { id: active.id, items: ready.slice(0, MAX_BATCH_ITEMS), nowSec });
     if (!up.ok) return { handled: false, afterSend };
     batch = up.batch;
+    if (!batch.items.some((it) => it.key === item.key)) return { handled: false, afterSend }; // the batch is full
     if (!up.changed) return { handled: true, batch };
   } else {
     const created = await store.call("batch_create", {

@@ -148,8 +148,7 @@ in Telegram without opening GitHub:
      binding the router keeps sending one single card per PR.
    - A PR is READY when it has a RED or escalated YELLOW decision, it is open at the card's
      head, every non-gate check is green, it has no `do-not-merge/hold`, and `owner-approved` is
-     not yet on it. Deploy-flagged PRs are never batched (they keep the single card and its
-     deploy warning).
+     not yet on it. A PR whose merge releases something joins too, and its line says so.
    - When two or more READY PRs exist the router sends or updates ONE batch card instead of
      separate cards: per PR `repo#num`, a one-line summary and the short head sha, a per-item
      `Skip` button and `Approve all N`. The first READY PR still gets its normal card (nothing
@@ -172,9 +171,10 @@ in Telegram without opening GitHub:
    - `Skip` removes an item from this batch and keeps that head out of future batches.
      When no items remain, the router replaces the card with a short completion
      message and removes its buttons.
-   - Deploy-marked PRs never batch: a deploy label, or a deploy-flagged decision comment for the
-     current head, is re-checked at confirm (the item is skipped), and a deploy-flagged card for
-     an item already pooled or batched removes it from both and bumps the batch version.
+   - A release is never approved without its note: the deploy label and the deploy flag of the
+     decision comment for the current head are read again at confirm, and an item that the card did
+     not mark is skipped. A deploy flag that appears later adds the note and bumps the batch version.
+   - A batch holds up to eight PRs. A further one gets its own card.
    - Autoland resolves required checks independently before merging. Daily batches also
      retain the required contexts supplied by the digest and recheck them at confirmation.
      A new head requires fresh approval unless it passes the verified same-diff base
