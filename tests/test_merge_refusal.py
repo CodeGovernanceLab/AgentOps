@@ -26,7 +26,7 @@ class MergeRefusal(unittest.TestCase):
     def test_a_failed_merge_by_the_repository_gate_marks_the_head(self):
         script = b"import sys\nprint('{\"verdict\": \"pass\"}')\nsys.exit('--dry-run' not in sys.argv)"
         with patch.object(al, "load_private_gate", return_value=(script, "")):
-            _, fake, res = run(routes(pr(), [ok_run], [risk_ok], private=True))
+            _, fake, res = run(routes(pr(), [ok_run], [risk_ok], policy={"autoland": {"ai_review_wait_minutes": 0}}, private=True))
         self.assertEqual(res, "wait")
         self.assertIn("merge gate refused the merge", saved(fake))
         self.assertIn(f'"merge_refused_head": "{SHA}"', saved(fake))
