@@ -244,7 +244,7 @@ test("a Chinese callback edits the card in place when the PR was already merged"
   assert.deepEqual(methods, ["GET"]);
   assert.deepEqual(tgCalls.map(([name]) => name), ["answerCallbackQuery", "editMessageText"]);
   assert.equal(tgCalls[0][1].text, "✅ 已合并，无需操作");
-  assert.equal(tgCalls[1][1].text, "🔴 高风险 · r #42\nAdjust auth\n\n✅ 已合并，无需操作");
+  assert.equal(tgCalls[1][1].text, "🔴 高风险 · r #42\n更新部署路由过滤规则\n\n✅ 已合并，无需操作");
   assert.deepEqual(tgCalls[1][1].reply_markup.inline_keyboard, []);
 });
 

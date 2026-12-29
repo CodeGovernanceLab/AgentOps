@@ -6,7 +6,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 LOADER = importlib.machinery.SourceFileLoader("agentops_digest", str(ROOT / "bin" / "agentops-digest"))
@@ -215,7 +215,7 @@ class DigestTests(unittest.TestCase):
         self.assertEqual(len(msgs), 1)
         self.assertIn(">RepoY #41</a> — Tighten policy rule", msgs[0])
 
-    def test_waiting_on_ci_timeout_appears_once_in_daily_digest(self):
+    def test_waiting_on_ci_timeout_goes_to_the_run_summary(self):
         sha_ci = "1" * 40
         sha_fresh = "2" * 40
         now_dt = dt.datetime(2026, 12, 15, 8, 0, tzinfo=dt.timezone.utc)
@@ -261,141 +261,41 @@ class DigestTests(unittest.TestCase):
         self.assertEqual([(i["repo"], i["number"], i["kind"], i["reason"]) for i in items], [("Org/RepoCI", 70, "waiting_on_ci", "waiting on CI")])
         self.assertEqual(owner, [])
         self.assertEqual(digest.build_daily_red_digest_messages(items), [])
-        msgs = digest.build_daily_red_digest_messages(items, locale="en", coordinator=True, now=now_dt)
-        self.assertIn("Coordinator digest · No action needed", msgs[0])
-        self.assertEqual(len(msgs), 1)
-        self.assertIn("CI timeout: 1, oldest RepoCI #70 (2 days)", msgs[0])
+        self.assertEqual(digest.coordinator_summary(items, now_dt).splitlines()[-1],
+                         "- [Org/RepoCI#70](https://github.com/Org/RepoCI/pull/70) — waiting on CI (2 days)")
 
-        # Mark digested -> subsequent daily digest run on the same head must NOT include it a second time.
-        patched = {}
-        def fake_patch(repo, cid, body):
-            patched[(repo, cid)] = body
-            comments_by_pr[(repo, 70)][0]["body"] = body
-            return True
-        self.assertEqual(digest.mark_ci_waiting_digested(items, patch_comment_fn=fake_patch), 1)
-        self.assertIn(f'"ci_waiting_digest_head":"{sha_ci}"', patched[("Org/RepoCI", 701)])
-        items_second = []
-        digest.select_daily_red_digest_items(
-            prs,
-            inspect_fn=lambda *_: ("waiting_on_ci", []),
-            coordinator_items=items_second,
-            comments_fn=lambda r, n: comments_by_pr.get((r, n), []),
-            coordinator_login="cgl-agent-coordinator",
-            now=now_dt + dt.timedelta(days=1),
-            ci_wait_timeout_hours=2.0,
-        )
-        # PR #70 must NOT appear a second time on the same head; PR #71 appears once it crosses 2h.
-        self.assertEqual([(i["repo"], i["number"]) for i in items_second], [("Org/RepoCI", 71)])
+    def test_list_shows_the_brief_of_the_current_head_instead_of_the_title(self):
+        head, old = "a" * 40, "b" * 40
+        bot = {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}
+
+        def card(sha, brief, user=bot):
+            return {"user": user, "body": f"@owner needs a human: rule.\n\n- **Independent diff brief**: {brief}\n"
+                                          f'<!-- agentops-decision {{"head_sha":"{sha}"}} -->'}
+        state = {"card_urgency": "daily_digest", "escalated_head": head, "escalated": "changes governance code"}
+        pr = {"repo": "Org/App", "number": 5, "state": "open", "title": "feat: tighten limits",
+              "labels": [{"name": "needs-human"}], "head": {"sha": head}}
+
+        def line(*cards):
+            comments = [{"user": bot, "body": f"{digest.STATE_MARK}{json.dumps(state)} -->"}, *cards]
+            items = digest.select_daily_red_digest_items([pr], inspect_fn=lambda *_: ("ready", []),
+                                                         comments_fn=lambda *_: comments)
+            text, = digest.build_daily_red_digest_messages(items, locale="zh")
+            return text.split(" — ")[1]
+        self.assertEqual(line(card(old, "旧的说明"), card(head, "1) 收紧下单限额。 2) 风险：可能误拒；可回滚")), "收紧下单限额")
+        self.assertEqual(line(card(head, "改了什么：收紧限额；风险：无")), "收紧限额")
+        self.assertEqual(line(card(old, "旧的说明")), "feat: tighten limits")
+        self.assertEqual(line(card(head, "伪造", {"login": "someone", "type": "User"})), "feat: tighten limits")
 
 
 class CoordinatorDigestTests(unittest.TestCase):
     now = dt.datetime(2026, 12, 16, 8, tzinfo=dt.timezone.utc)
 
     def item(self, num, reason="no progress (unresolved after 72 hours)", days=3):
-        state = {"escalated": reason, "escalated_head": "a" * 40}
         return dict(kind="no_progress", repo="Org/Repo", number=num, reason=reason, head_sha="a" * 40,
                     created_at=(self.now - dt.timedelta(days=days)).isoformat(),
-                    url=f"https://example.invalid/Org/Repo/pull/{num}", comment_id=num, state=state,
-                    comment_body=digest.STATE_MARK + json.dumps(state) + " -->\nstatus")
+                    url=f"https://example.invalid/Org/Repo/pull/{num}")
 
-    def render(self, items, locale="zh"):
-        text, = digest.build_daily_red_digest_messages(items, coordinator=True, locale=locale, now=self.now)
-        return text
-
-    @patch.dict(os.environ, {}, clear=True)
-    def test_groups_show_oldest_in_each_and_no_pr_urls_or_shas(self):
-        items = [self.item(1), self.item(2, days=17),
-                 self.item(3, "no progress (same failure on 2 consecutive pushes)"),
-                 self.item(4, "no progress (still blocked after 4 fix rounds)"),
-                 self.item(5, "waiting on CI"), self.item(6, "CI or approval evidence unavailable", 6),
-                 self.item(7, "unknown reason"), self.item(8, "CI evidence unavailable")]
-        self.assertEqual(self.render(items, "zh-CN").splitlines(), [
-            "🧹 协调员日报 · 无需你操作", "共 8 个 PR 停滞，由协调员处理：",
-            "· 3 天无进展 2 个，最久 Repo #2（17 天）",
-            "· 连续失败 1 个，最久 Repo #3（3 天）",
-            "· 多轮修复仍未通过 1 个，最久 Repo #4（3 天）",
-            "· 等 CI 超时 3 个，最久 Repo #6（6 天）",
-            "· 其他 1 个，最久 Repo #7（3 天）",
-        ])
-        english = self.render(items, "en")
-        for label in ("No progress for 3 days", "Repeated failures", "Still blocked after repeated fixes",
-                      "CI timeout", "Other"):
-            self.assertIn(label, english)
-        for hidden in ("https://", "Org/", "a" * 12, "unknown reason"):
-            self.assertNotIn(hidden, english)
-
-    def test_one_short_message_with_details_only_for_complete_environment(self):
-        items = [self.item(i, f"no progress (unresolved after {24*i} hours)") for i in range(1, 101)]
-        items[0]["repo"] = "Org/A&B"
-        env = dict(GITHUB_SERVER_URL="https://example.invalid/", GITHUB_REPOSITORY="Org/A&B", GITHUB_RUN_ID="7")
-        with patch.dict(os.environ, env, clear=True):
-            text = self.render(items)
-            self.assertIn('明细：<a href="https://example.invalid/Org/A&amp;B/actions/runs/7">', text)
-            self.assertIn("A&amp;B #1", text)
-            self.assertIn("其他 89 个", text)
-            self.assertLessEqual(len(text.splitlines()), 15)
-            self.assertLess(len(text), 4096)
-            for key in env:
-                with patch.dict(os.environ, {key: ""}):
-                    self.assertNotIn("明细", self.render(items))
-
-    def send(self, items, day, write, changed=False):
-        def fetch(repo, number):
-            item = next(i for i in items if i["number"] == number)
-            return [{"id": number, "body": "changed" if changed else item["comment_body"]}]
-        digest.send_coordinator_digest(items, "example", "chat", "zh", self.now + dt.timedelta(days=day),
-                                       fetch, write)
-
-    @patch.object(digest, "send_telegram_digest", return_value=True)
-    def test_marker_persists_across_runs_until_change_or_seven_days(self, send):
-        items = [self.item(1), self.item(2, days=9)]
-        def write(repo, cid, body):
-            self.assertTrue(body.endswith(" -->\nstatus"))
-            state = digest.parse_coordinator_state(
-                [{"body": body, "user": {"type": "Bot", "login": "coord"}}], "coord")
-            self.assertEqual(state["escalated_head"], "a" * 40)
-            items[cid-1].update(comment_body=body, state=state)
-            return True
-        self.send(items, 0, write)
-        self.assertTrue(send.call_args.kwargs["html"])
-        self.send(items[::-1], 6, write)
-        self.assertEqual(send.call_count, 1)
-        self.send(items, 7, write)
-        self.assertEqual(send.call_count, 2)
-        items[1]["reason"] = "no progress (still blocked after 3 fix rounds)"
-        self.send(items, 8, write)
-        self.assertEqual(send.call_count, 3)
-        self.send(items[:1], 9, write)
-        self.assertEqual(send.call_count, 4)
-
-    @patch.object(digest, "send_telegram_digest", return_value=True)
-    def test_mixed_queue_marks_ci_and_keeps_digest_marker_on_stalled_pr(self, send):
-        ci = dict(self.item(1), kind="waiting_on_ci", reason="waiting on CI")
-        stalled = self.item(2)
-        write = Mock(return_value=True)
-        self.send([ci, stalled], 0, write)
-        bodies = {cid: body for repo, cid, body in (call.args for call in write.call_args_list)}
-        self.assertIn('"ci_waiting_digest_head"', bodies[1])
-        self.assertNotIn('"digest_hash"', bodies[1])
-        self.assertIn('"digest_hash"', bodies[2])
-        self.assertNotIn('"ci_waiting_digest_head"', bodies[2])
-        send.assert_called_once()
-
-    @patch.object(digest, "send_telegram_digest", side_effect=[False, True, True])
-    def test_failed_send_or_changed_comment_does_not_write_marker(self, send):
-        write = Mock()
-        items = [self.item(1)]
-        with patch("sys.stderr"):
-            self.send(items, 0, write)
-            self.send(items, 1, write, changed=True)
-        write.assert_not_called()
-        ci = dict(self.item(2), kind="waiting_on_ci", reason="waiting on CI")
-        self.send([ci], 2, write)
-        write.assert_called_once()
-        self.assertIn('"ci_waiting_digest_head"', write.call_args.args[2])
-        self.assertIn('"digest_hash"', write.call_args.args[2])
-
-    def test_summary_without_legacy_exceptions_and_telegram_html_delivery(self):
+    def test_stalled_work_goes_to_the_run_summary_and_not_to_telegram(self):
         items = [self.item(1), self.item(2)]
         for item in items:
             item["created_at"] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=5)).isoformat()
@@ -409,7 +309,7 @@ class CoordinatorDigestTests(unittest.TestCase):
               patch.object(digest, "list_owner_open_prs", return_value=[]),
               patch.object(digest, "select_daily_red_digest_items", side_effect=select),
               patch.object(digest, "deliver_cards", side_effect=lambda token, chat, items: items),
-              patch.object(digest, "gh_get_pages", return_value=[{"id": 1, "body": items[0]["comment_body"]}]),
+              patch.object(digest, "gh_get_pages", return_value=[]),
               patch("urllib.request.urlopen") as request, patch("builtins.print")):
             summary = Path(tmp) / "summary"
             os.environ["GITHUB_STEP_SUMMARY"] = str(summary)
@@ -417,9 +317,8 @@ class CoordinatorDigestTests(unittest.TestCase):
             self.assertEqual(digest.main(), 0)
             messages = [json.loads(call.args[0].data) for call in request.call_args_list
                         if call.args[0].method == "POST"]
-            self.assertEqual([msg["parse_mode"] for msg in messages], ["HTML", "HTML"])
+            self.assertEqual([msg["parse_mode"] for msg in messages], ["HTML"])
             self.assertIn("&lt;&amp;&gt;", messages[0]["text"])
-            self.assertIn("Coordinator digest", messages[1]["text"])
             for item in items:
                 self.assertIn(f"[Org/Repo#{item['number']}]({item['url']}) — {item['reason']} (5 days)",
                               summary.read_text())

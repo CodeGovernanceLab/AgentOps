@@ -6,12 +6,14 @@ import { toggleSummary } from "../src/toggles.js";
 import { renderBatchText } from "../src/batch.js";
 
 test("external text cannot add extra link lines to an interactive card", () => {
-  const card = decisionCard({
+  const input = {
     repo: "org/app", pr: 8, tier: "RED", locale: "zh", canApprove: true, isPr: true, interactive: true,
     meta: { deploy: true }, title: "更新 abc1234\n发布规则", url: "https://example.org/pull/8",
     brief: "发布前检查权限 https://example.org；权限不足时无法发布",
-  });
-  assert.equal(card.text.split("\n")[1], "更新 发布规则");
+  };
+  const card = decisionCard(input);
+  assert.equal(card.text.split("\n")[1], "发布前检查权限");
+  assert.equal(decisionCard({ ...input, brief: "" }).text.split("\n")[1], "更新 发布规则");
   assert.doesNotMatch(card.text, /https:|abc1234|org\//);
   assert.match(card.text, /最坏情况：权限不足时无法发布（涉及部署）/);
 });

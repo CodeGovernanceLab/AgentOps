@@ -27,7 +27,7 @@ function makeCommentPayload(body, number = 55) {
   };
 }
 
-test("RED card separates badge, PR title and facts in both locales and keeps the full diff URL", async () => {
+test("RED card separates badge, subject and facts in both locales and keeps the full diff URL", async () => {
   const body = [
     "@boss needs a human: diff touches live switch, trading limit, or risk tier in `src/app.py`.",
     "",
@@ -48,9 +48,8 @@ test("RED card separates badge, PR title and facts in both locales and keeps the
   const zhLines = zh.text.split("\n");
   assert.deepEqual(zhLines, [
     "🔴 高风险 · app #55",
-    "Governance or trading update",
+    "放开了实盘开关",
     "",
-    "改了什么：放开了实盘开关",
     "最坏情况：可能导致真实下单",
     "下一步：请核对差异后选择批准、暂缓或关闭",
   ]);
@@ -243,17 +242,21 @@ test("Chinese RED card shows AI caution in the risk line ONLY for concrete diff 
     `<!-- agentops-decision {"ci_passed":true,"deploy":true,"head_sha":"${HEAD_SHA}","pr":64,"repo":"acme/app","tier":"RED","urgency":"immediate"} -->`,
   ].join("\n"), 64), "cgl-agent-coordinator", "zh", true);
 
-  // 1) Generic hold/CI/risk-gate comment in part 3 -> suppressed; keeps three facts.
+  // 1) Generic hold/CI/risk-gate comment in part 3 -> suppressed; the heading and two facts stay.
   const ciNoise = makeZhCard("新增部署审批环境；仅影响发布流程，可一键回滚；建议先暂缓，等 risk-gate 和 CI 全绿");
-  assert.equal(ciNoise.text.split("\n").length, 6);
+  assert.equal(ciNoise.text.split("\n").length, 5);
   assert.doesNotMatch(ciNoise.text, /AI提醒/);
 
   // 2) Pending / approval-gate mention even with explicit prefix -> suppressed.
   const gateNoise = makeZhCard("新增部署审批环境；影响发布流程，可一键回滚；问题：仍在等待 owner-approved 审批门禁");
-  assert.equal(gateNoise.text.split("\n").length, 6);
+  assert.equal(gateNoise.text.split("\n").length, 5);
   assert.doesNotMatch(gateNoise.text, /AI提醒/);
 
   // 3) Concrete diff defect -> shown in the risk line.
   const realBug = makeZhCard("修改部署环境权限校验；若误判可能放行非主干部署，可回滚；问题：权限判断漏掉空值校验，可能导致越权");
   assert.match(realBug.text, /^最坏情况：权限判断漏掉空值校验，可能导致越权/m);
+
+  // 4) Points that are numbered but not separated by a semicolon keep their own lines.
+  const numbered = makeZhCard("1) 把测试改到自建机。 2) 风险：自建机停机时检查会卡住；改动可一键回滚。");
+  assert.deepEqual(numbered.text.split("\n").slice(1, 4), ["把测试改到自建机", "", "最坏情况：自建机停机时检查会卡住（涉及部署）"]);
 });
