@@ -707,7 +707,7 @@ _PROTECTED_LIST_KEYS = frozenset({
 })
 _EXEMPTION_LIST_KEYS = frozenset({
     "r0_paths", "dependabot_auto", "agent_dispatch", "ops_dispatch",
-    "ops_toggle", "flake_rerun_jobs", "trusted_actions", "auto_code_paths",
+    "ops_toggle", "flake_rerun_jobs", "trusted_actions",
 })
 _UPPER_BOUND_NUM_DEFAULTS = {
     "max_r1_diff_lines": 500,
