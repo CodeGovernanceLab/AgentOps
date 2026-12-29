@@ -386,8 +386,8 @@ export function formatAutolandCheck(env, kind, failures, error) {
   const zh = resolveLocale(env.TELEGRAM_LOCALE || "zh") === "zh";
   const repo = (env.DISPATCH_REPO || "AgentOps").split("/").pop();
   const subject = zh
-    ? { Autoland: "自动合并", Health: "健康检查调度", Watchdog: "运行监控", Reconcile: "定时补查调度", RunWatch: "定时任务检查", HostWatch: "机器在线检查" }[kind]
-    : { Autoland: "Autoland", Health: "Health dispatch", Watchdog: "Watchdog", Reconcile: "Reconciliation", RunWatch: "Scheduled job check", HostWatch: "Machine check" }[kind];
+    ? { Autoland: "自动合并", Health: "健康检查调度", Watchdog: "运行监控", Reconcile: "定时补查调度", RunWatch: "定时任务检查" }[kind]
+    : { Autoland: "Autoland", Health: "Health dispatch", Watchdog: "Watchdog", Reconcile: "Reconciliation", RunWatch: "Scheduled job check" }[kind];
   if (!failures) return zh ? `✅ ${subject}已恢复 · ${repo}` : `✅ ${subject} recovered · ${repo}`;
   const status = String(error).match(/: (\d{3})$/);
   const reason = status ? "GitHub HTTP " + status[1] : displayLine(error, 64);
