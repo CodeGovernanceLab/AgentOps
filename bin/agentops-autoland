@@ -148,9 +148,11 @@ from gates.notification_tier import (
 from gates.owner_carry import carried_forward, carried_note, normalized_patch_id, review_window_start, same_diff_update
 from gates.ops_notifications import OpsNotice, format_disable_alert
 from gates.gateway_client import call_gateway_review
+from gates.merge_limits import MIN_AGE_DAYS, hold_merge, hold_new_version, repair_branches
 from gates.private_gate import load_private_gate
 from gates.weekly_fix import accepts_author
 from gates.policy_layers import merge_layers
+from gates.router_client import NoRedirect
 from gates.review_receipt import ai_review_flags, extract_codex_badge_severities, parse_review_receipt, should_collect_findings, should_wait_advisory
 # Issue labels asking Autoland to start, disable or enable an allowlisted default-branch workflow.
 OPS_LABEL_RE = re.compile(r"agentops:(run|disable|enable)/([\w.-]+\.ya?ml)")
@@ -169,9 +171,8 @@ GOVERNANCE_PATHS = list(_GOVERNANCE_PATHS_TUPLE)
 DEFAULTS = {"enabled": True, "ai_review_wait_minutes": 30, "ai_review_followup_wait_minutes": 5,
             "ci_wait_timeout_hours": 2, "merge_deploys": False, "blocking_severity": "P2",
             "owner_paths": [], "red_paths": [], "funds_paths": [], "unattended_funds_deny_paths": [],
-            "required_checks": [],
-            "trusted_actions": list(DEFAULT_TRUSTED_ACTIONS),
-            "dependabot_auto": ["patch", "minor"], "dependabot_major": "review",
+            "required_checks": [], "trusted_actions": list(DEFAULT_TRUSTED_ACTIONS),
+            "dependabot_auto": ["patch", "minor"], "dependabot_major": "review", "dependabot_min_age_days": MIN_AGE_DAYS,
             "agent_dispatch": [], "ops_dispatch": [], "ops_toggle": [],
             "flake_rerun_jobs": ["Repository hygiene", "Emulator Smoke Tests", "Gitleaks"],
             "lease_hours": 12, "max_flake_reruns": 3,
@@ -297,11 +298,6 @@ class ApiError(RuntimeError):
     pass
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
 class GitHub:
     def __init__(self, token: str):
         self.token = token
@@ -347,7 +343,7 @@ class GitHub:
 
     def _text(self, req):
         """Log downloads redirect to storage on another host: follow without the token."""
-        opener = urllib.request.build_opener(_NoRedirect)
+        opener = urllib.request.build_opener(NoRedirect)
         try:
             with opener.open(req, timeout=60) as res:
                 return res.status, res.read().decode("utf-8", "replace")
@@ -469,6 +465,7 @@ class Coordinator:
         self.canonical_gate = allow.get("canonical_gate")
         self.gh: dict[str, GitHub] = {}
         self._state_bodies: dict[int, str] = {}
+        self.switch_unread = False
         # Owner-managed overrides: optional private-repo JSON (reviewed via PR) plus
         # optional emergency env secret override (highest precedence): {"owner/repo": {...}}
         self.overrides_repo = (cfg.get("AGENTOPS_POLICY_OVERRIDES_REPO") or "").strip()
@@ -1304,11 +1301,14 @@ class Coordinator:
             ms == "behind"
             or (ms == "blocked" and ("base-outdated" in ai_desc or "base-outdated" in risk_desc))
         )
-        if dependabot and not real_ci_failed and (dep_base_outdated or ms == "dirty"):
-            return self._handle_dependabot_rebase(
-                gh, repo, n, pr, labels, cid, st, pol, runs, statuses, comments, sha,
-                polluted=False, dirty=(ms == "dirty"),
-            )
+        if dependabot and not real_ci_failed:
+            if hold_new_version(self, gh, repo, n, pr, labels, statuses, cid, st, pol):
+                return "wait"
+            if dep_base_outdated or ms == "dirty":
+                return self._handle_dependabot_rebase(
+                    gh, repo, n, pr, labels, cid, st, pol, runs, statuses, comments, sha,
+                    polluted=False, dirty=(ms == "dirty"),
+                )
 
         dependabot_kind = None
         if dependabot and not blockers:
@@ -1321,15 +1321,9 @@ class Coordinator:
                     gh, repo, n, pr, pol, statuses,
                     dependabot_kind=dependabot_kind, pr_files=pr_files, comments=comments,
                 )
-                if tier_info["tier"] == TIER_GREEN:
-                    if advisory and wait_ai:
+                if tier_info["tier"] in (TIER_GREEN, TIER_RED):
+                    if wait_ai and tier_info["tier"] == TIER_GREEN:
                         st["ai_summary"] = "无回执（建议性，未阻塞）"
-                    return self.green(
-                        gh, repo, n, pr, labels, cid, st, pol, statuses,
-                        runs=runs, found=None, comments=comments,
-                        dependabot_kind=dependabot_kind, pr_files=pr_files, tier_info=tier_info,
-                    )
-                if tier_info["tier"] == TIER_RED:
                     return self.green(
                         gh, repo, n, pr, labels, cid, st, pol, statuses,
                         runs=runs, found=None, comments=comments,
@@ -1497,15 +1491,17 @@ class Coordinator:
         actor = (issue.get("user") or {}).get("login") or "unknown"
         url = issue.get("html_url") or f"https://github.com/{repo}/issues/{n}"
         zh = self.telegram_locale.startswith("zh")
-        text = format_disable_alert(repo, n, wf, actor, url, zh)
+        return self.notify(format_disable_alert(repo, n, wf, actor, url, zh), f"{repo}#{n}: telegram disable alert")
+
+    def notify(self, text: str, what: str = "telegram alert") -> bool:
         if self.notify_fn is not None:
             return bool(self.notify_fn(text))
         if not self.telegram_token or not self.telegram_chat_id:
-            self.out(f"warning: {repo}#{n}: telegram disable alert skipped (missing credentials)")
+            self.out(f"warning: {what} skipped (missing credentials)")
             return False
         ok = send_telegram_alert(self.telegram_token, self.telegram_chat_id, text)
         if not ok:
-            self.out(f"warning: {repo}#{n}: telegram disable alert failed")
+            self.out(f"warning: {what} failed")
         return ok
 
     def has_coordinator_merge_pollution(self, commits) -> bool:
@@ -2457,10 +2453,10 @@ class Coordinator:
         if not owner_approved and tier == TIER_RED:
             reason = "; ".join(tier_reasons[:3]) if tier_reasons else "classified as RED; owner approval needed"
             return self.escalate(gh, repo, n, labels, cid, st, reason, context=card_ctx)
-        st["tier"] = tier
-        st["auto_approved"] = not owner_approved
-        if tier_reasons:
-            st["tier_reasons"] = tier_reasons[:3]
+        st["tier"], st["auto_approved"] = tier, not owner_approved
+        st["tier_reasons"] = tier_reasons[:3]
+        if hold_merge(self, gh, repo, n, pr, cid, st, pol):
+            return "wait"
         if pol["_private_gate"]:
             return self.gate_merge(gh, repo, n, pr, labels, cid, st, pol, context=card_ctx)
         risk = statuses.get("risk-gate")
@@ -2895,8 +2891,9 @@ class Coordinator:
             if gh is None:
                 self.out(f"{owner}: no coordinator token")
                 continue
+            repair_branches(self, gh, owner)
             items = []
-            for author in [*self.authors, f"{self.autofix}[bot]"]:
+            for author in [*self.authors, f"{self.autofix}[bot]", f"{self.coordinator}[bot]"]:
                 who = f"app/{author[:-5]}" if author.endswith("[bot]") else author
                 q = f"is:pr is:open draft:false archived:false user:{owner} author:{who}"
                 try:
@@ -2936,7 +2933,9 @@ def main(argv):
             # Optional maintenance, including configuration and token setup.
             print(f"closed branch sweep stopped ({type(err).__name__})")
     elif not argv:
-        coordinator().reconcile()
+        coord = coordinator()
+        coord.reconcile()
+        return int(coord.switch_unread)  # a failed run is what the router reports to the Owner
     elif len(argv) == 2 and not argv[0].startswith("--"):
         coordinator().targeted(argv[0], argv[1])
     else:

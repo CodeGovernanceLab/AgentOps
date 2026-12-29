@@ -1,14 +1,12 @@
 """Read-only daily approval selection using Autoland's own CI and Owner evidence."""
-import hashlib
-import hmac
 import importlib.machinery
 import importlib.util
 import json
 import sys
-import time
 import urllib.parse
-import urllib.request
 from pathlib import Path
+
+from gates.router_client import router_url, signed_post
 
 # Load the extensionless entry point the same way as agentops-tasks.
 _autoland = Path(__file__).resolve().parents[1] / "bin/agentops-autoland"
@@ -16,6 +14,7 @@ _loader = importlib.machinery.SourceFileLoader("autoland", str(_autoland))
 _spec = importlib.util.spec_from_loader(_loader.name, _loader)
 al = importlib.util.module_from_spec(_spec)
 _loader.exec_module(al)
+AGENT = "agentops-digest/1.0"
 
 
 def _read_rules(gh, path, expected):
@@ -94,35 +93,22 @@ def deliver_cards(token, chat_id, items):
     """Use the bot's registered interactive router. Never forward a credential or follow redirects."""
     if not items:
         return []
-    ua = {"User-Agent": "agentops-digest/1.0"}
     try:
-        info_req = urllib.request.Request(f"https://api.telegram.org/bot{token}/getWebhookInfo", headers=ua)
-        with urllib.request.urlopen(info_req, timeout=10) as res:
-            url = urllib.parse.urlsplit(json.load(res)["result"]["url"])
-        if url.scheme != "https" or not url.hostname or url.path != "/telegram" or url.username or url.query:
-            print("warning: daily interactive router webhook path unavailable; falling back to links", file=sys.stderr)
-            return items
-        endpoint = url._replace(path="/daily").geturl()
+        endpoint = router_url(token, "/daily", AGENT)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         code = getattr(exc, "code", "")
         print(f"warning: daily card router lookup failed ({type(exc).__name__} {code})".strip(), file=sys.stderr)
+        return items
+    if not endpoint:
+        print("warning: daily interactive router webhook path unavailable; falling back to links", file=sys.stderr)
         return items
 
     items = sorted(items, key=lambda i: bool(i.get("stale") or i.get("deploy")))
     remaining = []
     for offset in range(0, len(items), 8):
         group = items[offset:offset + 8]
-        payload = {"ts": int(time.time()), "chat": chat_id, "items": group}
-        body = json.dumps(payload, separators=(",", ":")).encode()
-        signature = hmac.new(token.encode(), b"agentops-daily\n" + body, hashlib.sha256).hexdigest()
-        req = urllib.request.Request(endpoint, data=body, headers={
-            "Content-Type": "application/json",
-            "X-AgentOps-Digest": "sha256=" + signature,
-            **ua,
-        })
         try:
-            with urllib.request.build_opener(al._NoRedirect).open(req, timeout=45) as res:
-                handled = json.load(res)["handled"]
+            handled = signed_post(token, endpoint, "agentops-daily", {"chat": chat_id, "items": group}, AGENT)["handled"]
             unhandled = [it for i, it in enumerate(group) if i not in handled]
             if unhandled:
                 print(

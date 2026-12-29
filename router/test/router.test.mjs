@@ -322,7 +322,8 @@ test("scheduled and dispatchReconcile: runs watchdog then dispatches autoland-re
     COORDINATOR_PRIVATE_KEY: privateKey.export({ type: "pkcs1", format: "pem" }),
   };
   const calls = [];
-  const recentSuccess = new Date(Date.now() - 10 * 60_000).toISOString();
+  const scheduledTime = Date.UTC(2026, 11, 15, 3, 23); // away from the hours with daily checks
+  const recentSuccess = new Date(scheduledTime - 10 * 60_000).toISOString();
   globalThis.fetch = async (url, init) => {
     calls.push([init.method, url.replace("https://api.github.com", ""), init.body ? JSON.parse(init.body) : null]);
     if (url.endsWith("/installation")) return new Response(JSON.stringify({ id: 9 }), { status: 200 });
@@ -332,7 +333,7 @@ test("scheduled and dispatchReconcile: runs watchdog then dispatches autoland-re
     }
     return new Response(null, { status: 204 });
   };
-  await worker.scheduled({ cron: "23 */2 * * *" }, env);
+  await worker.scheduled({ cron: "23 */2 * * *", scheduledTime }, env);
   assert.deepEqual(calls[1][2], { repositories: ["AgentOps"], permissions: { actions: "read" } });
   assert.deepEqual(calls[4][2], { repositories: ["AgentOps"], permissions: { contents: "write" } });
   assert.deepEqual(calls[5], [

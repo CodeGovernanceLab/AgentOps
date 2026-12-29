@@ -207,7 +207,7 @@ class WeeklyFixTests(unittest.TestCase):
             self.assertNotIn(REPO, line)
 
     def test_autoland_accepts_the_app_only_on_its_weekly_branches(self):
-        coordinator = types.SimpleNamespace(autofix="agentops-autofix", is_author=lambda user: False)
+        coordinator = types.SimpleNamespace(autofix="agentops-autofix", coordinator="cgl-agent-coordinator", is_author=lambda user: False)
 
         def pull(login="agentops-autofix[bot]", kind="Bot", ref=BRANCH, source=REPO):
             return {"user": {"login": login, "type": kind}, "head": {"ref": ref, "repo": {"full_name": source}},
@@ -216,6 +216,10 @@ class WeeklyFixTests(unittest.TestCase):
         self.assertTrue(wf.accepts_author(coordinator, pull()))
         for other in (pull(login="someone"), pull(kind="User"), pull(ref="feat/x"), pull(source="fork/app")):
             self.assertFalse(wf.accepts_author(coordinator, other))
+        revert = {"login": "cgl-agent-coordinator[bot]", "ref": "revert-7-feat/x"}
+        self.assertTrue(wf.accepts_author(coordinator, pull(**revert)))
+        for change in ({"ref": "feat/x"}, {"source": "fork/app"}, {"kind": "User"}, {"login": "agentops-autofix[bot]"}):
+            self.assertFalse(wf.accepts_author(coordinator, pull(**{**revert, **change})))
 
 
 if __name__ == "__main__":
