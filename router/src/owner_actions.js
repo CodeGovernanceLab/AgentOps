@@ -74,7 +74,16 @@ async function waitingBlockedReason(env, api, pr, card, zh) {
           : "⏳ Reviewed. Waiting for Autoland\nReason: Waiting for required checks",
       };
     }
-    return null;
+    if (st.ci_waiting_timed_out) return null;
+    // Checks are green and the approval is valid: only the branch rules hold the merge,
+    // and they let Autoland through, which runs right after this review.
+    const now = await inspectOwnerPr(env, api, { ...card, live: pr }).catch(() => null);
+    if (now?.kind !== "review") return null;
+    return {
+      text: zh
+        ? "⏳ 已审核，等待自动合并\n通常一两分钟内完成"
+        : "⏳ Reviewed. Waiting for Autoland\nUsually done within two minutes",
+    };
   }
   return null;
 }

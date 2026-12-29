@@ -258,7 +258,7 @@ test("B: CI changing between review and merge stops the merge", async t => {
   await tap(w, w.sendMessage[0]);
   await tap(w, w.last());
   assert.equal(w.writes.length, 1);
-  assert.match(w.last().text, /已审核.*未合并/);
+  assert.match(w.last().text, /⚠️ 已审核，未合并\n原因：合并受阻/);
 });
 
 async function confirmReview(w) {
@@ -278,14 +278,14 @@ for (const state of ["clean", "unstable", "has_hooks"]) {
   });
 }
 
-for (const state of ["blocked", "behind", "dirty", "unknown", "unexpected", undefined]) {
+for (const state of ["behind", "dirty", "unknown", "unexpected", undefined]) {
   test("B: post-review state " + state + " stops before merge and explains why", async t => {
     const w = fixture(t);
     w.afterReview = () => { w.pr.mergeable_state = state; };
     await confirmReview(w);
     assert.deepEqual(w.writes.map(write => write[1]), ["pulls/7/reviews"]);
     assert.match(w.last().text, /已审核.*未合并/);
-    const reasons = { blocked: "合并受阻", behind: "分支落后", dirty: "存在冲突", unknown: "状态未知" };
+    const reasons = { behind: "分支落后", dirty: "存在冲突", unknown: "状态未知" };
     assert.ok(w.last().text.endsWith("原因：" + (reasons[state ?? "unknown"] || state)));
     assert.deepEqual(buttons(w.last()), []);
   });
@@ -297,7 +297,7 @@ test("B: GitHub can block the final PR read after a clean inspection", async t =
   w.afterReview = () => { w.afterReviewStates = ["clean", "blocked"]; };
   await confirmReview(w);
   assert.equal(w.writes.length, 1);
-  assert.match(w.last().text, /Merge stopped\nReason: blocked/);
+  assert.match(w.last().text, /Reviewed\. Waiting for Autoland\nUsually done within two minutes$/);
 });
 
 test("B: pr-review-signal rerun stops merge and a clean PR gets one fresh two-step card", async t => {
@@ -732,7 +732,7 @@ test("B: post-review blocked state shows explicit waiting copy for active adviso
   await confirmReview(wTimedOut);
   assert.match(wTimedOut.last().text, /⚠️ 已审核，未合并\n原因：合并受阻/);
 
-  // Expired advisory window falls back to the generic blocked message.
+  // An expired advisory window no longer holds Autoland back.
   const pastDeadline = new Date(Date.now() - 5 * 60_000).toISOString().replace(/\.\d{3}Z$/, "Z");
   const wExpired = fixture(t);
   wExpired.comments = [{
@@ -742,5 +742,5 @@ test("B: post-review blocked state shows explicit waiting copy for active adviso
   }];
   wExpired.afterReview = () => { wExpired.pr.mergeable_state = "blocked"; };
   await confirmReview(wExpired);
-  assert.match(wExpired.last().text, /⚠️ 已审核，未合并\n原因：合并受阻/);
+  assert.match(wExpired.last().text, /⏳ 已审核，等待自动合并\n通常一两分钟内完成/);
 });
