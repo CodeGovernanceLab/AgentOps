@@ -22,7 +22,10 @@ import urllib.parse
 from typing import Any
 
 # Re-exported: callers and tests import these from this module.
-from gates.owner_scope import credential_change, deletes_data, is_auto_code, routine_change, untrusted_uses
+from gates.owner_scope import (
+    approval_file, credential_change, deletes_data, goes_live, is_auto_code, money_change, owner_rules, routine_change,
+    untrusted_uses,
+)
 from gates.codeowners_change import (  # noqa: F401
     _is_removed_exact_path,
     _parse_codeowners,
@@ -808,9 +811,11 @@ _STRICTER_WHEN_TRUE_DEFAULTS = {
 }
 _STRICTER_WHEN_FALSE_DEFAULTS = {
     "dependabot_template_exemption": False,
-    "auto_pins": False,
-    "auto_workflows": False,
+    "auto_pins": True,
+    "auto_workflows": True,
 }
+# Without this list the gate sends every R2 change to the Owner, so a first list can narrow that.
+_SCOPING_KEYS = frozenset({"owner_approval_paths"})
 _PROTECTED_LIST_KEYS = frozenset({
     "r2_paths", "owner_paths", "owner_approval_paths", "red_paths", "funds_paths",
 })
@@ -960,8 +965,8 @@ def _compare_policy_dicts(base: dict, head: dict, prefix: str = "") -> tuple[boo
             continue
 
         if key in _PROTECTED_LIST_KEYS:
-            if (in_base and not isinstance(bval, list)) or (in_head and not isinstance(hval, list)):
-                uncertain.append(f"{full_key} non-list value")
+            if any(has and not isinstance(v, list) for has, v in ((in_base, bval), (in_head, hval))) or key in _SCOPING_KEYS and in_base != in_head:
+                uncertain.append(f"{full_key} added, removed, or not a list")
                 continue
             bset = {str(x) for x in (bval or [])}
             hset = {str(x) for x in (hval or [])}
@@ -1191,6 +1196,7 @@ def classify_pr_tier(
     head_contents: dict[str, str | None] | None = None,
     verify_sha_targets_fn=None,
     allowlisted_gate_sync_ok: bool = False,
+    overrides_path: str = "",
 ) -> dict:
     """Classify a PR into RED / YELLOW / GREEN from governance-native paths and diffs.
 
@@ -1199,7 +1205,7 @@ def classify_pr_tier(
     base_contents = base_contents or {}
     head_contents = head_contents or {}
     statuses = statuses or {}
-    trusted_actions = tuple(pol.get("trusted_actions") or DEFAULT_TRUSTED_ACTIONS)
+    trusted_actions = (*(pol.get("trusted_actions") or DEFAULT_TRUSTED_ACTIONS), f"{repo.split('/')[0]}/*")
     is_unattended, unattended_signals = detect_unattended_agent(
         pr,
         comments=comments,
@@ -1232,7 +1238,7 @@ def classify_pr_tier(
 
     if is_coordinator_repo:
         mark(TIER_RED, "changes the coordinator itself; owner approval needed", "coordinator_self")
-    if pol.get("merge_deploys"):
+    if goes_live(pol, pr_files):
         if (
             str(pol.get("merge_deploys_urgency") or "").strip().lower() == URGENCY_DAILY_DIGEST
             and not is_funds_path_repo(repo, pol)
@@ -1263,16 +1269,8 @@ def classify_pr_tier(
             is_uncertain=True,
         )
 
-    custom_owner_paths = [
-        p for p in (pol.get("owner_paths") or []) if str(p).strip()
-    ]
-    custom_red_paths = [
-        p for p in (
-            list(pol.get("red_paths") or [])
-            + list(pol.get("_owner_approval_paths") or [])
-        )
-        if str(p).strip()
-    ]
+    custom_owner_paths = [p for p in (pol.get("owner_paths") or []) if str(p).strip()]
+    custom_red_paths = [p for p in (pol.get("red_paths") or []) if str(p).strip()]
     unattended_funds_paths = [
         p for p in (
             list(pol.get("funds_paths") or [])
@@ -1298,12 +1296,12 @@ def classify_pr_tier(
         changed = added + removed
         is_doc = all(DOC_EXT_RE.search(p) for p in paths)
 
-        # 0. Repository opt-ins (gates/owner_scope.py), and deleted data, which nothing exempts.
+        # 0. Changes without an effect the Owner decides on (gates/owner_scope.py), and deleted data.
         if not is_doc and deletes_data(paths, added):
             mark(TIER_RED, f"deletes stored data in `{fname}`", "data_deletion")
             continue
         routine = routine_change(repo, pol, f, base_contents.get(fname), head_contents.get(fname), trusted=trusted_actions,
-                                 parse_fn=parse_pure_workflow_sha_patch, verify_fn=verify_sha_targets_fn)
+                                 verify_fn=verify_sha_targets_fn, overrides_path=overrides_path)
         if routine:
             mark(TIER_YELLOW, *routine)
             continue
@@ -1312,17 +1310,17 @@ def classify_pr_tier(
         # 1. Explicit repo/org always-red paths. Record custom owner_paths without
         # short-circuiting so urgent checks (money/trading, deploys, secrets/IAM,
         # rule loosening) ALWAYS run before urgency is decided.
-        if any(_matches_rule(p, rule) for p in paths for rule in custom_red_paths):
+        if any(_matches_rule(p, rule) for p in paths for rule in (*custom_red_paths, *owner_rules(pol, p))):
             mark(TIER_RED, f"touches protected red path `{fname}`", "money_trading")
             continue
         if any(_matches_rule(p, rule) for p in paths for rule in custom_owner_paths):
             mark(TIER_RED, f"changes owner paths: {fname}", "owner_path")
 
         # 2. Always-RED money/trading controls (approval/frozen files, live switches, limits, risk tier).
-        if any(APPROVAL_PATH_RE.search(_norm_path(p)) or APPROVAL_PATH_RE.search(p) for p in paths):
+        if approval_file(paths, auto_code):
             mark(TIER_RED, f"touches approval/frozen policy file `{fname}`", "money_trading")
             continue
-        if not is_doc and any(MONEY_TRADING_DIFF_RE.search(ln) for ln in changed):
+        if not is_doc and money_change(changed, auto_code):
             mark(TIER_RED, f"diff touches live switch, trading limit, or risk tier in `{fname}`", "money_trading")
             continue
 
@@ -1349,7 +1347,7 @@ def classify_pr_tier(
             continue
 
         # 4. Secrets / IAM paths and diff constructs.
-        what, is_cred_diff = credential_change(repo, pol, paths, changed)
+        what, is_cred_diff = credential_change(paths, changed)
         if what:
             mark(TIER_YELLOW if (allow := auto_code and not is_cred_diff) else TIER_RED, f"{what} `{fname}`", "auth_code" if allow else "secrets_iam")
             if not allow:

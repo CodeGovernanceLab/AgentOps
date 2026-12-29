@@ -76,7 +76,7 @@ class RefreshBeforeFixTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertNotIn(UPDATE, self.evaluate(**options)[0].writes)
 
-    def test_generic_entry_file_does_not_stop_the_update_after_opting_in(self):
+    def test_generic_entry_file_does_not_stop_the_update(self):
         def changed(*names):
             return [{"filename": name, "status": "modified", "additions": 1, "deletions": 0, "patch": "+x"} for name in names]
 
@@ -87,7 +87,8 @@ class RefreshBeforeFixTests(unittest.TestCase):
         entry = ("adapters/a/app/main.py", "docs/a.md")
         self.assertTrue(updated(entry, {"auto_pins": True}))
         self.assertTrue(updated(entry[:1], {"auto_pins": True}))
-        self.assertFalse(updated(entry, {}))
+        self.assertTrue(updated(entry, {}))
+        self.assertFalse(updated(entry, {"auto_pins": False}))
         self.assertFalse(updated(entry, {"auto_pins": True, "funds_path_repo": True}))
         self.assertFalse(updated((*entry, "src/orders/router.py"), {"auto_pins": True}))
         self.assertFalse(updated(("src/orders/main.py",), {"auto_pins": True}))

@@ -120,6 +120,7 @@ from gates.ci_wait import wait_for_ci
 from gates.clearing_label import clear_label
 from gates.brief_sanitize import sanitize_independent_brief
 from gates.dependabot_guard import find_dependabot_rebase_rejection, parse_dependabot_entries
+from gates.full_patch import rule_file_contents, with_full_patches
 from gates.notification_tier import (
     CODEOWNERS_PATH_RE,
     DEFAULT_TRUSTED_ACTIONS,
@@ -2103,16 +2104,6 @@ class Coordinator:
             return False
         return all(self.act(ci, "POST", f"/repos/{repo}/actions/jobs/{jid}/rerun")[0] < 300 for jid in job_ids)
 
-    def owner_paths_hit(self, gh, repo, n, paths):
-        if not paths:
-            return []
-        files = []
-        for f in gh.pages(f"/repos/{repo}/pulls/{n}/files"):
-            for candidate in (f.get("filename"), f.get("previous_filename")):
-                if candidate and candidate not in files:
-                    files.append(candidate)
-        return [f for f in files if any(f == p or f.startswith(p.rstrip("/") + "/") for p in paths)]
-
     @staticmethod
     def _is_real_workflow_uses_line(full_lines: list[str], line_idx: int) -> tuple[bool, str]:
         """Verify using the full YAML file that line_idx is a real GitHub Actions step/job `uses:` entry."""
@@ -2393,20 +2384,15 @@ class Coordinator:
         base_info = pr.get("base") or {}
         base_ref = base_info.get("sha") or base_info.get("ref") or ""
 
-        base_contents: dict[str, str | None] = {}
-        head_contents: dict[str, str | None] = {}
-        touched_paths: list[str] = []
-        for f in files:
-            fname, prev = str(f.get("filename") or ""), str(f.get("previous_filename") or "")
-            for p in (fname, prev):
-                if p and p not in touched_paths:
-                    touched_paths.append(p)
-            if fname and (WORKFLOW_PATH_RE.match(fname) or GOVERNANCE_POLICY_JSON_RE.match(fname) or CODEOWNERS_PATH_RE.match(fname)):
-                if head_sha:
-                    head_contents[fname] = self.file_text(gh, repo, fname, head_sha)
-                if f.get("status") == "modified" and base_ref:
-                    base_contents[fname] = self.file_text(gh, repo, fname, base_ref)
+        def read(path, side):
+            ref = head_sha if side == "head" else base_ref
+            return self.file_text(gh, repo, path, ref) if ref else None
 
+        overrides_path = self.overrides_path if repo.lower() == (self.overrides_repo or "").lower() else ""
+        base_contents, head_contents = rule_file_contents(files, read, overrides_path)
+        touched_paths = list(dict.fromkeys(
+            str(f.get(key)) for f in files for key in ("filename", "previous_filename") if f.get(key)))
+        files = with_full_patches(files, read)
         push_activity, pr_commit_shas = self._collect_funds_supervision_evidence(gh, repo, n, files, pol, head_ref)
         allowlisted_gate_sync_ok = False
         gov_hits = [p for p in touched_paths if any(p == g or p.startswith(g.rstrip("/") + "/") for g in GOVERNANCE_PATHS)]
@@ -2424,7 +2410,7 @@ class Coordinator:
             push_activity=push_activity, pr_commit_shas=pr_commit_shas, is_coordinator_repo=is_coord_repo,
             dependabot_kind=dependabot_kind, base_contents=base_contents, head_contents=head_contents,
             verify_sha_targets_fn=lambda pairs: self.verify_sha_targets(gh, pairs),
-            allowlisted_gate_sync_ok=allowlisted_gate_sync_ok,
+            allowlisted_gate_sync_ok=allowlisted_gate_sync_ok, overrides_path=overrides_path,
         )
         return tier_info, files
 
