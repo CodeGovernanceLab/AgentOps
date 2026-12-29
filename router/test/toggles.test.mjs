@@ -35,6 +35,7 @@ test("ten disables, one enable and a redelivery share one durable ten-minute win
   await queueToggle(storage, toggleReceipt(event(11, "enable"), env), 599999);
   await queueToggle(storage, toggleReceipt(event(12, "enable"), env), 600000);
   assert.equal(alarm, 600000);
+  alarm = null; // the platform clears an alarm when it goes off
   await flushToggles(storage, 600001, send);
   assert.equal(sent.length, 1);
   assert.match(sent[0], /Disabled: 10\nEnabled: 1\n· app #1\n/);

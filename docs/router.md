@@ -156,9 +156,13 @@ in Telegram without opening GitHub:
      not yet on it. A PR whose merge releases something joins too, and its line says so.
    - When two or more READY PRs exist the router sends or updates ONE batch card instead of
      separate cards: per PR `repo#num`, a one-line summary and the short head sha, a per-item
-     `Skip` button and `Approve all N`. The first READY PR still gets its normal card (nothing
-     else is known yet); once a batch forms, that earlier card loses its buttons. A single READY
-     PR never gets a batch card.
+     `Skip` button and `Approve all N`. A single READY PR never gets a batch card.
+   - The first READY PR waits `CARD_COLLECT_MINUTES` (`wrangler.toml`, 15) for others, so that the
+     pull requests of one matter arrive as one card. Later ones do not extend the wait. While a card
+     with buttons is already waiting for the Owner, a new PR joins it at once and the earlier single
+     card loses its buttons. The wait ends with an alarm of the store: every PR is read again, what
+     is closed, held, approved or changed is dropped, and a delivery that failed is tried again.
+     Deployment approvals, renewals and alerts do not wait. `0` turns the wait off.
    - A batch of silent cards arrives without a sound. When an urgent RED PR joins it, the
      router sends the batch as a new message with a sound and retires the old one.
    - Telegram `callback_data` is limited to 64 bytes, so the batch (repo, PR, full 40-char head
@@ -180,7 +184,7 @@ in Telegram without opening GitHub:
    - A release is never approved without its note: the deploy label and the deploy flag of the
      decision comment for the current head are read again at confirm, and an item that the card did
      not mark is skipped. A deploy flag that appears later adds the note and bumps the batch version.
-   - A batch holds up to eight PRs. A further one gets its own card.
+   - A batch holds up to eight PRs. Further ones form the next batch, or get a single card.
    - Autoland resolves required checks independently before merging. Daily batches also
      retain the required contexts supplied by the digest and recheck them at confirmation.
      A new head requires fresh approval unless it passes the verified same-diff base

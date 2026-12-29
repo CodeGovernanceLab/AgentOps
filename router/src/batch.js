@@ -336,8 +336,8 @@ export async function updatePrCards(env, change, locale, fetchImpl, nowSec = Mat
 }
 
 // ---- forming / updating the batch when a READY card arrives ----
-// Returns {handled:true} when the batch card was sent/updated (caller must NOT send the single card);
-// otherwise {handled:false, afterSend(messageId)} so the single card can be remembered for later batching.
+// Returns {handled:true} when the batch card was sent/updated, or when the card waits for others
+// (`held`, see collect.js): the caller must NOT send the single card then. Otherwise {handled:false, afterSend(messageId)} so the single card can be remembered for later batching.
 export async function maybeBatchCard(env, card, opts = {}) {
   const fetchImpl = opts.fetchImpl || fetch;
   const nowSec = opts.nowSec ?? Math.floor(Date.now() / 1000);
@@ -354,7 +354,7 @@ export async function maybeBatchCard(env, card, opts = {}) {
   const locale = resolveLocale(opts.locale || env.TELEGRAM_LOCALE);
   const first = await validateReadyPr(fetchImpl, pat, { repo: meta.repo, pr: meta.pr, head: meta.head_sha, deploy: meta.deploy }, locale, env);
   if (first.reason === "closed") return { handled: false, closed: true };
-  if (!first.ok && first.reason !== "deploy") return none; // not READY: today's single card behaviour
+  if (!first.ok && first.reason !== "deploy") return { ...none, reason: first.reason }; // not READY: single card
   const item = { ...batchItem(card, nowSec), deploy: !!meta.deploy || !first.ok };
   const added = await store.call("pool_add", { item, nowSec });
   if (!added.ok || added.skipped) return none;
@@ -362,7 +362,8 @@ export async function maybeBatchCard(env, card, opts = {}) {
     if (messageId) await store.call("pool_set_msg", { key: item.key, head: item.head, messageId, chatId: String(env.TELEGRAM_CHAT_ID || "") });
   };
 
-  const ready = [item];
+  const own = added.items.find((it) => it.key === item.key) || item; // with the time of its first card
+  const ready = [own];
   const stale = [];
   for (const other of added.items) {
     if (other.key === item.key) continue;
@@ -380,19 +381,29 @@ export async function maybeBatchCard(env, card, opts = {}) {
   const chatId = String(env.TELEGRAM_CHAT_ID || "").trim();
   if (!token || !chatId) return { handled: false, afterSend };
 
-  const active = (await store.call("batch_active", { nowSec })).batch;
-  if (!active && ready.length < 2) return { handled: false, afterSend };
+  let active = (await store.call("batch_active", { nowSec })).batch;
+  // A full batch stays as it is, and the next pull requests form another one.
+  if (active?.items.length >= MAX_BATCH_ITEMS && !active.items.some((it) => it.key === item.key)) active = null;
+  const others = ready.filter((it) => it.key !== item.key && (!it.batch || it.batch === active?.id));
+  // With a card already on the Owner's screen, this one joins it at once. Otherwise it waits for others.
+  const waitMs = opts.collected ? 0 : Math.max(0, Number(env.CARD_COLLECT_MINUTES) || 0) * 60_000;
+  if (waitMs && !active && !others.some((it) => it.single_msg)) {
+    const held = await store.call("pool_hold", { key: item.key, head: item.head, card: { ...card, live: undefined }, nowMs: nowSec * 1000, waitMs });
+    if (held.ok) return { handled: true, held: true };
+  }
+  if (!active && !others.length) return { handled: false, afterSend };
+  const members = [own, ...others].slice(0, MAX_BATCH_ITEMS).sort((a, b) => ready.indexOf(a) - ready.indexOf(b));
 
   let batch;
   if (active) {
-    const up = await store.call("batch_upsert", { id: active.id, items: ready.slice(0, MAX_BATCH_ITEMS), nowSec });
+    const up = await store.call("batch_upsert", { id: active.id, items: members, nowSec });
     if (!up.ok) return { handled: false, afterSend };
     batch = up.batch;
     if (!batch.items.some((it) => it.key === item.key)) return { handled: false, afterSend }; // the batch is full
-    if (!up.changed) return { handled: true, batch };
+    if (!up.changed && batch.message_id) return { handled: true, batch };
   } else {
     const created = await store.call("batch_create", {
-      batch: { id: newBatchId(), items: ready.slice(0, MAX_BATCH_ITEMS), exp: nowSec + INITIAL_TTL_SEC },
+      batch: { id: newBatchId(), items: members, exp: nowSec + INITIAL_TTL_SEC },
       nowSec,
     });
     if (!created.ok) return { handled: false, afterSend };
@@ -400,6 +411,7 @@ export async function maybeBatchCard(env, card, opts = {}) {
   }
 
   await publishBatch(env, store, batch, locale, nowSec, fetchImpl);
+  await store.call("pool_release", { keys: batch.items.map((it) => it.key), batch: batch.id });
   // Remove single-card buttons only once the replacement has been delivered.
   for (const it of batch.items) {
     const old = added.items.find((x) => x.key === it.key);

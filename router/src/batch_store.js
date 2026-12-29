@@ -7,7 +7,8 @@
 // a batch can be claimed exactly once and a concurrent double confirm cannot approve twice.
 
 import { queueAdvisory, wakeAdvisory } from "./advisory.js";
-import { flushToggles, queueToggle, toggleSummary } from "./toggles.js";
+import { deliverCollected } from "./collect.js";
+import { armBy, flushToggles, queueToggle, toggleSummary } from "./toggles.js";
 import { prHeading } from "./pr_state.js";
 import { tgApi } from "./telegram_api.js";
 import { ownerTransition, invalidateOwnerCards } from "./owner_store.js";
@@ -19,6 +20,7 @@ export const MAX_BATCH_ITEMS = 8;
 const POOL_PREFIX = "pool:";
 const BATCH_PREFIX = "batch:";
 const ACTIVE_KEY = "active_batch";
+const COLLECT_KEY = "collect";
 const USED_RETENTION_SEC = 24 * 3600;
 
 export class BatchStoreCore {
@@ -56,6 +58,10 @@ export class BatchStoreCore {
       case "pool_add": return this.run(() => this.poolAdd(a.item, a.nowSec));
       case "pool_set_msg": return this.run(() => this.poolSetMsg(a.key, a.head, a.messageId, a.chatId));
       case "pool_remove": return this.run(() => this.poolRemove(a.keys, a.heads));
+      case "pool_hold": return this.run(() => this.poolHold(a));
+      case "pool_release": return this.run(() => this.poolRelease(a.keys, a.batch));
+      case "collect_due": return this.run(() => this.collectDue(a.nowMs));
+      case "collect_end": return this.run(() => this.collectEnd(a.nowMs));
       case "pool_mark_skipped": return this.run(() => this.poolMarkSkipped(a.key, a.head, a.item));
       default: return this.callBatch(op, a);
     }
@@ -129,9 +135,12 @@ export class BatchStoreCore {
     const sameHead = prev && prev.head === item.head;
     await this.storage.put(POOL_PREFIX + item.key, {
       ...item,
+      ts: sameHead ? prev.ts : item.ts,
       skip: false,
       single_msg: sameHead ? prev.single_msg : undefined,
       single_chat: sameHead ? prev.single_chat : undefined,
+      card: sameHead ? prev.card : undefined,
+      batch: sameHead ? prev.batch : undefined,
     });
     return { ok: true, skipped: false, items: await this.poolList(nowSec) };
   }
@@ -148,6 +157,55 @@ export class BatchStoreCore {
     }
     out.sort((a, b) => (a.ts || 0) - (b.ts || 0) || String(a.key).localeCompare(String(b.key)));
     return out;
+  }
+
+  // ---- cards that wait a few minutes for others, so that one matter gives one card ----
+  // The first card starts the wait and later ones do not extend it.
+  async poolHold({ key, head, card, nowMs, waitMs }) {
+    const cur = await this.storage.get(POOL_PREFIX + key);
+    if (!cur || cur.head !== head) return { ok: false };
+    await this.storage.put(POOL_PREFIX + key, { ...cur, card });
+    let wait = await this.storage.get(COLLECT_KEY);
+    if (!wait) {
+      wait = { until: nowMs + waitMs, tries: 0 };
+      await this.storage.put(COLLECT_KEY, wait);
+    }
+    await armBy(this.storage, wait.until);
+    return { ok: true };
+  }
+
+  // Called once a card or batch was delivered, or is not needed any more.
+  async poolRelease(keys, batch) {
+    for (const key of keys) {
+      const cur = await this.storage.get(POOL_PREFIX + key);
+      if (cur) await this.storage.put(POOL_PREFIX + key, { ...cur, card: undefined, batch });
+    }
+    return { ok: true };
+  }
+
+  async collectDue(nowMs) {
+    const wait = await this.storage.get(COLLECT_KEY);
+    if (!wait) return { due: false };
+    if (nowMs < wait.until) {
+      await armBy(this.storage, wait.until);
+      return { due: false };
+    }
+    const cards = (await this.poolList(Math.floor(nowMs / 1000))).filter((it) => it.card).map((it) => it.card);
+    return { due: true, cards };
+  }
+
+  // Cards that are still held were not delivered, or arrived during the delivery. Try them again, ever later.
+  async collectEnd(nowMs) {
+    const held = (await this.poolList(Math.floor(nowMs / 1000))).some((it) => it.card);
+    if (!held) {
+      await this.storage.delete(COLLECT_KEY);
+      return { ok: true };
+    }
+    const tries = ((await this.storage.get(COLLECT_KEY))?.tries || 0) + 1;
+    const until = nowMs + Math.min(tries, 60) * 60_000;
+    await this.storage.put(COLLECT_KEY, { until, tries });
+    await armBy(this.storage, until);
+    return { ok: true };
   }
 
   async poolSetMsg(key, head, messageId, chatId) {
@@ -275,6 +333,8 @@ export class ApprovalBatchStore {
 
   async alarm() {
     const env = this.env;
+    // Outside the queue, because the delivery makes calls to this store itself.
+    await deliverCollected({ ...env, APPROVAL_BATCH_STORE: this.local() }).catch(() => console.error("collected cards failed"));
     return this.core.run(async () => {
       const storage = this.core.storage;
       const wait = await storage.get("advisory");
@@ -286,6 +346,10 @@ export class ApprovalBatchStore {
           disable_web_page_preview: true,
         }));
     });
+  }
+
+  local() {
+    return { idFromName: (name) => name, get: () => ({ fetch: (url, init) => this.fetch(new Request(url, init)) }) };
   }
 
   async fetch(request) {
