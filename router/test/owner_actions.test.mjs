@@ -105,7 +105,7 @@ function fixture(t) {
   env.APPROVAL_BATCH_STORE = namespace(env);
   const w = {
     env, sendMessage: [], editMessageText: [], answerCallbackQuery: [], writes: [], files: [], total: 1,
-    timeline: [commit(head), approval], comments: [state({ _head: head, required_checks: ["ci"] })],
+    timeline: [commit(head), approval], comments: [state({ _head: head, merge_refused_head: head, required_checks: ["ci"] })],
     status: () => github(env, "status", { sha: head, context: "risk-gate", state: "failure", description: "needs owner-approved" }),
     emit: () => github(env, "issue_comment", {
       action: "edited", issue: { number: 7, pull_request: {}, labels: w.pr.labels }, comment: w.comments[0],
@@ -699,7 +699,7 @@ test("B: post-review blocked state shows explicit waiting copy for active adviso
   const w = fixture(t);
   w.comments = [{
     user: bot,
-    body: `<!-- agentops-state ${JSON.stringify({ _head: head, ai_head: head, ai_wait_noted: head, required_checks: ["ci"] })} -->\n` +
+    body: `<!-- agentops-state ${JSON.stringify({ _head: head, merge_refused_head: head, ai_head: head, ai_wait_noted: head, required_checks: ["ci"] })} -->\n` +
       `**Autoland:** waiting: advisory AI review window (30m max; until ${futureDeadline})`,
   }];
   w.afterReview = () => { w.pr.mergeable_state = "blocked"; };
@@ -711,7 +711,7 @@ test("B: post-review blocked state shows explicit waiting copy for active adviso
   wEn.env.TELEGRAM_LOCALE = "en";
   wEn.comments = [{
     user: bot,
-    body: `<!-- agentops-state ${JSON.stringify({ _head: head, ci_waiting_head: head, required_checks: ["ci"] })} -->\n` +
+    body: `<!-- agentops-state ${JSON.stringify({ _head: head, merge_refused_head: head, ci_waiting_head: head, required_checks: ["ci"] })} -->\n` +
       `**Autoland:** waiting for checks (1 pending: ci)`,
   }];
   wEn.afterReview = () => { wEn.pr.mergeable_state = "blocked"; };
@@ -722,7 +722,7 @@ test("B: post-review blocked state shows explicit waiting copy for active adviso
   const wTimedOut = fixture(t);
   wTimedOut.comments = [{
     user: bot,
-    body: `<!-- agentops-state ${JSON.stringify({ _head: head, ci_waiting_head: head, ci_waiting_timed_out: true, required_checks: ["ci"] })} -->\n` +
+    body: `<!-- agentops-state ${JSON.stringify({ _head: head, merge_refused_head: head, ci_waiting_head: head, ci_waiting_timed_out: true, required_checks: ["ci"] })} -->\n` +
       `**Autoland:** waiting on CI (>2h; deferred to daily digest)`,
   }];
   wTimedOut.afterReview = () => { wTimedOut.pr.mergeable_state = "blocked"; };
@@ -734,7 +734,7 @@ test("B: post-review blocked state shows explicit waiting copy for active adviso
   const wExpired = fixture(t);
   wExpired.comments = [{
     user: bot,
-    body: `<!-- agentops-state ${JSON.stringify({ _head: head, ai_head: head, ai_wait_noted: head, required_checks: ["ci"] })} -->\n` +
+    body: `<!-- agentops-state ${JSON.stringify({ _head: head, merge_refused_head: head, ai_head: head, ai_wait_noted: head, required_checks: ["ci"] })} -->\n` +
       `**Autoland:** waiting: advisory AI review window (30m max; until ${pastDeadline})`,
   }];
   wExpired.afterReview = () => { wExpired.pr.mergeable_state = "blocked"; };
