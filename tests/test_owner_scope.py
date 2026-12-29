@@ -46,6 +46,7 @@ class OwnerScopeTests(unittest.TestCase):
         self.assertEqual(self.tier(file, heads=heads, pol={"auto_pins": False}), "RED")
         for key in ("red_paths", "owner_paths"):
             self.assertEqual(self.tier(file, heads=heads, pol={key: [".github/workflows/"]}), "RED")
+        self.assertEqual(self.tier(file, heads=heads, pol={"_owner_approval_paths": [file["filename"]]}), "RED")
         self.assertEqual(self.tier(file, heads={}), "RED")
         own, own_heads = pin(action="acme/shared/.github/workflows/scan.yml")
         self.assertEqual(self.tier(own, heads=own_heads), "YELLOW")

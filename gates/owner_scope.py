@@ -285,8 +285,7 @@ def routine_pin(repo: str, pol: dict, file: dict, base_text, head_text, *, trust
     """
     path = _edited_workflow(file, base_text, head_text)
     if (
-        pol.get("auto_pins", True) is not True or not path
-        or any(_matches_rule(path, rule) for key in ("red_paths", "owner_paths") for rule in _rules(pol, key))
+        pol.get("auto_pins", True) is not True or not path or _stricter(pol, path)
     ):
         return False, False
     funds = is_funds_path_repo(repo, pol)
