@@ -155,8 +155,8 @@ def card_brief(comments, coordinator_login, head):
 
 def brief_summary(brief):
     """The first point of a brief ("1) what changed; 2) risk ..."), without its number and label."""
-    first = re.split(r"[;；。]|\s+2[)）.、]", str(brief or ""), maxsplit=1)[0]
-    return re.sub(r"^\s*(?:1[)）.、]\s*)?(?:改了什么\s*[:：]\s*)?", "", first).strip()[:60]
+    first = re.split(r"[;；。]|\s+2(?:[)）、]|\.(?!\d))", str(brief or ""), maxsplit=1)[0]
+    return re.sub(r"^\s*(?:1(?:[)）、]|\.(?!\d))\s*)?(?:改了什么\s*[:：]\s*)?", "", first).strip()[:60]
 
 
 def build_daily_red_digest_messages(items, *, locale="en", max_chars=3800):

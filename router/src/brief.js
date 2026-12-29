@@ -6,7 +6,7 @@ function cleanBriefPart(text) {
     .replace(/^Coordinator follow-up:\s*/i, "")
     .replace(/`/g, "")
     .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/^\s*\d+[)）.、]\s*/, "")
+    .replace(/^\s*\d+(?:[)）、]|\.(?!\d))\s*/, "")
     .replace(/^(?:改了什么|干了什么|行为变更|改动|主要改动|最大风险|敏感边界|风险|建议|建议操作|测试\/回滚|问题|缺陷|注意|What it does|Change|Biggest risk|Risk|Recommendation|Caution|Bug|Note)\s*[:：]\s*/i, "")
     .trim();
 }

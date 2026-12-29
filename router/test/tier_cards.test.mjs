@@ -259,4 +259,5 @@ test("Chinese RED card shows AI caution in the risk line ONLY for concrete diff 
   // 4) Points that are numbered but not separated by a semicolon keep their own lines.
   const numbered = makeZhCard("1) 把测试改到自建机。 2) 风险：自建机停机时检查会卡住；改动可一键回滚。");
   assert.deepEqual(numbered.text.split("\n").slice(1, 4), ["把测试改到自建机", "", "最坏情况：自建机停机时检查会卡住（涉及部署）"]);
+  assert.match(makeZhCard("调整上限；1.5% 的订单可能被误拒").text, /^最坏情况：1\.5% 的订单可能被误拒/m);
 });
