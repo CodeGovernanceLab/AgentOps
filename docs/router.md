@@ -60,6 +60,11 @@ agentops-router Cron Trigger (every 30 minutes)
 7. **Webhook** on the Coordinator App: active, URL = router, secret =
    `ROUTER_WEBHOOK_SECRET`, events *Check suite*, *Issues*, *Issue comments*,
    *Pull request*, *Pull request review*, *Status*, *Workflow job*, *Workflow run*.
+   To move the router to another address, deploy it there, set the environment secret
+   `ROUTER_URL` to the new address and run the deploy workflow with `connect`. It changes the
+   App and the Telegram bot together. Then remove the cron trigger of the old Worker, so that
+   timers do not start twice. Cards sent by the old Worker stop working. To go back, set
+   `ROUTER_URL` to the old address and run `connect` again.
 8. **Repository rules**: do not require conversation resolution (review gating
    uses head-bound receipts; AI review defaults to `advisory`).
 9. Remove Coordinator keys from development hosts (VPS hosts stay completely
