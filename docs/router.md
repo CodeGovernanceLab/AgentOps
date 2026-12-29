@@ -239,7 +239,8 @@ using the configured Coordinator App ID and matching bot slug.
   after removal, the PR can remain unapproved. Ordinary and batch approvals
   continue to add the label only.
 - **Review & merge** appears for a newly added governance policy or a blocked
-  bot PR under an approving review rule. Confirm within five minutes. The router
+  bot PR under an approving review rule, once GitHub refused Autoland's own merge
+  of that head (`merge_refused_head` in its state). Confirm within five minutes. The router
   verifies the Owner label against the timeline, trusted clearing status or
   Coordinator carry record and requires green CI including approval gates.
   It submits an approving review pinned to the full head, then rechecks the
