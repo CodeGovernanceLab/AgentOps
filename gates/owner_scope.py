@@ -1,38 +1,37 @@
 """Judge a change by its effect, with the same rules in every repository.
 
 The Owner decides what moves real money, gives new access, deletes data, loosens a rule, or goes
-live without a way back. Everything else merges once its checks pass. These rules find the
-workflow, settings and naming changes that do none of that:
+live without a way back. Everything else merges once its checks pass; the weekly fix run and the
+monthly audit look at it afterwards. These rules find the files that need the Owner:
 
-- A workflow change that only moves trusted actions to verified commits is routine, also in a
-  deploy workflow. The pinned repository already approved that commit through its own rules.
-- An edited unprivileged workflow is routine when it gains no access, loses no condition and
-  checks no less than before. Privileged and deploy workflows still need the Owner.
+- Money rules (approval files, live switches, limits, deploy files, login code) apply on the funds
+  path, where they can move real money. Elsewhere the same words are ordinary code.
+- A key file, an `.env` file and a permission file that is not code are credentials everywhere, and
+  so is a new line that grants cloud access.
+- Workflows are judged by `gates/workflow_effect.py`.
 - A change of the central settings that only registers timers or watches is routine.
-- A picture, document or test is not a credential because of its name.
 
 A repository can be stricter (`auto_pins: false`, `auto_workflows: false`, `red_paths`,
-`owner_paths`, a workflow named in `owner_approval_paths`). `auto_code_paths` (source files that
-may contain login code) and `deploy_paths` (what `merge_deploys` publishes) state facts about one
-repository; adding them is a loosening and needs the Owner.
+`owner_paths`, a file named in `owner_approval_paths`). `deploy_paths` (what `merge_deploys`
+publishes) and `auto_rollback` (a failed release returns to the version before it) state facts
+about one repository; adding them is a loosening and needs the Owner.
 """
 from __future__ import annotations
 
-from collections import Counter
 import json
 import os
 import re
 
 from gates.policy_layers import merge_layers
 from gates.tier_patterns import (
-    APPROVAL_PATH_RE,
-    _PRIVILEGED_WORKFLOW_RES, _USES_RE, DEPLOY_PATH_RE, DEPLOY_WORKFLOW_PATH_RE, DOC_EXT_RE,
-    MONEY_TRADING_DIFF_RE, SAFE_BINARY_EXTS, SAFETY_BYPASS_RE, SECRETS_IAM_DIFF_RE, SECRETS_IAM_PATH_RE, TEST_PATH_RE, WORKFLOW_PATH_RE, _matches_rule,
-    _norm_path, is_deploy_workflow_content, is_funds_path_repo, is_trusted_action, privileged_workflow_reason,
+    APPROVAL_PATH_RE, DEPLOY_PATH_RE, DEPLOY_WORKFLOW_PATH_RE, DOC_EXT_RE, IAM_DIFF_RE, MONEY_TRADING_DIFF_RE,
+    SAFE_BINARY_EXTS, SECRETS_IAM_DIFF_RE, SECRETS_IAM_PATH_RE, TEST_PATH_RE, WORKFLOW_PATH_RE, _matches_rule, _norm_path,
+    is_funds_path_repo, is_trusted_action,
 )
+from gates.workflow_effect import money_workflow
 
 # Settings the re-audit needs: the exceptions, the protected paths, and what marks a funds-path repository.
-AUDIT_KEYS = ("auto_pins", "auto_code_paths", "auto_workflows", "red_paths", "owner_paths",
+AUDIT_KEYS = ("auto_pins", "auto_workflows", "red_paths", "owner_paths",
               "funds_path_repo", "funds_paths", "unattended_funds_deny_paths")
 
 SOURCE_EXT_RE = re.compile(
@@ -91,28 +90,20 @@ def opt_ins(read_text, repo: str) -> dict:
     return found
 
 
-def is_auto_code(repo: str, pol: dict, paths: list[str]) -> bool:
-    """True when every path is source code that the repository lets agents merge."""
-    rules = _rules(pol, "auto_code_paths")
-    if not rules or not paths or is_funds_path_repo(repo, pol):
-        return False
-    return all(SOURCE_EXT_RE.search(p) and any(_matches_rule(p, rule) for rule in rules) for p in paths)
-
-
 def is_test_source(paths: list[str]) -> bool:
     """True when every path is the source of a test. Test data such as frozen results is not."""
     return bool(paths) and all(TEST_PATH_RE.search(p) and SOURCE_EXT_RE.search(p) for p in paths)
 
 
-def approval_file(paths: list[str], auto_code: bool) -> bool:
+def approval_file(paths: list[str]) -> bool:
     """True when this may be an approval or a frozen decision, and not a screen or test about one."""
-    return not auto_code and not is_test_source(paths) and any(
+    return not is_test_source(paths) and any(
         APPROVAL_PATH_RE.search(_norm_path(p)) or APPROVAL_PATH_RE.search(p) for p in paths)
 
 
-def money_change(changed: list[str], auto_code: bool) -> bool:
-    """True when a changed line names a live switch, a trading limit or a risk tier."""
-    return not auto_code and any(MONEY_TRADING_DIFF_RE.search(line) for line in changed)
+def money_change(paths: list[str], changed: list[str]) -> bool:
+    """True when a changed line names a live switch, a trading limit or a risk tier. Tests and records only mention one."""
+    return not all(TEST_PATH_RE.search(p) or p.startswith("docs/") for p in paths) and any(MONEY_TRADING_DIFF_RE.search(line) for line in changed)
 
 
 def plain_names(paths: list[str]) -> bool:
@@ -131,81 +122,54 @@ _ACCESS_RE = re.compile(
 _DECISION_RE = re.compile(
     r"\b(?:if|else|elif|unless|when|switch|guard|return|throw|raise|assert|abort|40[13]|(?:check|valid|ensure)\w*)\b|"
     r"[&|]{2}|\?\s")
-_STYLE_RE = re.compile(r"\.(?:css|less|scss|wxss)$", re.I)
+# What a visitor sees. The server decides who gets in, not the page.
+_PAGE_RE = re.compile(r"\.(?:css|less|scss|wxss|html|vue|[jt]sx|wxml)$", re.I)
 
 
-def credential_change(paths: list[str], changed: list[str]) -> tuple[str, bool]:
-    """Return (reason, is_diff) when this file is a credential or access change, else ("", False).
+def _about_access(paths: list[str], changed: list[str], source: bool) -> bool:
+    """True when a file named after access is no source code, is moved, or changes in what it decides."""
+    names = [_norm_path(p) for p in paths]
+    if not any(SECRETS_IAM_PATH_RE.search(name) for name in names):
+        return False
+    decides = any(SECRETS_IAM_PATH_RE.search(re.sub(r"secrets?", "", name)) for name in names)
+    return not source or decides and len(set(names)) > 1 or any(
+        _ACCESS_RE.search(line) or decides and _DECISION_RE.search(line) for line in changed)
 
-    Diff-based IAM/secret/OIDC matches take precedence over path matches so `auto_code_paths`
-    can never downgrade them. Source code needs the Owner when the changed lines are about access,
-    change a decision in a file named after it, or move such a file ("secret" alone also names
-    ordinary features).
+
+def login_change(paths: list[str], changed: list[str]) -> str:
+    """Why this is a credential or a change of who gets in, or "". For the funds path.
+
+    Source code needs the Owner when the changed lines are about access, change a decision in a
+    file named after it, or move such a file ("secret" alone also names ordinary features).
     """
-    if plain_names(paths) or paths and all(_STYLE_RE.search(p) for p in paths):
-        return "", False
+    if plain_names(paths) or paths and all(_PAGE_RE.search(p) or p.startswith("docs/") for p in paths):
+        return ""
     source = bool(paths) and all(SOURCE_EXT_RE.search(p) for p in paths)
     lines = [_PLAIN_SECRETS_RE.sub("", line) for line in changed] if source else changed
     if not all(DOC_EXT_RE.search(p) for p in paths) and any(SECRETS_IAM_DIFF_RE.search(ln) for ln in lines):
-        return "diff touches secrets/IAM/OIDC in", True
-    names = [_norm_path(p) for p in paths]
-    if any(SECRETS_IAM_PATH_RE.search(name) for name in names):
-        decides = any(SECRETS_IAM_PATH_RE.search(re.sub(r"secrets?", "", name)) for name in names)
-        if not source or decides and len(set(names)) > 1 or any(_ACCESS_RE.search(line) or decides and _DECISION_RE.search(line) for line in changed):
-            return "touches secrets/IAM/auth path", False
-    return "", False
+        return "diff touches secrets/IAM/OIDC in"
+    return "touches secrets/IAM/auth path" if _about_access(paths, changed, source) else ""
 
 
-# Lines that grant something: a new one needs the Owner.
-_TRIGGER_RE = re.compile(
-    r"^\s*['\"]?(?:pull_request|issue_comment|issues|discussion\w*|repository_dispatch|workflow_call|fork|watch|"
-    r"push|schedule|workflow_dispatch|release|merge_group)\b")
-_GRANT_RES = (*(rx for rx, _ in _PRIVILEGED_WORKFLOW_RES), _USES_RE, _TRIGGER_RE,
-              re.compile(r"\bruns-on\b|\bgithub\.token\b|^\s*['\"]?on['\"]?\s*:"))
-# Lines that hold something back: losing one needs the Owner.
-_GUARD_RE = re.compile(r"^\s*(?:-\s+)?['\"]?(?:if|needs|branches|permissions|environment)['\"]?\s*:|:\s*(?:read|none)\b")
+_KEY_FILE_RE = re.compile(
+    r"(?:^|/)\.env(?:[._-](?!(?:example|sample|template)$).*)?$|\.(?:pem|key|p12|pfx|jks|keystore)$", re.I)
+_SCRIPT_RE = re.compile(r"\.(?:sh|bash|ps1|go|rs|rb|php|sql|c|cc|cpp|h|m|mm)$", re.I)
 
 
-# Lines that make a check run less often, or let it fail without notice.
-_FILTER_RE = re.compile(r"^\s*(?:-\s+)?['\"]?(?:if|paths|paths-ignore|branches-ignore)['\"]?\s*:")
-_IGNORED_FAILURE_RE = re.compile(r"\|\|\s*(?:true|:|exit\s+0)(?=\W|$)|\bset\s+\+e\b")
-# Triggers and commands that check something: losing one needs the Owner.
-_CHECK_RE = re.compile(
-    r"^\s*(?:-\s+)?['\"]?(pull_request|merge_group|schedule)\b|"
-    r"\b(pytest|unittest|(?:npm|pnpm|yarn)(?:\s+run)?\s+(?:test|lint|build)\b[\w:-]*|node\s+--(?:test|check)|vitest|jest|"
-    r"playwright\s+test|gradlew?|xcodebuild|mvnw?|ruff|mypy|pyright|flake8|eslint|tsc|shellcheck|actionlint|"
-    r"gitleaks|pip-audit|npm\s+audit|bash\s+-n|compileall|[\w./-]*(?:tests?|check|verify|validate|lint|scan|audit)"
-    r"[\w-]*\.(?:sh|py|m?js|cjs))\b", re.I)
-
-
-def _checks(text: str) -> Counter:
-    """How often each check, and each action, occurs in a workflow."""
-    lines = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
-    found = Counter(" ".join((a or b).lower().split()) for line in lines for a, b in _CHECK_RE.findall(line))
-    found.update(ref.split("@", 1)[0].lower() for line in lines for ref in _USES_RE.findall(line))
-    return found
-
-
-def _count(text: str, patterns) -> Counter:
-    lines = (re.sub(r"\s+#.*$", "", line) for line in text.splitlines() if not line.lstrip().startswith("#"))
-    return Counter(" ".join(line.split()) for line in lines if any(rx.search(line) for rx in patterns))
-
-
-def _blocks(text: str, pattern) -> Counter:
-    """Each condition with the lines below it, because an `if` or a branch list can span several lines."""
-    lines = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
-    found = Counter()
-    for i, line in enumerate(lines):
-        if not pattern.search(line):
-            continue
-        depth, block = len(line) - len(line.lstrip()), [line.strip()]
-        for below in lines[i + 1:]:
-            indent = len(below) - len(below.lstrip())
-            if indent < depth or indent == depth and not below.lstrip().startswith("- ") or line.lstrip().startswith("- ") and indent <= depth + 2:
-                break
-            block.append(below.strip())
-        found["\n".join(block)] += 1
-    return found
+def grants_access(paths: list[str], added: list[str], status: str = "") -> str:
+    """Why this file is a credential or gives new cloud access, or "". For every repository."""
+    if status == "removed":
+        return ""
+    if any(_KEY_FILE_RE.search(p) for p in paths):
+        return "adds or changes the key file"
+    if plain_names(paths) or paths and all(TEST_PATH_RE.search(p) or p.startswith("docs/") for p in paths):
+        return ""
+    if any(IAM_DIFF_RE.search(line) for line in added):
+        return "grants cloud access in"
+    code = all(rx.search(p) for p in paths for rx in [SOURCE_EXT_RE if SOURCE_EXT_RE.search(p) else _SCRIPT_RE])
+    if not code and any(SECRETS_IAM_PATH_RE.search(_norm_path(p)) for p in paths):
+        return "changes the permission or credential file"
+    return ""
 
 
 def owner_rules(pol: dict, path: str) -> list[str]:
@@ -232,24 +196,6 @@ def _edited_workflow(file: dict, base_text, head_text) -> str:
     known = isinstance(base_text, str) and isinstance(head_text, str) and base_text != head_text
     edited = file.get("status") == "modified" and not file.get("previous_filename")
     return path if known and edited and WORKFLOW_PATH_RE.match(path) else ""
-
-
-def routine_workflow(pol: dict, file: dict, base_text, head_text) -> bool:
-    """True when an edited unprivileged workflow can do no more than before and checks no less."""
-    path = _edited_workflow(file, base_text, head_text)
-    if (
-        pol.get("auto_workflows", True) is not True
-        or not path or DEPLOY_WORKFLOW_PATH_RE.match(path) or _stricter(pol, path)
-        or any(is_deploy_workflow_content(text) or privileged_workflow_reason(text) for text in (base_text, head_text))
-    ):
-        return False
-    grants = (*_GRANT_RES, SAFETY_BYPASS_RE, _IGNORED_FAILURE_RE, MONEY_TRADING_DIFF_RE)
-    return not (
-        _count(head_text, grants) - _count(base_text, grants)
-        or _blocks(base_text, _GUARD_RE) - _blocks(head_text, _GUARD_RE)
-        or _blocks(head_text, _FILTER_RE) - _blocks(base_text, _FILTER_RE)
-        or _checks(base_text) - _checks(head_text)
-    )
 
 
 _PIN_RE = re.compile(r"""^(\s*(?:-\s+)?['"]?uses['"]?\s*:\s*['"]?)([\w.-]+/[\w.-]+)((?:/[^\s@#'"]+)?)@([0-9a-f]{40})\b""")
@@ -308,11 +254,19 @@ def _json_object(text):
     return data if isinstance(data, dict) and all(isinstance(v, dict) for v in data.values()) else None
 
 
+def _moves_money_or_deploys(repo: str, settings: dict, old: dict, new: dict) -> bool:
+    """True when a timer changes that starts a deployment, or a money workflow on the funds path."""
+    moved = [name for name in old.keys() | new.keys() if old.get(name) != new.get(name)]
+    if is_funds_path_repo(repo, settings) and any(money_workflow(name) for name in moved):
+        return True
+    return any(DEPLOY_WORKFLOW_PATH_RE.match(f".github/workflows/{name}") for name in moved if name in new)
+
+
 def routine_overrides(file: dict, base_text, head_text) -> bool:
     """True when the central settings only gain or lose timers, or gain watches.
 
     A timer starts a workflow that is already on the default branch. It needs the Owner when that
-    workflow deploys or its repository is on the funds path. Removing a watch loosens a rule.
+    workflow deploys, or moves money on the funds path. Removing a watch loosens a rule.
     """
     base, head = _json_object(base_text), _json_object(head_text)
     if file.get("status") != "modified" or file.get("previous_filename") or base is None or head is None:
@@ -327,10 +281,7 @@ def routine_overrides(file: dict, base_text, head_text) -> bool:
             return False
         if any(watches[1].get(name) != watch for name, watch in watches[0].items()):
             return False
-        if timers[0] != timers[1] and is_funds_path_repo(repo, new):
-            return False
-        if any(DEPLOY_WORKFLOW_PATH_RE.match(f".github/workflows/{name}")
-               for name, timer in timers[1].items() if timers[0].get(name) != timer):
+        if _moves_money_or_deploys(repo, new, *timers):
             return False
     return True
 
@@ -347,14 +298,12 @@ def routine_change(repo: str, pol: dict, file: dict, base_text, head_text, *, tr
         return f"SHA-only pin bump of trusted action(s) in `{name}`", "trusted_action_sha_pin"
     if routine:
         return f"only changes limits, times or notes in `{name}`", "workflow_routine"
-    if routine_workflow(pol, file, base_text, head_text):
-        return f"workflow edit without new access in `{name}`", "workflow_routine"
     return None
 
 
 def goes_live(pol: dict, files) -> bool:
-    """True when merging deploys, and the change touches what gets deployed or nobody said what that is."""
-    if not pol.get("merge_deploys"):
+    """True when merging deploys what this change touches (or nobody said what that is) and nothing undoes a bad release."""
+    if not pol.get("merge_deploys") or pol.get("auto_rollback") is True:
         return False
     rules = _rules(pol, "deploy_paths")
     if not rules or not isinstance(files, list) or not files:
@@ -371,10 +320,3 @@ def deletes_data(paths: list[str], added: list[str]) -> bool:
     text = "\n".join(added)
     delete_all = DELETE_ALL_SQL_RE if any(SQL_FILE_RE.search(p) for p in paths) else DELETE_ALL_RE
     return bool(DROP_RE.search(text) or delete_all.search(text))
-
-
-def untrusted_uses(text: str, trusted) -> bool:
-    """True when a workflow uses an action outside the trusted list."""
-    refs = [ref.split("@", 1)[0].split("/", 2)[:2] for ref in _USES_RE.findall(text)
-            if not ref.startswith(("./", "docker://")) and "@" in ref]
-    return any(len(parts) == 2 and not is_trusted_action("/".join(parts), trusted) for parts in refs)

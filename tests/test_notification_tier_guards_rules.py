@@ -97,7 +97,9 @@ class GovernanceGuards(unittest.TestCase):
             ("+Review required", "added", "docs"),
             ("-Skip review", "modified", "docs"),
             ("+Skip review", "modified", "loosen"),
-            ("-Review required", "modified", "loosen"),
+            ("-Review required", "modified", "docs"),
+            ("-Never merge", "modified", "loosen"),
+            ("-Never merge\n+Do not merge", "modified", "docs"),
             ("-Notes", "removed", "loosen"),
         ):
             with self.subTest(patch=patch, status=status):

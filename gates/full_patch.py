@@ -4,7 +4,7 @@ import difflib
 
 from gates.notification_tier import CODEOWNERS_PATH_RE, GOVERNANCE_POLICY_JSON_RE, WORKFLOW_PATH_RE, _patch_is_complete
 
-MAX_CHARS = 600_000
+MAX_CHARS = 2_000_000
 
 
 def _diff_lines(file: dict, old: str, new: str) -> list[str]:
@@ -45,7 +45,8 @@ def rule_file_contents(files: list[dict], read, overrides_path: str = "") -> tup
         if not name or name != overrides_path and not any(
                 rx.match(name) for rx in (WORKFLOW_PATH_RE, GOVERNANCE_POLICY_JSON_RE, CODEOWNERS_PATH_RE)):
             continue
-        head[name] = read(name, "head")
-        if file.get("status") == "modified":
-            base[name] = read(name, "base")
+        if file.get("status") != "removed":
+            head[name] = read(name, "head")
+        if file.get("status") != "added":
+            base[name] = read(str(file.get("previous_filename") or name), "base")
     return base, head

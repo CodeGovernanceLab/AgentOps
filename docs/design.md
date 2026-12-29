@@ -251,8 +251,8 @@ unreadable policy, or unknown keys), Autoland **defaults to `RED`**.
 
 | Tier | Scope | Handling | Notification |
 | --- | --- | --- | --- |
-| **RED** | Money/trading (live switches, limits, approval files, frozen items `v2_policy_v1.json`, risk tier, and any funds-path deny-list change from `docs/ai-maintenance.md` that lacks positive GitHub push-activity proof from the Builder App or Owner, or triggers any unattended signal), production deploys (`merge_deploys`, deploy workflows/infra), secrets/IAM, stored-data deletion (`DROP`/`TRUNCATE`/unconditioned `DELETE`), any change that loosens a safety or governance rule, changes to the Coordinator repository itself, or uncertain classification | Always the Owner (`owner-approved`); an independent AI pre-audit writes the plain-language brief while the decision stays human | Urgent RED: immediate Owner Decision Card with sound (2+ READY non-deploy PRs batch); non-urgent RED: silent card + daily digest reminder |
-| **YELLOW** | Governance changes that strictly tighten rules or only touch docs (without weakening mandatory rules), SHA-only pin bumps of trusted actions (`CodeGovernanceLab/PrGovernance`, `actions/*`, `github/*`, or default-branch configured `trusted_actions`), workflow version bumps, or adding an unprivileged read-only CI workflow | Merges like GREEN once the required checks and `risk-gate` pass. AI reviews are advice and never a condition (unless the repository sets `ai_review: required`) | No card; listed separately in the weekly merge report |
+| **RED** | In funds-path repositories money/trading (live switches, limits, approval files, frozen items `v2_policy_v1.json`, risk tier, deploy files, login code); in every repository any funds-path deny-list change from `docs/ai-maintenance.md` that lacks positive GitHub push-activity proof from the Builder App or Owner, or triggers any unattended signal), a release on merge that nothing undoes (`merge_deploys` without `auto_rollback`), new access (credential files, cloud permissions, a workflow that gains access or loses a guard), stored-data deletion (`DROP`/`TRUNCATE`/unconditioned `DELETE`), any change that loosens a safety or governance rule, changes to the Coordinator repository itself, or uncertain classification | Always the Owner (`owner-approved`); an independent AI pre-audit writes the plain-language brief while the decision stays human | Urgent RED: immediate Owner Decision Card with sound (2+ READY non-deploy PRs batch); non-urgent RED: silent card + daily digest reminder |
+| **YELLOW** | Governance changes that strictly tighten rules or only touch docs (without weakening mandatory rules), and workflow changes that gain no access, lose no guard and check no less (`gates/workflow_effect.py`), including verified pins of trusted actions (`CodeGovernanceLab/PrGovernance`, `actions/*`, `github/*`, or default-branch configured `trusted_actions`) | Merges like GREEN once the required checks and `risk-gate` pass. AI reviews are advice and never a condition (unless the repository sets `ai_review: required`) | No card; listed separately in the weekly merge report |
 | **GREEN** | Ordinary code, ordinary docs, verified patch/minor dependency updates, and Coordinator-supervised business PRs (including IB/QPK funds-path code with positive GitHub push-activity proof from the Builder App or Owner and no unattended signal, which merge via `agent-approved` after CI passes; AI review remains advisory by default) | Existing Autoland auto-merge once CI and policy checks pass | No card; listed in the weekly merge report (`bin/agentops-weekly-report`, `.github/workflows/weekly-report.yml`) |
 
 Hardened funds-path supervision proof (`verify_supervised_push_proof` and
@@ -281,30 +281,33 @@ Hardened funds-path supervision proof (`verify_supervised_push_proof` and
   Builder/Autofix-bot-authored `<!-- agentops-claim {"agent":"actions-autofix@github",...} -->`
   comment.
 
-Changes are judged by their effect (`gates/owner_scope.py`), with the same rules in every
-repository, new ones included. The Owner decides what moves real money, gives new access,
-deletes data, loosens a rule, or goes live without a way back. What does none of that merges
-once its checks pass; what the rules cannot tell stays `RED`. Routine without any setting:
-- a workflow whose only differences are verified commits of trusted actions (the repository
-  owner's own actions included), time limits, retention, descriptions or comments, also in a
-  deploy workflow. A start time is routine outside funds-path repositories;
-- an edited unprivileged workflow that gains no secret, write permission, environment, trigger,
-  runner or action, loses no guard, and still runs every check it ran before;
-- a change of the central settings that only registers timers or watches. Timers of a deploy
-  workflow or a funds-path repository, and removing a watch, need the Owner;
-- a picture, document or test source whose name or text contains a word like `secret`, and
-  source code in a login folder whose changed lines decide nothing about access.
+Changes are judged by their effect (`gates/owner_scope.py`, `gates/workflow_effect.py`), with the
+same rules in every repository, new ones included. The Owner decides what moves real money, gives new
+access, deletes data, loosens a rule, or goes live without a way back. What does none of that merges
+once its checks pass, and the weekly fix run and the monthly audit look at it afterwards. What the
+rules cannot tell stays `RED`.
+
+- Words like `limit`, `approval` or `login` count only in funds-path repositories. Elsewhere they are
+  ordinary code. Key files, `.env` files, permission files and new cloud grants count everywhere.
+- A workflow change needs the Owner when the workflow
+  - gains a secret, a write permission, an environment, an own runner, code of a new third party, or,
+    while it holds access, a trigger that starts unreviewed code;
+  - loses its permission limit, its environment, or a condition on who or which branch may start it;
+  - checks pull requests less than before, or is a deleted check;
+  - deploys in a funds-path repository, or is named there after orders or money.
+- Any other workflow edit merges, also when the workflow already holds access. That access can be used
+  by a change of the scripts it calls just as well, so a card for the workflow file alone adds little.
+- A change of the central settings that only registers timers or watches is routine. Timers of a deploy
+  or money workflow on the funds path, and removing a watch, need the Owner.
 
 `auto_pins`, `auto_workflows` (both on by default), `red_paths`, `owner_paths`, and a file named by
 itself in `owner_approval_paths` make one repository stricter. A whole folder of workflows or
 governance files in `owner_approval_paths` does not: it says what kind of file it is, and the rules
 for that kind decide. Two settings state facts, and adding them needs the Owner:
-- `auto_code_paths: ["src"]`: source that may contain login or approval-screen code and moves no
-  money. Path-based matches there are `YELLOW`; keys, `.env`, manifests, deploy/infra paths
-  (`DEPLOY_PATH_RE`) and IAM/secret/OIDC constructs (`SECRETS_IAM_DIFF_RE`) stay `RED`. Ignored in
-  funds-path repositories. Never list paths deploying without rollback.
 - `deploy_paths: ["cloudflare"]`: what `merge_deploys` publishes. Changes elsewhere do not go live
   and are judged like any other. Without it every merge counts as a deploy.
+- `auto_rollback: true`: a release that fails its checks after the merge returns to the version before
+  it, without a person. Such a repository needs no card for going live.
 
 When GitHub leaves a large diff out of its file list, Autoland compares the two versions itself
 (`gates/full_patch.py`); what it cannot compare stays uncertain.
@@ -330,10 +333,10 @@ governance files from the release that judges them by effect; before that they s
 | Agents handle | Owner handles |
 | --- | --- |
 | failing tests, lint, types, formatting (GREEN) and stalled fixes | Owner approval when required checks pass |
-| infrastructure flakes (rerun) | all RED PRs (money/trading, deploys, secrets/IAM, rule loosening, uncertain) |
+| infrastructure flakes (rerun) | all RED PRs (money/trading, releases without rollback, new access, deleted data, rule loosening, uncertain) |
 | conflicts, branch behind base | any PR whose `risk-gate` asks for `owner-approved` |
-| ordinary code, docs, patch/minor dependency updates (GREEN) | Coordinator repository changes, `merge_deploys`, `owner_paths` |
-| rule-tightening/docs governance updates, routine workflow and timer changes, trusted action SHA/version bumps (YELLOW) | monthly multi-model audit flags for missed RED merges |
+| ordinary code, docs, patch/minor dependency updates (GREEN) | Coordinator repository changes, `owner_paths` |
+| rule-tightening/docs governance updates, workflow and timer changes without new access (YELLOW) | monthly multi-model audit flags for missed RED merges |
 
 ## Trust boundaries
 

@@ -26,7 +26,6 @@ from gates.notification_tier import (
     collect_cursor_pages,
     detect_unattended_agent,
     is_trusted_action,
-    is_workflow_version_bump_patch,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -105,7 +104,7 @@ class NotificationTierClassifierTests(unittest.TestCase):
         ]
         for label, fobj in cases:
             with self.subTest(case=label):
-                res = classify_pr_tier(repo=REPO, pr=supervised_pr, pr_files=[fobj], pol={})
+                res = classify_pr_tier(repo="acme/trading-app", pr=supervised_pr, pr_files=[fobj], pol={})
                 self.assertEqual(res["tier"], TIER_RED, res)
 
     def test_supervised_vs_unattended_funds_path_deny_list(self):
@@ -300,10 +299,11 @@ class NotificationTierClassifierTests(unittest.TestCase):
         for label, fobj, base_c, head_c in cases:
             with self.subTest(case=label):
                 res = classify_pr_tier(
-                    repo=REPO, pr={"changed_files": 1}, pr_files=[fobj], pol={},
-                    base_contents=base_c, head_contents=head_c,
+                    repo="acme/trading-app", pr={"changed_files": 1}, pr_files=[fobj], pol={},
+                    base_contents=base_c or head_c, head_contents=head_c,
                 )
                 self.assertEqual(res["tier"], TIER_RED, res)
+                self.assertNotIn("uncertain", res["categories"])
 
         # merge_deploys repository is always RED even for ordinary code.
         ordinary = make_file("src/app.py", "@@ -1,0 +1,1 @@\n+x = 1\n")
@@ -453,7 +453,7 @@ class NotificationTierClassifierTests(unittest.TestCase):
             pr_files=[make_file(".github/workflows/ci.yml", sha_patch)],
             pol={},
             dependabot_kind="minor",
-            head_contents={".github/workflows/ci.yml": wf_text},
+            base_contents={".github/workflows/ci.yml": wf_text.replace(new_sha, old_sha)}, head_contents={".github/workflows/ci.yml": wf_text},
         )
         self.assertEqual(res_dep["tier"], TIER_GREEN)
         self.assertEqual(res_dep["urgency"], URGENCY_NONE)
@@ -464,7 +464,7 @@ class NotificationTierClassifierTests(unittest.TestCase):
             pr={"changed_files": 1},
             pr_files=[make_file(".github/workflows/ci.yml", sha_patch)],
             pol={},
-            head_contents={".github/workflows/ci.yml": wf_text},
+            base_contents={".github/workflows/ci.yml": wf_text.replace(new_sha, old_sha)}, head_contents={".github/workflows/ci.yml": wf_text},
         )
         self.assertEqual(res_manual["tier"], TIER_YELLOW)
 
@@ -511,7 +511,7 @@ class NotificationTierClassifierTests(unittest.TestCase):
         res_sha = classify_pr_tier(
             repo=REPO, pr={"changed_files": 1},
             pr_files=[make_file(".github/workflows/ci.yml", sha_patch)], pol={},
-            head_contents={".github/workflows/ci.yml": wf_text},
+            base_contents={".github/workflows/ci.yml": wf_text.replace(new_sha, old_sha)}, head_contents={".github/workflows/ci.yml": wf_text},
             verify_sha_targets_fn=lambda pairs: (True, "ok"),
         )
         self.assertEqual(res_sha["tier"], TIER_YELLOW, res_sha)
@@ -522,19 +522,17 @@ class NotificationTierClassifierTests(unittest.TestCase):
         res_untrusted = classify_pr_tier(
             repo=REPO, pr={"changed_files": 1},
             pr_files=[make_file(".github/workflows/ci.yml", bad_sha_patch)], pol={},
-            head_contents={".github/workflows/ci.yml": bad_wf},
+            base_contents={".github/workflows/ci.yml": wf_text}, head_contents={".github/workflows/ci.yml": bad_wf},
             verify_sha_targets_fn=lambda pairs: (True, "ok"),
         )
         self.assertEqual(res_untrusted["tier"], TIER_RED, res_untrusted)
 
         # 3) Workflow version bump (python-version + inline pinned CLI) -> YELLOW.
         ver_patch = '@@ -11,2 +11,2 @@\n-          python-version: "3.12"\n-      - run: npx wrangler@4.167.0 --version\n+          python-version: "3.13"\n+      - run: npx wrangler@4.168.0 --version\n'
-        ok_ver, _, _ = is_workflow_version_bump_patch(ver_patch, wf_text.splitlines())
-        self.assertTrue(ok_ver)
         res_ver = classify_pr_tier(
             repo=REPO, pr={"changed_files": 1},
             pr_files=[make_file(".github/workflows/ci.yml", ver_patch)], pol={},
-            head_contents={".github/workflows/ci.yml": wf_text},
+            base_contents={".github/workflows/ci.yml": wf_text.replace(new_sha, old_sha)}, head_contents={".github/workflows/ci.yml": wf_text},
         )
         self.assertEqual(res_ver["tier"], TIER_YELLOW, res_ver)
 
@@ -559,7 +557,7 @@ class NotificationTierClassifierTests(unittest.TestCase):
         # Local coordinator prose in PR body NEVER downgrades RED (live switch / approval file).
         live_switch = make_file("src/app.py", "@@ -1,1 +1,1 @@\n-LIVE_TRADING = False\n+LIVE_TRADING = True\n")
         pr_claim = {"changed_files": 1, "body": "Coordinator-supervised by Claude Opus and reviewed by Codex. Tier: GREEN."}
-        self.assertEqual(classify_pr_tier(repo=REPO, pr=pr_claim, pr_files=[live_switch], pol={})["tier"], TIER_RED)
+        self.assertEqual(classify_pr_tier(repo="acme/trading-app", pr=pr_claim, pr_files=[live_switch], pol={})["tier"], TIER_RED)
 
 
 class DocsAndTestsDowngradeTests(unittest.TestCase):
@@ -1037,11 +1035,12 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
                 }
             ],
             pol={"owner_paths": [".github/workflows/"]},
+            base_contents={".github/workflows/ci.yml": "permissions: read-all\n"},
             head_contents={".github/workflows/ci.yml": "permissions: read-all\nenv: ${{ secrets.PROD_KEY }}\n"},
         )
         self.assertEqual(res["tier"], TIER_RED)
         self.assertEqual(res["urgency"], URGENCY_IMMEDIATE)
-        self.assertIn("secrets_iam", res["categories"])
+        self.assertIn("workflow_edit", res["categories"])
 
         # Dedupe by head_sha + urgency in Coordinator.escalate:
         posted = []

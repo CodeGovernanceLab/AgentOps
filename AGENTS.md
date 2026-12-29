@@ -20,7 +20,7 @@ across the owner's repositories without migrating credentials. Read
 - `bin/agentops-fix-worker` — host- and agent-agnostic Builder worker that claims and fixes `agent:needs-fix` PRs via `AGENTOPS_FIX_RUNNER`.
 - `bin/agentops-pr` — manual helpers to wait for checks or land a pull request.
 - `bin/agentops-executor` — retired legacy remote-executor helper (kept for compatibility only; do not use for new hosts).
-- `gates/` — allowlisted private merge-gate loader, `owner_carry.py` (same-diff id for carrying `owner-approved` across a base update), review receipt parser, three-tier notification classifier (`notification_tier.py`), the opt-in rules that narrow Owner approval (`owner_scope.py`), `autofix_pause.py` (the daily notice when autofix cannot work), workflow timers (`timers.py`), and model vendor resolution / HTTP audit client (`cross_vendor_review.py`, used by `bin/agentops-monthly-audit`; AI reviews are advisory).
+- `gates/` — allowlisted private merge-gate loader, `owner_carry.py` (same-diff id for carrying `owner-approved` across a base update), review receipt parser, three-tier notification classifier (`notification_tier.py`), the rules for what needs the Owner (`owner_scope.py`, for workflows `workflow_effect.py`), `autofix_pause.py` (the daily notice when autofix cannot work), workflow timers (`timers.py`), and model vendor resolution / HTTP audit client (`cross_vendor_review.py`, used by `bin/agentops-monthly-audit`; AI reviews are advisory).
 - `router/` — Cloudflare Worker that turns Coordinator App webhooks into Autoland runs.
 - `bootstrap.sh` — prepares a host for its roles, then runs the doctor.
 - `config.example` — the only place host-specific values are described.
