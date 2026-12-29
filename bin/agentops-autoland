@@ -465,7 +465,6 @@ class Coordinator:
         self.canonical_gate = allow.get("canonical_gate")
         self.gh: dict[str, GitHub] = {}
         self._state_bodies: dict[int, str] = {}
-        self.switch_unread = False
         # Owner-managed overrides: optional private-repo JSON (reviewed via PR) plus
         # optional emergency env secret override (highest precedence): {"owner/repo": {...}}
         self.overrides_repo = (cfg.get("AGENTOPS_POLICY_OVERRIDES_REPO") or "").strip()
@@ -2933,9 +2932,7 @@ def main(argv):
             # Optional maintenance, including configuration and token setup.
             print(f"closed branch sweep stopped ({type(err).__name__})")
     elif not argv:
-        coord = coordinator()
-        coord.reconcile()
-        return int(coord.switch_unread)  # a failed run is what the router reports to the Owner
+        coordinator().reconcile()
     elif len(argv) == 2 and not argv[0].startswith("--"):
         coordinator().targeted(argv[0], argv[1])
     else:

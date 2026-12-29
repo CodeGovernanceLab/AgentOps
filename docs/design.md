@@ -96,12 +96,9 @@ If the branch is missing, use **Restore branch** on the PR page.
 
 ## Limits on unattended merging
 
-Three limits (`gates/merge_limits.py`) hold a ready PR back, also one the Owner approved. A hold is
+Two limits (`gates/merge_limits.py`) hold a ready PR back, also one the Owner approved. A hold is
 noted once in the state comment, asks nobody, and ends by itself.
 
-- **Stop switch.** One pinned Telegram message stops and restarts merging in all repositories. See
-  [router.md](router.md#stop-switch). When the switch cannot be read, nothing merges and the sweep
-  fails, which the router reports. A PR already handed to a GitHub merge queue is not called back.
 - **Red default branch.** Autoland reads the newest result of each required check on the last five
   commits of the default branch. While one is a failure, a PR merges only when it contains the newest
   commit, so a repair can get in. Cancelled and running checks do not count, and neither do checks

@@ -240,17 +240,6 @@ allowlist as decisions. The signed button identifies a versioned record in
 `APPROVAL_BATCH_STORE`. The record stores the full head and Telegram message ID.
 The first valid tap claims a write once, including concurrent redeliveries.
 
-## Stop switch
-
-With the interactive bot configured, the hourly run keeps one pinned message in the Owner's chat that
-says whether automatic merging is on. **Stop all** works with one tap. Going on needs a second tap
-within five minutes and then starts a sweep. The state is in `APPROVAL_BATCH_STORE`, and only a signed
-button tapped by the Owner changes it. If the message is deleted, the next run sends it again.
-
-Autoland asks `POST /merge-switch` right before each merge, signed like the daily cards but for its own
-purpose. The endpoint only reads. Without the interactive bot there is no switch and merging goes on.
-**Review & merge** on an Owner card is a direct action of the Owner and does not ask the switch.
-
 ## Daily delivery
 
 The scheduled digest verifies non-urgent RED and escalated YELLOW decisions against

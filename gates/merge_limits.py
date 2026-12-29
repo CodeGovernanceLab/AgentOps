@@ -1,11 +1,9 @@
 """Limits on unattended merging. They hold a merge back; they never approve one.
 
-1. Stop switch: the Owner stops every merge in every repository with one tap. The state
-   lives in the webhook router, where only the Owner's tap changes it.
-2. Red default branch: once a required check fails there, only a change that already
+1. Red default branch: once a required check fails there, only a change that already
    contains the newest commit may merge. The merge that broke it is reverted by a pull
    request, which passes the normal checks and tiers.
-3. New dependency versions wait some days, because a bad release is usually found and
+2. New dependency versions wait some days, because a bad release is usually found and
    withdrawn within that time.
 
 A hold waits quietly and ends by itself, so it never becomes a question to the Owner.
@@ -17,8 +15,6 @@ import re
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 
-from gates.router_client import router_url, signed_post
-
 DEPENDABOT = "dependabot[bot]"
 MIN_AGE_KEY, MIN_AGE_DAYS = "dependabot_min_age_days", 3
 REVERT_PREFIX = "revert-"  # GitHub names the branch of its own revert pull requests like this.
@@ -27,7 +23,6 @@ PULL_REQUEST_ONLY = frozenset({"ai-review", "pr-template", "risk-gate", "clearin
 BROKEN = frozenset({"failure", "timed_out", "startup_failure", "error"})
 FINE = frozenset({"success", "neutral", "skipped"})
 LOOK_BACK_COMMITS, LOOK_BACK_HOURS = 5, 24
-AGENT = "agentops-autoland/1.0"
 _TIME = "%Y-%m-%dT%H:%M:%SZ"
 _VERSION_RE = re.compile(r"""^\s*-\s+dependency-name:\s*["']?([^\s"']+)["']?\s*\n\s+dependency-version:\s*["']?([^\s"']+)""", re.M)
 _REVERT = ("mutation($id: ID!, $body: String!) { revertPullRequest(input: {pullRequestId: $id, body: $body}) "
@@ -124,28 +119,9 @@ def _red_branch_reason(coord, gh, repo: str, pr: dict, pol: dict) -> str:
     return f"the default branch fails {', '.join(sorted(broken))}; only a change based on its newest commit may merge"
 
 
-# ---- stop switch ----------------------------------------------------------
-def _stop_reason(coord) -> str:
-    """Ask right before a merge. No interactive bot means no switch; an unclear answer means stop."""
-    if not coord.telegram_token or not coord.telegram_chat_id:
-        return ""
-    try:
-        endpoint = router_url(coord.telegram_token, "/merge-switch", AGENT)
-        if endpoint == "":
-            return ""
-        answer = endpoint and signed_post(coord.telegram_token, endpoint, "agentops-merge-switch",
-                                          {"chat": coord.telegram_chat_id}, AGENT, timeout=15)
-        if answer and answer.get("paused") in (True, False):
-            return "the Owner stopped automatic merging" if answer["paused"] else ""
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as err:
-        coord.out(f"warning: stop switch not read ({type(err).__name__} {getattr(err, 'code', '')})")
-    coord.switch_unread = True
-    return "the stop switch cannot be read"
-
-
 def hold_merge(coord, gh, repo, n, pr, cid, st, pol) -> str | None:
     """The last question before every merge, also for one the Owner approved."""
-    reason = _red_branch_reason(coord, gh, repo, pr, pol) or _stop_reason(coord)
+    reason = _red_branch_reason(coord, gh, repo, pr, pol)
     if reason:
         return _hold(coord, gh, repo, n, cid, st, pr["head"]["sha"], reason)
     st.pop("held", None)
