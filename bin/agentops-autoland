@@ -149,6 +149,7 @@ from gates.owner_carry import carried_forward, carried_note, normalized_patch_id
 from gates.ops_notifications import OpsNotice, format_disable_alert
 from gates.gateway_client import call_gateway_review
 from gates.merge_limits import MIN_AGE_DAYS, hold_merge, hold_new_version, repair_branches
+from gates.pr_files import settled_files
 from gates.private_gate import load_private_gate
 from gates.weekly_fix import accepts_author
 from gates.policy_layers import merge_layers
@@ -1368,28 +1369,26 @@ class Coordinator:
         if blockers:
             return refresh_or_fix(self, gh, repo, n, pr, labels, cid, st, pol, blockers, comments,
                                   context={"pr": pr, "runs": runs, "statuses": statuses, "found": found})
+        pr_files, unlisted = settled_files(self, gh, repo, n, pr)
+        if unlisted:
+            return self.waiting(gh, repo, n, labels, cid, st, pol, unlisted)
         if found:
-            tier_info, pr_files = self.classify_pr(
-                gh, repo, n, pr, pol, statuses, dependabot_kind=dependabot_kind, comments=comments
-            )
-            if tier_info["tier"] == TIER_RED and not self.is_owner_approved(gh, repo, n, sha, labels, statuses, st=st, pr=pr):
-                reason = "; ".join(tier_info["reasons"][:3]) if tier_info["reasons"] else "classified as RED; owner approval needed"
-                return self.escalate(
-                    gh, repo, n, labels, cid, st, reason, found,
-                    context={
-                        "pr": pr, "runs": runs, "statuses": statuses, "found": found,
-                        "pr_files": pr_files, "tier": TIER_RED, "tier_reasons": tier_info["reasons"],
-                    },
-                )
-            return self.needs_fix(gh, repo, n, pr, labels, cid, st, pol, list(found),
-                                  context={"pr": pr, "runs": runs, "statuses": statuses, "found": found})
+            return self._act_on_findings(gh, repo, n, pr, labels, cid, st, pol, statuses, runs, found, pr_files, dependabot_kind, comments)
         if not advisory and found is None and pol.get("require_review", True):
             return self.waiting(gh, repo, n, labels, cid, st, pol, "AI review evidence for this head")
 
-        return self.green(
-            gh, repo, n, pr, labels, cid, st, pol, statuses,
-            runs=runs, found=found, comments=comments, dependabot_kind=dependabot_kind,
-        )
+        return self.green(gh, repo, n, pr, labels, cid, st, pol, statuses, runs=runs, found=found, comments=comments,
+                          dependabot_kind=dependabot_kind, pr_files=pr_files)
+
+    def _act_on_findings(self, gh, repo, n, pr, labels, cid, st, pol, statuses, runs, found, pr_files, dependabot_kind, comments):
+        tier_info, pr_files = self.classify_pr(gh, repo, n, pr, pol, statuses, dependabot_kind=dependabot_kind,
+                                               pr_files=pr_files, comments=comments)
+        context = {"pr": pr, "runs": runs, "statuses": statuses, "found": found}
+        if tier_info["tier"] == TIER_RED and not self.is_owner_approved(gh, repo, n, pr["head"]["sha"], labels, statuses, st=st, pr=pr):
+            reason = "; ".join(tier_info["reasons"][:3]) if tier_info["reasons"] else "classified as RED; owner approval needed"
+            return self.escalate(gh, repo, n, labels, cid, st, reason, found, context={
+                **context, "pr_files": pr_files, "tier": TIER_RED, "tier_reasons": tier_info["reasons"]})
+        return self.needs_fix(gh, repo, n, pr, labels, cid, st, pol, list(found), context=context)
 
     def _update_behind_branch(self, gh, repo, n, pr, labels, cid, st, pol, runs, statuses, found):
         return update_behind_branch(self, gh, repo, n, pr, labels, cid, st, pol, runs, statuses, found,

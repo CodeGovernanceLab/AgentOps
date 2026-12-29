@@ -710,10 +710,10 @@ class AutolandTests(unittest.TestCase):
 
     def test_escalation_includes_owner_decision_card(self):
         rich_pr = pr(changed_files=4, additions=82, deletions=15)
-        _, fake, res = run(routes(rich_pr, [ok_run], [ai_ok, risk_ok], policy={"ai_review": "required", "autoland": {"merge_deploys": True}}))
+        files = {f"/repos/{REPO}/pulls/1/files": [{"filename": f"src/{i}.py", "status": "modified", "patch": "@@ -1 +1 @@\n-a\n+b"} for i in range(4)]}
+        _, fake, res = run(routes(rich_pr, [ok_run], [ai_ok, risk_ok], policy={"ai_review": "required", "autoland": {"merge_deploys": True}}, extra=files))
         self.assertIn("deploys", res)
-        comments = [w[2]["body"] for w in fake.writes if w[0] == "POST" and w[1].endswith("/comments")]
-        card = next(b for b in comments if "Owner Decision Card" in b)
+        card = next(w[2]["body"] for w in fake.writes if w[1].endswith("/comments") and "Owner Decision Card" in w[2]["body"])
         self.assertIn("@boss needs a human:", card)
         self.assertIn("4 file(s) (+82/-15)", card)
         self.assertIn("1 passed, 0 failed", card)

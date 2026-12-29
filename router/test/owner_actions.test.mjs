@@ -13,6 +13,8 @@ const approval = { id: 33, event: "labeled", actor: owner, label: { name: "owner
 const commit = sha => ({ event: "committed", sha });
 const state = data => ({ user: bot, body: "<!-- agentops-state " + JSON.stringify(data) + " -->" });
 const buttons = msg => msg.reply_markup.inline_keyboard.flat();
+const RENEWED = [
+  ["DELETE", "issues/7/labels/owner-approved", undefined], ["POST", "issues/7/labels", { labels: ["owner-approved"] }]];
 const failure = context => ({ context, state: "failure", description: "R1: base-outdated" });
 
 function namespace(env) {
@@ -419,11 +421,9 @@ test("C: edited state and CI redeliveries re-card a stale label once, renewal ne
   card(w.sendMessage[0], "✅ 重新批准");
   await tap(w, w.sendMessage[0]);
   assert.deepEqual(w.writes, []);
+  w.pr.base.sha = "d".repeat(40); // Another merge between the card and the confirmation.
   await tap(w, w.last());
-  assert.deepEqual(w.writes, [
-    ["DELETE", "issues/7/labels/owner-approved", undefined],
-    ["POST", "issues/7/labels", { labels: ["owner-approved"] }],
-  ]);
+  assert.deepEqual(w.writes, RENEWED);
 });
 
 test("C: same-diff carry is not renewed, untrusted state events are ignored", async t => {
@@ -682,10 +682,7 @@ test("C: force-push after Owner approval sends renew card on fresh escalation, n
   card(w.sendMessage[0], "✅ 重新批准");
   await tap(w, w.sendMessage[0]);
   await tap(w, w.last());
-  assert.deepEqual(w.writes, [
-    ["DELETE", "issues/7/labels/owner-approved", undefined],
-    ["POST", "issues/7/labels", { labels: ["owner-approved"] }],
-  ]);
+  assert.deepEqual(w.writes, RENEWED);
 });
 
 test("C: force-push after non-Owner label still fails closed with no renew card", async t => {

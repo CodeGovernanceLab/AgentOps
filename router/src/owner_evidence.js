@@ -166,10 +166,13 @@ export function mergeAllowed(pr) {
 
 async function actionFor(api, pr, item, ev, ci, labels, approved, reviewed) {
   if (updateCandidate(ci, approved) && await behind(api, pr, ci.tip)) return "update";
-  // A different live base is acceptable only for an explicit branch update.
-  if (ci.tip !== pr.base.sha) return null;
   if (!mergeAllowed(pr) && (reviewed || pr.mergeable_state !== "blocked")) return null;
-  if (needsDecision(ev, ci, labels, approved)) return approved ? "renew" : "decision";
+  const decide = needsDecision(ev, ci, labels, approved);
+  // A renewal only writes the label. Autoland updates the branch and carries it over the same diff.
+  if (decide && approved) return "renew";
+  // Every other action but the branch update above needs the live base.
+  if (ci.tip !== pr.base.sha) return null;
+  if (decide) return "decision";
   if (!ci.green || !approved?.current) return null;
   if (reviewed && item.kind === "review" && ci.review) return "review";
   return manualReason(api, pr, item, ci, ev.state);

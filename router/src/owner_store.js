@@ -16,8 +16,9 @@ const sendTimeout = 10 * 60;
 
 export function sameSnapshot(card, live) {
   if (!live) return false;
+  // A renewal approves the head. It stays valid when only the base branch moved on.
   return ["kind", "head", "base", "tip", "ref", "event", "fingerprint", "deploy", "labels"]
-    .every(field => card[field] === live[field]);
+    .every(field => card[field] === live[field] || (field === "base" && card.kind === "renew"));
 }
 
 function duplicate(old, item, chat, now) {
