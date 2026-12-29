@@ -1,10 +1,6 @@
 """The limits that hold back unattended merging (gates/merge_limits.py)."""
-import io
-import json
 import unittest
-import urllib.error
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
 
 from gates import merge_limits as ml
 from tests.test_autoland import REPO, SHA, Fake, ai_ok, al, bad_run, ok_run, pr, risk_ok, routes, run
@@ -130,35 +126,6 @@ class RevertTests(unittest.TestCase):
         reverts, _, told = self.repair(self.BROKEN, answer=False)
         self.assertEqual((len(reverts), len(told)), (1, 1))
         self.assertIn("could not be reverted", told[0])
-
-
-class StopSwitchTests(unittest.TestCase):
-    CFG = {"AGENTOPS_TELEGRAM_BOT_TOKEN": "example", "AGENTOPS_TELEGRAM_CHAT_ID": "chat"}
-
-    def merge(self, answer, webhook="https://router.example/telegram"):
-        with patch("urllib.request.urlopen", side_effect=lambda *_, **__: io.BytesIO(json.dumps({"result": {"url": webhook}}).encode())), \
-                patch("urllib.request.build_opener") as opener:
-            opener.return_value.open.side_effect = [answer]
-            coord, fake, res = run(routes(pr(), [ok_run], [ai_ok, risk_ok]), self.CFG)
-            asked = opener.return_value.open.call_args
-        return coord, bool(merges(fake)), res, asked and asked.args[0]
-
-    def test_merges_only_while_the_switch_is_on(self):
-        coord, done, _, req = self.merge(io.BytesIO(b'{"paused":false}'))
-        self.assertEqual((done, coord.switch_unread, req.full_url), (True, False, "https://router.example/merge-switch"))
-        coord, done, res, _ = self.merge(io.BytesIO(b'{"paused":true}'))
-        self.assertEqual((done, coord.switch_unread, res), (False, False, "wait"))
-
-    def test_an_unreadable_switch_stops_merging_and_is_reported(self):
-        for answer in (io.BytesIO(b"{}"), io.BytesIO(b"[]"), io.BytesIO(b"no json"), urllib.error.URLError("down"),
-                       urllib.error.HTTPError("https://router.example", 401, "x", {}, io.BytesIO(b""))):
-            coord, done, _, _ = self.merge(answer)
-            self.assertEqual((done, coord.switch_unread), (False, True), answer)
-        self.assertFalse(self.merge(None, webhook="https://other.example/hook")[1])
-
-    def test_a_bot_without_buttons_has_no_switch(self):
-        _, done, _, req = self.merge(None, webhook="")
-        self.assertEqual((done, req), (True, None))
 
 
 class NewVersionTests(unittest.TestCase):

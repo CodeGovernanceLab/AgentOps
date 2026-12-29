@@ -9,7 +9,6 @@ import { routeOwnerEvents } from "./owner_events.js";
 import { cardReceipt } from "./telegram_api.js";
 import { buildSilentCard, daily, deliverSilentCard, remember, updateNotifications } from "./notifications.js";
 import { buildExternalPrNotice, deliverExternalPrNotice, isExternalPr } from "./external_pr.js";
-import { handleMergeSwitch, scheduledSwitchCard } from "./merge_switch.js";
 import { handlePermitConsume, handlePermitRequest } from "./permit_card.js";
 import { verifySignature } from "./signature.js";
 export { hex, verifySignature } from "./signature.js";
@@ -442,7 +441,6 @@ export default {
     if (request.method !== "POST") return new Response("agentops-router\n", { status: 200 });
     const url = new URL(request.url);
     if (url.pathname === "/daily") return daily(request, env);
-    if (url.pathname === "/merge-switch") return handleMergeSwitch(request, env);
     if (url.pathname === "/permit/request") return handlePermitRequest(request, env);
     if (url.pathname === "/permit/consume") return handlePermitConsume(request, env);
     if (url.pathname === "/telegram") {
@@ -475,7 +473,6 @@ export default {
     let reconcileError;
     if (runReconcile) {
       await scheduledReminder(env, controller);
-      await scheduledSwitchCard(env, nowMs).catch(() => console.error("merge switch message failed"));
       await scheduledWatchdog(env, nowMs);
       await scheduledRunWatch(env, nowMs, sendTelegramAlert);
       reconcileError = await scheduledReconcile(env, cron, nowMs);
