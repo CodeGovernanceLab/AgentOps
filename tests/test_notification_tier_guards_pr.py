@@ -8,6 +8,7 @@ from tests.test_notification_tiers import REPO, SHA, SHA2, make_file
 CODE = make_file("src/app.py", "+value = 1")
 DOC = make_file("README.md", "+Usage")
 WORKFLOW = ".github/workflows/ci.yml"
+FUNDS = {"repo": "acme/trading-app"}
 READ_ONLY = "on: push\npermissions: {contents: read}\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps:\n"
 
 
@@ -15,11 +16,12 @@ def pin_update(action="actions/checkout", *, version=False):
     old = f"      - uses: {action}@{SHA}"
     new = f"      - uses: {action}@{SHA2}"
     patch = f"@@ -7 +7 @@\n-{old}\n+{new}\n"
-    head = READ_ONLY + new + "\n"
+    base, head = READ_ONLY + old + "\n", READ_ONLY + new + "\n"
     if version:
         patch += "@@ -9 +9 @@\n-          tool-version: 1.0\n+          tool-version: 1.1\n"
+        base += "        with:\n          tool-version: 1.0\n"
         head += "        with:\n          tool-version: 1.1\n"
-    return make_file(WORKFLOW, patch), {WORKFLOW: head}
+    return make_file(WORKFLOW, patch), {"base_contents": {WORKFLOW: base}, "head_contents": {WORKFLOW: head}}
 
 
 class TierGuards(unittest.TestCase):
@@ -53,30 +55,30 @@ class TierGuards(unittest.TestCase):
         ]
         for ordered in (files, files[::-1]):
             self.check(ordered, "RED", "uncertain", "money_trading", "production_deploy",
-                       "secrets_iam", "rule_loosening", uncertain=True, pol={"red_paths": ["private"]})
+                       "secrets_iam", "rule_loosening", uncertain=True, pol={"red_paths": ["private"]}, **FUNDS)
 
     def test_workflow_verdict_cannot_mask_later_iam_file(self):
-        iam = make_file("src/auth.py", "+check()")
+        iam = make_file("src/cloud.py", "+member = 'a@b.iam.gserviceaccount.com'")
         edit = make_file(WORKFLOW, "+name: checks")
-        for first, text, category in (
-            (make_file(WORKFLOW, "-name: checks", "removed"), None, "rule_loosening"),
-            (edit, "environment: production", "production_deploy"),
-            (edit, None, "uncertain"),
-            (edit, "name: checks", "workflow_edit"),
-            (make_file(WORKFLOW, "+on: push", "added"), "on: push", "workflow_edit"),
-            (make_file(WORKFLOW, "+      - uses: vendor/tool@" + SHA, "added"),
-             READ_ONLY + "      - uses: vendor/tool@" + SHA, "workflow_edit"),
-            (make_file(WORKFLOW, "+permissions: read-all", "added"), "permissions: read-all", "governance_tighten"),
+        check = READ_ONLY.replace("on: push", "on: pull_request")
+        vendor = READ_ONLY + "      - uses: vendor/tool@" + SHA
+        for first, base, head, category in (
+            (make_file(WORKFLOW, "-name: checks", "removed"), check, None, "rule_loosening"),
+            (edit, READ_ONLY, READ_ONLY + "    environment: production\n", "workflow_edit"),
+            (edit, READ_ONLY, None, "uncertain"),
+            (edit, None, READ_ONLY, "uncertain"),
+            (make_file(WORKFLOW, "+on: push", "added"), None, "on: push", "workflow_edit"),
+            (make_file(WORKFLOW, "+      - uses: vendor/tool@" + SHA, "added"), None, vendor, "workflow_edit"),
+            (edit, READ_ONLY, vendor, "workflow_untrusted_pin"),
+            (make_file(WORKFLOW, "+permissions: read-all", "added"), None, "permissions: read-all", "workflow_routine"),
         ):
-            with self.subTest(category=category, text=text):
+            with self.subTest(category=category, head=head):
                 self.check([first, iam], "RED", category, "secrets_iam", uncertain=category == "uncertain",
-                           head_contents={WORKFLOW: text})
+                           base_contents={WORKFLOW: base}, head_contents={WORKFLOW: head})
         for version in (False, True):
-            pin, head = pin_update(version=version)
-            self.check([pin, iam], "RED", "workflow_unverified_pin", "secrets_iam",
-                       head_contents=head, verify_sha_targets_fn=lambda targets: (False, ""))
-        pin, head = pin_update("vendor/tool")
-        self.check([pin, iam], "RED", "workflow_untrusted_pin", "secrets_iam", head_contents=head)
+            pin, texts = pin_update(version=version)
+            self.check([pin, iam], "RED", "workflow_untrusted_pin", "secrets_iam",
+                       verify_sha_targets_fn=lambda targets: (False, ""), **texts)
 
     def test_governance_change_cannot_mask_later_deploy(self):
         deploy = make_file("infra/app.py", "+value")
@@ -92,7 +94,7 @@ class TierGuards(unittest.TestCase):
         ):
             with self.subTest(first=first):
                 self.check([first, deploy], "RED", category, "production_deploy",
-                           uncertain=category == "uncertain", allowlisted_gate_sync_ok=True)
+                           uncertain=category == "uncertain", allowlisted_gate_sync_ok=True, **FUNDS)
 
     def test_count_mismatch_in_either_direction_is_uncertain(self):
         self.check([CODE, DOC], "RED", "ordinary_code", "ordinary_docs", "uncertain",
@@ -117,7 +119,7 @@ class TierGuards(unittest.TestCase):
             with self.subTest(ref=ref):
                 head = READ_ONLY + f"      - uses: {ref}\n"
                 self.check([make_file(WORKFLOW, "+      - uses: " + ref, "added")],
-                           "YELLOW", "governance_tighten", head_contents={WORKFLOW: head},
+                           "YELLOW", "workflow_routine", head_contents={WORKFLOW: head},
                            pol={"trusted_actions": ["vendor/tool"]})
 
     def test_missing_or_truncated_file_list(self):
@@ -155,9 +157,7 @@ class TierGuards(unittest.TestCase):
         self.check([test], "YELLOW", "ordinary_code", "tests_only_downgrade", pol=deploy)
         self.check([test, DOC], "RED", "ordinary_code", "ordinary_docs", "production_deploy", pol=deploy)
         # A deploy file can have the same category as the repo. It must still block downgrade.
-        self.check([make_file("docs/infra/guide.md", "+Usage")], "RED", "production_deploy", pol=deploy)
-        self.check([make_file("tests/deploy/example.py", "+assert ready"), test],
-                   "RED", "production_deploy", "ordinary_code", pol=deploy)
+        self.check([make_file("docs/infra/guide.md", "+Usage")], "RED", "production_deploy", pol=deploy, **FUNDS)
 
     def test_funds_guard_distinguishes_missing_proof_from_known_actor(self):
         pr = {"head": {"ref": "topic", "sha": SHA}}
@@ -192,31 +192,33 @@ class TierGuards(unittest.TestCase):
         self.check([renamed], "RED", "owner_path", "ordinary_code", urgency="daily_digest", pol=pol)
         self.green([outside], pol=pol)
         self.check([make_file("private/app.py", "+risk_tier = level")], "RED",
-                   "owner_path", "money_trading", pol=pol)
+                   "owner_path", "money_trading", pol=pol, **FUNDS)
 
-    def test_sensitive_paths_including_rename_out(self):
+    def test_money_paths_including_rename_out(self):
         for category, path in (
             ("money_trading", "approvals/guide.md"),
             ("money_trading", "src/ownerApprovalRecord.py"),
             ("production_deploy", "infra/app.py"),
-            ("production_deploy", ".github/workflows/release.yml"),
             ("secrets_iam", "src/auth.py"),
         ):
             with self.subTest(path=path):
-                self.check([make_file(path, "+check(value)")], "RED", category)
-                self.check([make_file("src/app.py", "+value", "renamed", path)], "RED", category)
-                self.green([make_file("src/app.py", "+value", "renamed", "src/old.py")])
+                files = [make_file(path, "+check(value)")], [make_file("src/app.py", "+value", "renamed", path)]
+                for changed in files:
+                    self.check(changed, "RED", category, **FUNDS)
+                    self.green(changed, "ordinary_docs" if path.endswith(".md") and changed is files[0] else "ordinary_code")
+        self.green([make_file("src/app.py", "+value", "renamed", "src/old.py")], **FUNDS)
 
-    def test_sensitive_diff_in_both_directions_but_not_documentation(self):
+    def test_money_lines_in_both_directions_but_not_documentation(self):
         for line, category in (("risk_tier = level", "money_trading"),
                                ("scope = secrets.API_KEY", "secrets_iam")):
             for sign in ("+", "-"):
                 with self.subTest(line=line, sign=sign):
                     patch = sign + line
-                    self.check([make_file("src/app.py", patch)], "RED", category)
-                    self.green([make_file("src/app.md", patch)], "ordinary_docs")
+                    self.check([make_file("src/app.py", patch)], "RED", category, **FUNDS)
+                    self.green([make_file("src/app.py", patch)])
+                    self.green([make_file("src/app.md", patch)], "ordinary_docs", **FUNDS)
                     self.check([make_file("src/app.md", patch, "renamed", "src/app.py")],
-                               "RED", category)
+                               "RED", category, **FUNDS)
 
     def test_added_skips_and_bypasses(self):
         for path, line in (("tests/unit.py", "@unittest.skip"), ("src/app.py", "# nosec")):
@@ -229,44 +231,29 @@ class TierGuards(unittest.TestCase):
     def test_missing_or_changed_workflow(self):
         edit = make_file(WORKFLOW, "+name: checks")
         self.check([edit], "RED", "uncertain", uncertain=True)
-        self.check([edit], "RED", "workflow_edit", urgency="daily_digest",
-                   head_contents={WORKFLOW: "name: checks"})
-        for status, previous in (("removed", ""), ("renamed", WORKFLOW), ("modified", WORKFLOW)):
-            with self.subTest(status=status):
-                path = "old.yml" if previous else WORKFLOW
-                self.check([make_file(path, "-name: checks", status, previous)], "RED", "rule_loosening")
-
-    def test_deploy_in_either_workflow_revision_overrides_version_bump(self):
-        pin, head = pin_update(version=True)
-        self.check([pin], "YELLOW", "workflow_version_bump", head_contents=head)
-        deploy = {WORKFLOW: head[WORKFLOW] + "    environment: production\n"}
-        self.check([pin], "RED", "production_deploy", head_contents=deploy)
-        self.check([pin], "RED", "production_deploy", head_contents=head, base_contents=deploy)
+        self.check([edit], "RED", "workflow_edit", urgency="daily_digest", pol={"auto_workflows": False},
+                   base_contents={WORKFLOW: READ_ONLY}, head_contents={WORKFLOW: READ_ONLY + "      - run: echo"})
+        removed = make_file(WORKFLOW, "-name: checks", "removed")
+        self.check([removed], "RED", "uncertain", uncertain=True)
+        for trigger, tier, category in (("push", "YELLOW", "workflow_routine"), ("pull_request", "RED", "rule_loosening")):
+            base = {WORKFLOW: READ_ONLY.replace("on: push", "on: " + trigger)}
+            self.check([removed], tier, category, base_contents=base)
 
     def test_pin_trust_and_target_verification(self):
-        pin, head = pin_update("vendor/tool")
-        self.check([pin], "RED", "workflow_untrusted_pin", head_contents=head)
-        self.check([pin], "YELLOW", "trusted_action_sha_pin", head_contents=head,
-                   pol={"trusted_actions": ["vendor/tool"]})
-        for version, category in ((False, "trusted_action_sha_pin"), (True, "workflow_version_bump")):
+        pin, texts = pin_update("vendor/tool")
+        self.check([pin], "YELLOW", "workflow_routine", **texts)
+        self.check([pin], "YELLOW", "trusted_action_sha_pin", pol={"trusted_actions": ["vendor/tool"]}, **texts)
+        for version, category in ((False, "trusted_action_sha_pin"), (True, "workflow_routine")):
             with self.subTest(version=version):
-                pin, head = pin_update(version=version)
+                pin, texts = pin_update(version=version)
 
                 def reject(targets):
                     self.assertEqual(targets, [("actions/checkout", SHA2)])
                     return False, ""
 
-                self.check([pin], "RED", "workflow_unverified_pin",
-                           head_contents=head, verify_sha_targets_fn=reject)
-                self.check([pin], "YELLOW", category, head_contents=head,
-                           verify_sha_targets_fn=lambda targets: (True, ""))
-                self.check([pin, CODE], "RED", category, "ordinary_code", "workflow_mixed",
-                           head_contents=head)
-
-    def test_version_only_does_not_require_sha_verification(self):
-        patch = "@@ -1 +1 @@\n-tool-version: 1.0\n+tool-version: 1.1"
-        self.check([make_file(WORKFLOW, patch)], "YELLOW", "workflow_version_bump",
-                   head_contents={WORKFLOW: "tool-version: 1.1"}, verify_sha_targets_fn=self.fail)
+                self.check([pin], "RED", "workflow_untrusted_pin", verify_sha_targets_fn=reject, **texts)
+                self.check([pin, CODE], "YELLOW", category, "ordinary_code",
+                           verify_sha_targets_fn=lambda targets: (True, ""), **texts)
 
     def test_added_workflow_privileges_and_action_trust(self):
         for ref, allowed in (
@@ -275,20 +262,22 @@ class TierGuards(unittest.TestCase):
             ("vendor/tool/step@" + SHA, False),
             ("actions/checkout@v1", False),
             ("./local/action", True),
-            ("docker://image@sha256:" + "a" * 64, True),
+            ("docker://image@sha256:" + "a" * 64, False),
         ):
             with self.subTest(ref=ref):
                 head = READ_ONLY + f"      - uses: {ref}\n"
                 added = make_file(WORKFLOW, "".join("+" + line for line in head.splitlines(True)), "added")
                 if allowed:
-                    self.check([added], "YELLOW", "governance_tighten", head_contents={WORKFLOW: head})
+                    self.check([added], "YELLOW", "workflow_routine", head_contents={WORKFLOW: head})
                 else:
                     self.check([added], "RED", "workflow_edit", urgency="daily_digest",
                                head_contents={WORKFLOW: head})
 
     def test_governance_docs_and_removals(self):
         self.check([make_file("AGENTS.md", "+Usage", "added")], "YELLOW", "governance_docs")
-        self.check([make_file("AGENTS.md", "-Review required")], "RED", "rule_loosening")
+        self.check([make_file("AGENTS.md", "-Never push")], "RED", "rule_loosening")
+        self.check([make_file("AGENTS.md", "-Never push\n+Do not push")], "YELLOW", "governance_docs")
+        self.check([make_file("AGENTS.md", "-Tests are required")], "YELLOW", "governance_docs")
         self.check([make_file("AGENTS.md", "-Usage", "removed")], "RED", "rule_loosening")
         self.check([make_file("README.md", "+Usage", "renamed", "AGENTS.md")], "RED", "rule_loosening")
 
@@ -342,13 +331,13 @@ class TierGuards(unittest.TestCase):
         for kind, pol in (("major", owner), ("minor", dict(owner, dependabot_auto=["patch"]))):
             self.check([CODE], "RED", "dependabot_major", "ordinary_code", urgency="daily_digest",
                        dependabot_kind=kind, pol=pol)
-        pin, head = pin_update()
+        pin, texts = pin_update()
         for kind in ("patch", "minor"):
             self.check([pin], "GREEN", "trusted_action_sha_pin", "dependabot_patch_minor",
-                       urgency="none", head_contents=head, dependabot_kind=kind)
+                       urgency="none", dependabot_kind=kind, **texts)
         for pol in ({"funds_path_repo": True}, {"dependabot_auto": []}):
             self.check([pin], "YELLOW", "trusted_action_sha_pin", pol=pol,
-                       head_contents=head, dependabot_kind="patch")
+                       dependabot_kind="patch", **texts)
 
     def test_only_owner_exclusive_risk_failure_escalates_green(self):
         desc = "needs owner-approved"

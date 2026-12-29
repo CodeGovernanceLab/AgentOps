@@ -121,13 +121,13 @@ SECRETS_IAM_PATH_RE = re.compile(
     r"\.(?:pem|key|p12|pfx|jks|keystore)$",
     re.I,
 )
-SECRETS_IAM_DIFF_RE = re.compile(
-    r"\bsecrets\b(?!\.GITHUB_TOKEN\b)|"
+_IAM = (
     r"\bid-token\s*:\s*['\"]?write\b|"
     r"iam\.gserviceaccount\.com|workloadIdentityPools|\baws_iam_\w+|\bgoogle_project_iam\w*|"
-    r"\bazurerm_role_assignment\b|\"Effect\"\s*:\s*\"Allow\"",
-    re.I,
+    r"\bazurerm_role_assignment\b|\"Effect\"\s*:\s*\"Allow\""
 )
+IAM_DIFF_RE = re.compile(_IAM, re.I)
+SECRETS_IAM_DIFF_RE = re.compile(r"\bsecrets\b(?!\.GITHUB_TOKEN\b)|" + _IAM, re.I)
 
 TEST_SKIP_RE = re.compile(
     r"\b(?:unittest\.skip(?:If|Unless)?|pytest\.mark\.(?:skip|skipif|xfail)|"
@@ -154,30 +154,13 @@ GOVERNANCE_CODE_PATH_RE = re.compile(
 )
 GATE_SYNC_TEST_PATH_RE = re.compile(r"^governance/tests/test_merge_gate(?:_[A-Za-z0-9_]+)?\.py$")
 GOVERNANCE_DOC_LOOSEN_REMOVED_RE = re.compile(
-    r"\b(?:never|must\s+not|must|required|forbidden|prohibit(?:ed)?|block(?:ing|s)?|"
-    r"owner-approved|fail[- ]closed)\b|禁止|严禁|必须|不得|一律",
+    r"\b(?:never|(?:must|do|may)\s+not|don't|forbidden|prohibit(?:ed|s)?|owner-approved|fail[- ]closed)\b|禁止|严禁|不得|不允许",
     re.I,
 )
 GOVERNANCE_DOC_LOOSEN_ADDED_RE = re.compile(
     r"\b(?:skip\s+(?:review|check|gate|approval)|bypass\s+(?:gate|check|review|approval)|"
     r"waive\s+(?:owner|review|approval)|disable\s+(?:gate|check|review|scan))\b|"
     r"跳过(?:审查|检查|门禁|审批)|绕过(?:门禁|检查|审批)|免除审批",
-    re.I,
-)
-
-WORKFLOW_VERSION_KEY_RE = re.compile(
-    r"^(\s*(?:-\s*)?(?:[A-Za-z0-9_-]*version|[A-Z0-9_]+_VERSION)\s*:\s*['\"]?)"
-    r"(v?\d+(?:\.\d+){0,3}(?:-[A-Za-z0-9.]+)?)"
-    r"(['\"]?\s*(?:#.*)?)$",
-    re.I,
-)
-INLINE_PINNED_VERSION_RE = re.compile(
-    r"([A-Za-z0-9_./-]+(?:@|==))(\d+(?:\.\d+){1,3}(?:-[A-Za-z0-9.]+)?)"
-)
-WORKFLOW_FORBIDDEN_VERSION_LINE_RE = re.compile(
-    r"^\s*(?:-\s*)?(?:permissions|secrets|environment|on|if|runs-on|uses)\s*:|"
-    r"\bsecrets\b(?!\.GITHUB_TOKEN\b)|\bid-token\b|\bwrite-all\b|\bself-hosted\b|"
-    r"\b(?:pull_request_target|workflow_run)\b",
     re.I,
 )
 

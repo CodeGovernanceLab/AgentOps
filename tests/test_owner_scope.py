@@ -9,7 +9,7 @@ from gates.notification_tier import analyze_policy_json_change, classify_pr_tier
 from gates.owner_scope import opt_ins, settings_reader
 
 OLD, NEW = "1" * 40, "2" * 40
-LISTED = {"auto_code_paths": ["src", "app/src"]}
+EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
 FUNDS = "acme/trading-app"
 
 
@@ -25,7 +25,7 @@ def pin(name=".github/workflows/deploy-site.yml", action="CodeGovernanceLab/Clou
 
 
 class OwnerScopeTests(unittest.TestCase):
-    def tier(self, *files, pol=LISTED, repo="acme/app", heads=None, bases=None, verified=True):
+    def tier(self, *files, pol=(), repo="acme/app", heads=None, bases=None, verified=True):
         return classify_pr_tier(
             repo=repo, pr={"changed_files": len(files)}, pr_files=list(files), pol=dict(pol),
             head_contents=heads or {},
@@ -48,16 +48,15 @@ class OwnerScopeTests(unittest.TestCase):
             self.assertEqual(self.tier(file, heads=heads, pol={key: [".github/workflows/"]}), "RED")
         self.assertEqual(self.tier(file, heads=heads, pol={"_owner_approval_paths": [file["filename"]]}), "RED")
         self.assertEqual(self.tier(file, heads={}), "RED")
-        own, own_heads = pin(action="acme/shared/.github/workflows/scan.yml")
-        self.assertEqual(self.tier(own, heads=own_heads), "YELLOW")
-        self.assertEqual(self.tier(own, heads=own_heads, repo="other/app"), "RED")
-        other, other_heads = pin(action="someone/action")
-        self.assertEqual(self.tier(other, heads=other_heads), "RED")
+        for action in ("acme/shared/.github/workflows/scan.yml", "someone/action"):
+            other, other_heads = pin(action=action)
+            self.assertEqual(self.tier(other, heads=other_heads, repo="other/app"), "YELLOW")
+            self.assertEqual(self.tier(other, heads=other_heads, repo="other/app", verified=False), "RED")
         name, text = next(iter(heads.items()))
-        for more in ("    permissions: write-all\n", "    if: always()\n", "    timeout-minutes: 5\n"):
-            self.assertEqual(self.tier(file, bases={name: text.replace(NEW, OLD)},
-                                       heads={name: text + more}), "RED")
-        self.assertEqual(self.tier(file, changed("src/app.py", "x = 1"), heads=heads), "RED")
+        for more, want in (("    permissions: write-all\n", "RED"), ("    if: always()\n", "YELLOW"),
+                           ("    timeout-minutes: 5\n", "YELLOW")):
+            self.assertEqual(self.tier(file, bases={name: text.replace(NEW, OLD)}, heads={name: text + more}), want)
+        self.assertEqual(self.tier(file, changed("src/app.py", "x = 1"), heads=heads), "YELLOW")
 
     def test_settings_that_change_nothing_move_with_a_pin(self):
         name = ".github/workflows/deploy-site.yml"
@@ -79,51 +78,55 @@ class OwnerScopeTests(unittest.TestCase):
         self.assertEqual(judge(moved, ref, limit, cron), "YELLOW")
         self.assertEqual(judge(limit), "YELLOW")
         self.assertEqual(judge(moved, ref, ok=False), "RED")
-        self.assertEqual(judge(ref), "RED")
-        self.assertEqual(judge(moved, (f"kit_ref: {OLD}", f"kit_ref: {'3' * 40}")), "RED")
+        self.assertEqual(judge(ref), "YELLOW")
+        self.assertEqual(judge(ref, repo=FUNDS), "RED")
         self.assertEqual(judge(limit, ("secrets.DEPLOY", "secrets.ADMIN")), "RED")
         self.assertEqual(judge(limit, repo=FUNDS), "YELLOW")
         self.assertEqual(judge(cron, repo=FUNDS), "RED")
 
-    def test_login_code_is_automatic_only_below_listed_paths(self):
-        login = changed("src/login/AuthService.java", "String token = issueSession();")
-        self.assertEqual(self.tier(login), "YELLOW")
-        self.assertEqual(self.tier(login, pol={}), "RED")
-        self.assertEqual(self.tier(login, repo=FUNDS), "RED")
-        self.assertEqual(self.tier(changed("frontend/auth.js", "if (user.role) next();")), "RED")
-        self.assertEqual(self.tier({**login, "previous_filename": "worker/AuthService.java", "status": "renamed"}), "RED")
-
-    def test_auto_code_paths_never_downgrade_iam_diffs_or_deploy_scripts(self):
-        pol = {**LISTED, "auto_code_paths": ["src", "scripts"]}
-        for line in (
-            "val = secrets.API_KEY",
-            "pool = 'projects/1/locations/global/workloadIdentityPools/gh'",
-            "sa = 'bot@proj.iam.gserviceaccount.com'",
-            "id-token: write",
-            "resource = aws_iam_role",
+    def test_ordinary_code_needs_nobody_outside_the_funds_path(self):
+        for name, line in (
+            ("src/login/AuthService.java", "if (token == null) return issueSession();"), ("src/app.py", "max_loss = 5"),
+            ("frontend/auth.js", "if (user.role) next();"), ("src/app.py", "val = secrets.API_KEY"), ("Dockerfile", "RUN x"),
+            ("scripts/deploy/rollout.py", "run()"), ("scripts/apply_secrets.sh", "run"), ("wrangler.toml", "a = 1"),
+            ("approvals/view.py", "x = 1"),
         ):
-            with self.subTest(line=line):
-                self.assertEqual(self.tier(changed("src/login/AuthService.java", line), pol=pol), "RED")
-                self.assertEqual(self.tier(changed("src/app.py", line), pol=pol), "RED")
-        self.assertEqual(self.tier(changed("scripts/deploy/rollout.py", "run()"), pol=pol), "RED")
-        self.assertEqual(self.tier(changed("src/infra/setup.py", "run()"), pol=pol), "RED")
+            with self.subTest(name=name):
+                self.assertEqual(self.tier(changed(name, line)), "GREEN")
+                self.assertEqual(self.tier(changed(name, line), repo=FUNDS), "RED")
 
-    def test_credentials_and_configuration_are_not_source_code(self):
-        for name in ("src/auth/server.pem", "src/.env", "src/auth/permissions.json", "src/iam/roles.tf", "src/Dockerfile"):
+    def test_new_cloud_access_and_key_files_need_the_owner_everywhere(self):
+        for line in ("pool = 'projects/1/locations/global/workloadIdentityPools/gh'",
+                     "sa = 'bot@proj.iam.gserviceaccount.com'", "id-token: write", "resource = aws_iam_role"):
+            with self.subTest(line=line):
+                self.assertEqual(self.tier(changed("src/app.py", line)), "RED")
+                self.assertEqual(self.tier(changed("src/app.py", removed=[line])), "GREEN")
+                self.assertEqual(self.tier(changed("tests/test_app.py", line)), "GREEN")
+        for name in ("src/auth/server.pem", "src/.env", "src/auth/permissions.json", "src/iam/roles.tf"):
             with self.subTest(name=name):
                 self.assertEqual(self.tier(changed(name, "x")), "RED")
+                self.assertEqual(self.tier(changed(name, removed=["x"], status="removed")), "GREEN")
+        self.assertEqual(self.tier(changed("src/.env.example", "x")), "GREEN")
 
-    def test_other_red_rules_still_apply_to_listed_paths(self):
-        for pol, repo in (({}, "acme/app"), (LISTED, FUNDS)):
-            self.assertEqual(self.tier(changed("src/auth/a.py", "max_loss = 5"), pol=pol, repo=repo), "RED")
+    def test_weaker_checks_need_the_owner_everywhere(self):
         self.assertEqual(self.tier(changed("src/auth/a.py", "x = 1  # nosec")), "RED")
         self.assertEqual(self.tier(changed("src/auth/tests/test_a.py", "@pytest.mark.skip")), "RED")
+
+    def test_an_empty_new_file_is_a_complete_diff(self):
+        empty = {"filename": "src/pkg/__init__.py", "status": "added", "additions": 0, "deletions": 0}
+        self.assertEqual(self.tier({**empty, "sha": EMPTY_BLOB}), "GREEN")
+        self.assertEqual(self.tier({**empty, "sha": OLD}), "RED")
+
+    def test_money_words_in_tests_and_records_move_no_money(self):
+        for name in ("tests/fixtures/cap.json", "tests/test_cap.py", "docs/research/run.json"):
+            with self.subTest(name=name):
+                self.assertEqual(self.tier(changed(name, '"max_loss": 5'), repo=FUNDS), "GREEN")
 
     def test_deleting_stored_data_needs_the_owner(self):
         for line in ("DROP TABLE users;", "alter table a drop column b;", "TRUNCATE TABLE logs", "DELETE FROM users;",
                      "delete from users", "DELETE FROM app.users u"):
             with self.subTest(line=line):
-                for pol in (LISTED, {}):
+                for pol in ({},):
                     self.assertEqual(self.tier(changed("src/db/change.sql", line), pol=pol), "RED")
         self.assertEqual(self.tier(changed("src/db/change.sql", "DELETE FROM users WHERE id = 1;")), "GREEN")
         self.assertEqual(self.tier(changed("src/db/change.sql", "DELETE FROM users u", "WHERE u.id = 1")), "GREEN")
@@ -163,7 +166,11 @@ class OwnerScopeTests(unittest.TestCase):
         for repo, pol in (("acme/app", {}), ("acme/app", blanket), (FUNDS, blanket)):
             with self.subTest(repo=repo, pol=pol):
                 self.assertEqual(self.workflow(*edit, repo=repo, pol=pol), "YELLOW")
-        self.assertEqual(self.workflow(*edit, name=".github/workflows/deploy.yml"), "RED")
+        for path, funds in (("deploy.yml", "RED"), ("pilot-stop.yml", "RED"), ("rebalance.yml", "RED"),
+                            ("execution-report-heartbeat.yml", "YELLOW")):
+            with self.subTest(path=path):
+                self.assertEqual(self.workflow(*edit, name=".github/workflows/" + path), "YELLOW")
+                self.assertEqual(self.workflow(*edit, name=".github/workflows/" + path, repo=FUNDS), funds)
         for pol in ({"auto_workflows": False}, {"red_paths": [".github/workflows/"]}, {"owner_paths": [".github/workflows/"]},
                     {"_owner_approval_paths": [name]}):
             with self.subTest(pol=pol):
@@ -182,8 +189,8 @@ class OwnerScopeTests(unittest.TestCase):
             ("[docs/**]", "[docs/**, src/**]", "RED"), ("    paths-ignore: [docs/**]\n", "    paths: [src/**]\n", "RED"),
             ("      - run: npm ci\n", "      - run: npm ci\n        if: false\n", "RED"),
             ("  pull_request:\n    paths-ignore: [docs/**]\n", "  push:\n", "RED"),
-            ("      - uses: actions/checkout@" + OLD + "\n", "", "RED"),
-            ("npm ci", "python3 trade.py --max_loss 5", "RED"),
+            ("      - uses: actions/checkout@" + OLD + "\n", "", "YELLOW"),
+            ("      - run: npm ci\n", "      - run: npm ci\n        continue-on-error: true\n", "RED"),
         ):
             with self.subTest(old=old, new=new):
                 self.assertEqual(self.workflow(old, new, base=base), want)
@@ -203,12 +210,13 @@ class OwnerScopeTests(unittest.TestCase):
         self.assertEqual(self.overrides({"acme/app": {**app, "timers": timer}}, base), "YELLOW")
         for head in (
             {}, {"acme/app": {"merge_deploys": True}}, {"acme/app": {**app, "merge_deploys": False}},
-            {"acme/app": {**app, "timers": timer, "auto_code_paths": ["src"]}}, {**base, FUNDS: {"timers": timer}},
+            {"acme/app": {**app, "timers": timer, "red_paths": ["src"]}}, {**base, FUNDS: {"timers": {"rebalance.yml": {"every_minutes": 30}}}},
             {"acme/app": {**app, "timers": {"deploy-site.yml": {"every_minutes": 30}}}}, {"acme/app": []}, {"acme/app": {**app, "timers": []}},
         ):
             with self.subTest(head=head):
                 self.assertEqual(self.overrides(base, head), "RED")
-        self.assertEqual(self.overrides({FUNDS: {"timers": timer}}, {FUNDS: {}}), "RED")
+        self.assertEqual(self.overrides({FUNDS: {"timers": timer}}, {FUNDS: {}}), "YELLOW")
+        self.assertEqual(self.overrides({FUNDS: {"timers": {"pilot-run.yml": {"every_minutes": 30}}}}, {FUNDS: {}}), "RED")
         self.assertEqual(self.overrides(base, {**base, "acme/other": {"timers": timer}}, at=""), "RED")
 
     def test_only_what_is_deployed_goes_live(self):
@@ -219,83 +227,95 @@ class OwnerScopeTests(unittest.TestCase):
         self.assertEqual(self.tier(test, live, pol=pol), "RED")
         self.assertEqual(self.tier({**test, "status": "renamed", "previous_filename": "worker/b.py"}, pol=pol), "RED")
         self.assertEqual(self.tier(changed("deploy/run.py", "x"), pol=pol), "RED")
+        self.assertEqual(self.tier(live, pol={**pol, "auto_rollback": True}), "GREEN")
+        self.assertEqual(analyze_policy_json_change({}, {"auto_rollback": True})[0], "loosen")
         self.assertNotIn(analyze_policy_json_change({"merge_deploys": True}, pol)[0], ("noop", "tighten"))
 
-    def test_privileged_workflows_never_qualify_for_auto_workflows(self):
+    def test_a_workflow_that_holds_access_may_change_what_it_runs(self):
         edit = "python3 collect.py", "python3 collect.py --all"
-        privileged_bases = (
-            "on:\n  push:\npermissions:\n  contents: read\njobs:\n  a:\n    runs-on: ubuntu-latest\n    env:\n      KEY: ${{ secrets.KEY }}\n    steps:\n      - run: python3 collect.py\n",
-            "on:\n  push:\npermissions:\n  contents: write\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: python3 collect.py\n",
-            "on:\n  push:\npermissions:\n  contents: read\n  id-token: write\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: python3 collect.py\n",
-            "on:\n  push:\npermissions:\n  contents: read\njobs:\n  a:\n    runs-on: ubuntu-latest\n    environment: prod\n    steps:\n      - run: python3 collect.py\n",
-            "on:\n  push:\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: python3 collect.py\n",
-        )
-        for base in privileged_bases:
-            with self.subTest(base=base.splitlines()[2]):
-                self.assertEqual(self.workflow(*edit, base=base), "RED")
+        for more in ("permissions:\n  contents: read\njobs:\n  a:\n    env:\n      KEY: ${{ secrets.KEY }}\n",
+                     "permissions:\n  contents: write\njobs:\n  a:\n", "jobs:\n  a:\n",
+                     "permissions:\n  contents: read\njobs:\n  a:\n    environment: prod\n"):
+            base = f"on:\n  push:\n{more}    runs-on: ubuntu-latest\n    steps:\n      - run: python3 collect.py\n"
+            with self.subTest(more=more):
+                self.assertEqual(self.workflow(*edit, base=base), "YELLOW")
 
-    def test_workflow_that_gains_access_or_loses_a_condition_needs_the_owner(self):
+    HELD = ("on:\n  push:\n    branches:\n      - main\n    tags:\n    - v1\npermissions:\n  contents: read\njobs:\n  a:\n"
+            "    if: >-\n      github.actor == 'me' &&\n      github.ref == 'refs/heads/main'\n    runs-on: ubuntu-latest\n"
+            "    environment: site\n    env:\n      KEY: ${{ secrets.KEY }}\n    steps:\n      - run: python3 collect.py\n")
+
+    def test_workflow_that_gains_access_needs_the_owner(self):
         step, job = "      - run: python3 collect.py\n", "    runs-on: ubuntu-latest\n"
-        for old, new in (
-            (step, step + "        env:\n          OTHER: ${{ secrets.OTHER }}\n"),
-            (step, step + "        env:\n          AGAIN: ${{ secrets.KEY }}\n"),
-            (step, step + "        env:\n          T: ${{ github.token }}\n"),
-            (step, step + "      - uses: actions/checkout@" + NEW + "\n"),
-            (step, step + "        continue-on-error: true\n"),
-            (job, "    runs-on: self-hosted\n"), (job, "    runs-on: home\n"), (job, job + "    environment: private\n"),
-            ("contents: read", "contents: write"), ("  contents: read\n", "  contents: read\n  id-token: write\n"),
-            ("permissions:\n  contents: read\n", ""), ("    if: github.ref == 'refs/heads/main'\n", ""),
-            ("    branches: [main]\n", ""), ("  push:\n", "  pull_request_target:\n  push:\n"),
-            ("  push:\n", "  issue_comment:\n  push:\n"), ("  push:\n", "  pull_request:\n  push:\n"),
-            ("  push:\n", "  schedule:\n    - cron: '5 1 * * *'\n  push:\n"),
-            ("  push:\n", "  workflow_dispatch:\n  push:\n"),
-            ("  push:\n", "  release:\n  push:\n"),
-            ("  push:\n", "  merge_group:\n  push:\n"),
+        for old, new, want in (
+            (step, step + "        env:\n          OTHER: ${{ secrets.OTHER }}\n", "RED"),
+            (step, step + "        env:\n          OTHER: ${{ secrets['OTHER'] }}\n", "RED"),
+            (step, step + "        env:\n          ALL: ${{ toJSON(secrets) }}\n", "RED"),
+            (step, step + "        env:\n          AGAIN: ${{ secrets.KEY }}\n", "YELLOW"),
+            (step, step + "        env:\n          T: ${{ secrets.GITHUB_TOKEN }}\n", "YELLOW"),
+            (step, step + "      # uses secrets.OTHER\n", "YELLOW"),
+            (step, step + "      - uses: actions/checkout@" + NEW + "\n", "YELLOW"),
+            (step, step + "      - uses: actions/checkout@v4\n", "RED"),
+            (step, step + "      - uses: someone/tool@" + NEW + "\n", "RED"),
+            (step, step + "      - uses: actions/checkout@" + NEW + "\n        with:\n          repository: someone/tool\n", "RED"),
+            (step, step + "        continue-on-error: true\n", "YELLOW"),
+            (job, "    runs-on: self-hosted\n", "RED"), (job, "    runs-on: home\n", "RED"),
+            (job, "    runs-on: ${{ vars.RUNNER }}\n", "RED"), (job, "    runs-on: ubuntu-24.04\n", "YELLOW"),
+            ("environment: site", "environment: private", "RED"),
+            ("    environment: site\n", "    environment:\n      name: site\n      url: https://a.example\n", "YELLOW"),
+            ("contents: read", "contents: write", "RED"), ("  contents: read\n", "  contents: read\n  id-token: write\n", "RED"),
+            ("  push:\n", "  pull_request_target:\n  push:\n", "RED"), ("  push:\n", "  issue_comment:\n  push:\n", "RED"),
+            ("  push:\n", "  pull_request:\n  push:\n", "RED"),
+            ("  push:\n", "  schedule:\n    - cron: '5 1 * * *'\n  push:\n", "YELLOW"),
+            ("  push:\n", "  workflow_dispatch:\n  push:\n", "YELLOW"),
         ):
             with self.subTest(new=new):
-                self.assertEqual(self.workflow(old, new), "RED")
-        schedule_base = (
-            "on:\n  schedule:\n    - cron: '5 1 * * *'\npermissions:\n  contents: read\njobs:\n  a:\n"
-            "    runs-on: ubuntu-latest\n    steps:\n      - run: python3 collect.py\n"
-        )
-        self.assertEqual(self.workflow("  schedule:\n", "  push:\n  schedule:\n", base=schedule_base), "RED")
+                self.assertEqual(self.workflow(old, new, base=self.HELD), want)
 
-    def test_a_condition_that_spans_lines_is_compared_whole(self):
-        name = ".github/workflows/collect.yml"
-        base = ("on:\n  push:\n    branches:\n      - main\n    tags:\n    - v1\npermissions:\n  contents: read\njobs:\n  a:\n    if: >-\n      github.actor == 'me' &&\n      github.ref == 'refs/heads/main'\n"
-                "    steps:\n      - if: always()\n        run: |\n          echo one\n")
-        for old, new, want in (("      - main\n", "      - main\n      - dev\n", "RED"), (" &&\n      github.ref == 'refs/heads/main'", "", "RED"),
-                               ("== 'me'", "!= 'me'", "RED"), ("echo one", "echo two", "YELLOW")):
-            with self.subTest(new=new):
-                self.assertIn(old, base)
-                tier = classify_pr_tier(
-                    repo="acme/app", pr={"changed_files": 1}, pol={},
-                    base_contents={name: base}, head_contents={name: base.replace(old, new)},
-                    pr_files=[changed(name, *new.splitlines(), removed=old.splitlines())])["tier"]
-                self.assertEqual(tier, want)
+    def test_workflow_that_loses_a_guard_needs_the_owner(self):
+        for old, new, want in (
+            ("permissions:\n  contents: read\n", "", "RED"), ("    environment: site\n", "", "RED"),
+            ("      - main\n", "      - main\n      - dev\n", "RED"),
+            (" &&\n      github.ref == 'refs/heads/main'", "", "RED"), ("== 'me'", "!= 'me'", "RED"),
+            ("python3 collect.py", "python3 other.py", "YELLOW"),
+        ):
+            with self.subTest(old=old, new=new):
+                self.assertEqual(self.workflow(old, new, base=self.HELD), want)
+        # Without access there is nothing to guard.
+        open_base = self.HELD.replace("    environment: site\n    env:\n      KEY: ${{ secrets.KEY }}\n", "")
+        self.assertEqual(self.workflow("== 'me'", "!= 'me'", base=open_base), "YELLOW")
+
+    def test_a_deleted_workflow_matters_when_it_was_a_check(self):
+        name = ".github/workflows/x.yml"
+        for trigger, want, funds in (("push:", "GREEN", "GREEN"), ("schedule:", "GREEN", "RED"), ("pull_request:", "RED", "RED")):
+            for repo, tier in (("acme/app", want), (FUNDS, funds)):
+                with self.subTest(trigger=trigger, repo=repo):
+                    found = self.tier(changed(name, removed=["x"], status="removed"), repo=repo,
+                                      bases={name: f"on:\n  {trigger}\njobs:\n"}, heads={})
+                    self.assertEqual(found, tier if tier == "RED" else "YELLOW")
+        self.assertEqual(self.tier(changed(name, removed=["x"], status="removed")), "RED")
 
     def test_a_name_is_not_a_credential(self):
         for name in ("img/secret/wall.png", "docs/token-guide.md", "tests/test_auth_flow.py"):
             with self.subTest(name=name):
                 for pol in ({}, {"funds_path_repo": True}):
                     self.assertNotEqual(self.tier(changed(name, "secrets = 1"), pol=pol), "RED")
-        self.assertEqual(self.tier(changed("tests/test_live_approval.py", "x")), "GREEN")
+        self.assertEqual(self.tier(changed("tests/test_live_approval.py", "x"), repo=FUNDS), "GREEN")
         for name in ("tests/approvals/live.json", "docs/approvals/2026.md"):
-            self.assertEqual(self.tier(changed(name, "x")), "RED")
-        for name in ("tests/auth/server.pem", "tests/.env", "tests/credentials.json"):
+            self.assertEqual(self.tier(changed(name, "x"), repo=FUNDS), "RED")
+        for name in ("tests/auth/server.pem", "tests/.env"):
             with self.subTest(name=name):
                 self.assertEqual(self.tier(changed(name, "x"), pol={}), "RED")
 
-    def test_login_code_needs_the_owner_when_it_changes_who_gets_in(self):
+    def test_login_code_needs_the_owner_when_it_changes_who_may_move_money(self):
         for line in ("if user.age > 3:", "return True", "check(user)", "session.ttl = 9", "allow = 1", "a || b"):
             with self.subTest(line=line):
-                self.assertEqual(self.tier(changed("src/auth/login.py", line), pol={}), "RED")
-                self.assertEqual(self.tier(changed("src/auth/login.py", removed=[line]), pol={}), "RED")
-        self.assertEqual(self.tier(changed("src/auth/login.py", 'title = "Hello"'), pol={}), "GREEN")
-        self.assertEqual(self.tier(changed("src/auth/login.css", "color: red;"), pol={}), "GREEN")
-        self.assertEqual(self.tier(changed("src/game/SecretPage.java", "return 1;"), pol={}), "GREEN")
+                self.assertEqual(self.tier(changed("src/auth/login.py", line), repo=FUNDS), "RED")
+                self.assertEqual(self.tier(changed("src/auth/login.py", removed=[line]), repo=FUNDS), "RED")
+        self.assertEqual(self.tier(changed("src/auth/login.py", 'title = "Hello"'), repo=FUNDS), "GREEN")
+        self.assertEqual(self.tier(changed("src/auth/login.css", "color: red;"), repo=FUNDS), "GREEN")
+        self.assertEqual(self.tier(changed("src/game/SecretPage.java", "return 1;"), repo=FUNDS), "GREEN")
         moved = {**changed("src/old.py", "x = 1", status="renamed"), "previous_filename": "src/auth/guard.py"}
-        self.assertEqual(self.tier(moved, pol={}), "RED")
+        self.assertEqual(self.tier(moved, repo=FUNDS), "RED")
 
     def test_a_first_list_of_owner_paths_is_not_a_tightening(self):
         rule = {"owner_approval_paths": ["a"]}
@@ -304,26 +324,26 @@ class OwnerScopeTests(unittest.TestCase):
         self.assertEqual(analyze_policy_json_change(rule, {"owner_approval_paths": ["a", "b"]})[0], "tighten")
 
     def test_a_repository_can_only_become_stricter_without_the_owner(self):
-        for loose, strict in (({}, {"auto_pins": False}), ({}, {"auto_workflows": False}), ({"auto_code_paths": ["src"]}, {})):
+        for loose, strict in (({}, {"auto_pins": False}), ({}, {"auto_workflows": False}), ({"auto_rollback": True}, {})):
             self.assertEqual(analyze_policy_json_change(strict, loose)[0], "loosen")
             self.assertEqual(analyze_policy_json_change(loose, strict)[0], "tighten")
         self.assertEqual(analyze_policy_json_change({"auto_pins": True}, {})[0], "noop")
 
     def test_reaudit_reads_the_same_settings(self):
         path = ".github/governance/autoland.json"
-        files = {("acme/.github", path): '{"auto_pins": true, "auto_code_paths": ["src"], "lease_hours": 1}',
-                 ("acme/app", path): '{"auto_code_paths": []}', ("acme/bad", path): "not json"}
+        files = {("acme/.github", path): '{"auto_pins": true, "red_paths": ["src"], "lease_hours": 1}',
+                 ("acme/app", path): '{"red_paths": []}', ("acme/bad", path): "not json"}
 
         def read(source, name, ref):
             self.assertEqual(ref, "HEAD")
             return files.get((source, name))
 
-        self.assertEqual(opt_ins(read, "acme/app"), {"auto_pins": True, "auto_code_paths": []})
-        self.assertEqual(opt_ins(read, "acme/bad"), {"auto_pins": True, "auto_code_paths": ["src"]})
+        self.assertEqual(opt_ins(read, "acme/app"), {"auto_pins": True, "red_paths": []})
+        self.assertEqual(opt_ins(read, "acme/bad"), {"auto_pins": True, "red_paths": ["src"]})
         self.assertEqual(opt_ins(read, "other/app"), {})
-        files[("acme/bad", path)] = '{"funds_path_repo": true}'
+        files[("acme/app", path)] = '{"funds_path_repo": true, "red_paths": []}'
         login = changed("src/login/AuthService.java", "return token;")
-        self.assertEqual(self.tier(login, pol=opt_ins(read, "acme/bad")), "RED")
+        self.assertEqual(self.tier(login, pol=opt_ins(read, "acme/app")), "RED")
 
     def test_settings_reader_keeps_one_token_per_account(self):
         asked = []
@@ -338,7 +358,7 @@ class OwnerScopeTests(unittest.TestCase):
             ("acme/app", ".github/governance/policy.json"): '{"owner_approval_paths": [".github/workflows/"]}',
             ("acme/inner", "governance/policy.json"): '{"autoland": {"auto_workflows": false}}',
             ("ops/records", "autoland/policy-overrides.json"):
-                '{"Acme/App": {"owner_paths": ["b"]}, "acme/inner": {"auto_code_paths": ["src"]}}',
+                '{"Acme/App": {"owner_paths": ["b"]}, "acme/inner": {"red_paths": ["src"]}}',
         }
 
         def read(source, name, _ref):
@@ -347,7 +367,7 @@ class OwnerScopeTests(unittest.TestCase):
         self.assertEqual(opt_ins(read, "acme/inner"), {"auto_workflows": False, "owner_paths": ["a"]})
         with unittest.mock.patch.dict("os.environ", {"AGENTOPS_POLICY_OVERRIDES_REPO": "ops/records"}):
             app = opt_ins(read, "acme/app")
-            self.assertEqual(opt_ins(read, "acme/inner")["auto_code_paths"], ["src"])
+            self.assertEqual(opt_ins(read, "acme/inner")["red_paths"], ["src"])
         self.assertEqual(app, {"auto_workflows": True, "owner_paths": ["a", "b"], "_owner_approval_paths": [".github/workflows/"]})
         self.assertEqual(self.workflow("collect.py", "other.py", pol=app), "YELLOW")
         self.assertEqual(self.workflow("collect.py", "other.py", pol=opt_ins(read, "acme/inner")), "RED")

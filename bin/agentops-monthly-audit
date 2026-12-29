@@ -46,11 +46,9 @@ from gates.cross_vendor_review import (
     resolve_vendor,
     vendor_from_model_id,
 )
+from gates.full_patch import rule_file_contents
 from gates.notification_tier import (
-    CODEOWNERS_PATH_RE,
-    GOVERNANCE_POLICY_JSON_RE,
     TIER_RED,
-    WORKFLOW_PATH_RE,
     classify_pr_tier,
     collect_cursor_pages,
 )
@@ -797,15 +795,12 @@ def main() -> int:
             pr_files = gh_get_pages(tokens[owner], f"/repos/{item['repo']}/pulls/{item['number']}/files")
         except urllib.error.HTTPError:
             pr_files = []
-        base_contents: dict[str, str | None] = {}
-        head_contents: dict[str, str | None] = {}
-        for f in pr_files:
-            fname = str(f.get("filename") or "")
-            if fname and (WORKFLOW_PATH_RE.match(fname) or GOVERNANCE_POLICY_JSON_RE.match(fname) or CODEOWNERS_PATH_RE.match(fname)):
-                if item.get("head_sha"):
-                    head_contents[fname] = gh_file_text(tokens[owner], item["repo"], fname, item["head_sha"])
-                if f.get("status") == "modified" and item.get("base_sha"):
-                    base_contents[fname] = gh_file_text(tokens[owner], item["repo"], fname, item["base_sha"])
+
+        def read(path: str, side: str) -> str | None:
+            ref = item.get(f"{side}_sha")
+            return gh_file_text(tokens[owner], item["repo"], path, ref) if ref else None
+
+        base_contents, head_contents = rule_file_contents(pr_files, read)
         push_activity = _fetch_pr_push_activity(tokens[owner], item)
         excerpt_bytes = len(build_diff_excerpt(pr_files, redact_fn=redact_diff).encode("utf-8"))
         chosen_models = models_complex if excerpt_bytes >= COMPLEX_EVIDENCE_BYTES else models_standard

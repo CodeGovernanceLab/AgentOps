@@ -23,9 +23,9 @@ from typing import Any
 
 # Re-exported: callers and tests import these from this module.
 from gates.owner_scope import (
-    approval_file, credential_change, deletes_data, goes_live, is_auto_code, money_change, owner_rules, routine_change,
-    untrusted_uses,
+    approval_file, deletes_data, goes_live, grants_access, login_change, money_change, owner_rules, routine_change,
 )
+from gates.workflow_effect import workflow_reason
 from gates.codeowners_change import (  # noqa: F401
     _is_removed_exact_path,
     _parse_codeowners,
@@ -51,7 +51,6 @@ from gates.tier_patterns import (  # noqa: F401
     GOVERNANCE_DOC_PATH_RE,
     GOVERNANCE_PATHS,
     GOVERNANCE_POLICY_JSON_RE,
-    INLINE_PINNED_VERSION_RE,
     MONEY_TRADING_DIFF_RE,
     SAFE_BINARY_EXTS,
     SAFETY_BYPASS_RE,
@@ -61,9 +60,7 @@ from gates.tier_patterns import (  # noqa: F401
     UNATTENDED_FUNDS_DENY_RES,
     USES_SHA_LINE_RE,
     VERSION_COMMENT_RE,
-    WORKFLOW_FORBIDDEN_VERSION_LINE_RE,
     WORKFLOW_PATH_RE,
-    WORKFLOW_VERSION_KEY_RE,
     _is_governance_path,
     _is_md_or_docs,
     _matches_rule,
@@ -678,118 +675,6 @@ def parse_pure_workflow_sha_patch(
     return True, replacements, "ok"
 
 
-def _is_version_only_line_change(old_line: str, new_line: str) -> bool:
-    if old_line == new_line:
-        return False
-    if WORKFLOW_FORBIDDEN_VERSION_LINE_RE.search(old_line) or WORKFLOW_FORBIDDEN_VERSION_LINE_RE.search(new_line):
-        return False
-    m_old = WORKFLOW_VERSION_KEY_RE.match(old_line)
-    m_new = WORKFLOW_VERSION_KEY_RE.match(new_line)
-    if m_old and m_new:
-        old_suffix = m_old.group(3).split("#", 1)[0].strip()
-        new_suffix = m_new.group(3).split("#", 1)[0].strip()
-        return (
-            m_old.group(1) == m_new.group(1)
-            and old_suffix == new_suffix
-            and m_old.group(2) != m_new.group(2)
-        )
-    old_pins = list(INLINE_PINNED_VERSION_RE.finditer(old_line))
-    new_pins = list(INLINE_PINNED_VERSION_RE.finditer(new_line))
-    if old_pins and len(old_pins) == len(new_pins):
-        old_skeleton = INLINE_PINNED_VERSION_RE.sub(r"\1<VER>", old_line)
-        new_skeleton = INLINE_PINNED_VERSION_RE.sub(r"\1<VER>", new_line)
-        if old_skeleton == new_skeleton:
-            changed_any = any(o.group(2) != n.group(2) for o, n in zip(old_pins, new_pins))
-            same_names = all(o.group(1) == n.group(1) for o, n in zip(old_pins, new_pins))
-            return changed_any and same_names
-    return False
-
-
-def is_workflow_version_bump_patch(
-    patch: str,
-    full_lines: list[str] | None = None,
-    trusted_actions=DEFAULT_TRUSTED_ACTIONS,
-) -> tuple[bool, list[tuple[str, str]], str]:
-    """True when every diff line in a workflow only bumps version pins or trusted-action SHAs."""
-    if not isinstance(patch, str) or not patch.strip():
-        return False, [], "missing patch"
-    removed: list[str] = []
-    added: list[tuple[str, int]] = []
-    sha_targets: list[tuple[str, str]] = []
-    changes = 0
-    hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
-    new_line_no = 0
-
-    def flush() -> tuple[bool, str]:
-        nonlocal changes
-        if not removed and not added:
-            return True, ""
-        if len(removed) != len(added):
-            return False, "asymmetric workflow diff"
-        for old_line, (new_line, line_no) in zip(removed, added):
-            m_old = USES_SHA_LINE_RE.match(old_line)
-            m_new = USES_SHA_LINE_RE.match(new_line)
-            if m_old and m_new:
-                if (m_old.group(1), m_old.group(2), m_old.group(3)) != (m_new.group(1), m_new.group(2), m_new.group(3)):
-                    return False, "action reference changed"
-                if m_old.group(4) == m_new.group(4):
-                    return False, "SHA unchanged"
-                for comment in (m_old.group(5).strip(), m_new.group(5).strip()):
-                    if comment and not VERSION_COMMENT_RE.match(comment):
-                        return False, "non-version comment modified"
-                if not full_lines:
-                    return False, "missing full workflow file lines"
-                ok_pos, pos_reason = is_real_workflow_uses_line(full_lines, line_no - 1)
-                if not ok_pos:
-                    return False, pos_reason
-                if not is_trusted_action(m_new.group(2), trusted_actions):
-                    return False, f"untrusted action: {m_new.group(2)}"
-                sha_targets.append((m_new.group(2), m_new.group(4)))
-                changes += 1
-            elif _is_version_only_line_change(old_line, new_line):
-                changes += 1
-            else:
-                return False, "non-version workflow line modified"
-        removed.clear()
-        added.clear()
-        return True, ""
-
-    for raw in patch.splitlines():
-        if raw.startswith("@@"):
-            ok, reason = flush()
-            if not ok:
-                return False, [], reason
-            m_h = hunk_re.match(raw)
-            if not m_h:
-                return False, [], "malformed hunk header"
-            new_line_no = int(m_h.group(1))
-            continue
-        if raw.startswith("\\"):
-            if removed or added:
-                return False, [], "newline marker inside change block"
-            continue
-        if raw.startswith("-"):
-            if added:
-                ok, reason = flush()
-                if not ok:
-                    return False, [], reason
-            removed.append(raw[1:])
-        elif raw.startswith("+"):
-            added.append((raw[1:], new_line_no))
-            new_line_no += 1
-        else:
-            ok, reason = flush()
-            if not ok:
-                return False, [], reason
-            new_line_no += 1
-    ok, reason = flush()
-    if not ok:
-        return False, [], reason
-    if changes == 0:
-        return False, [], "no version changes found"
-    return True, sha_targets, "ok"
-
-
 # ---- Policy JSON tightening vs loosening -----------------------------------
 
 _MODE_RANK = {"local": 0, "report-only": 1, "enforce": 2}
@@ -810,6 +695,7 @@ _STRICTER_WHEN_TRUE_DEFAULTS = {
     "oscillation": True,
 }
 _STRICTER_WHEN_FALSE_DEFAULTS = {
+    "auto_rollback": False,
     "dependabot_template_exemption": False,
     "auto_pins": True,
     "auto_workflows": True,
@@ -1049,9 +935,9 @@ def analyze_governance_doc_change(patch: str, status: str) -> tuple[str, list[st
     for ln in added:
         if GOVERNANCE_DOC_LOOSEN_ADDED_RE.search(ln):
             return "loosen", ["governance doc adds rule-bypass/waiver wording"]
-    for ln in removed:
-        if GOVERNANCE_DOC_LOOSEN_REMOVED_RE.search(ln):
-            return "loosen", ["governance doc removes mandatory rule wording"]
+    lost, kept = (sum(bool(GOVERNANCE_DOC_LOOSEN_REMOVED_RE.search(ln)) for ln in lines) for lines in (removed, added))
+    if lost > kept:
+        return "loosen", ["governance doc removes a prohibition"]
     return "docs", []
 
 
@@ -1094,6 +980,16 @@ def _split_patch_lines(patch: str) -> tuple[list[str], list[str]]:
     return added, removed
 
 
+EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"  # git's name for the content of an empty file
+
+
+def _no_lines_to_show(file_obj: dict, status: str) -> bool:
+    """True for a rename, a picture or a new empty file: GitHub sends no patch for them."""
+    if status == "renamed" or status == "added" and file_obj.get("sha") == EMPTY_BLOB:
+        return True
+    return status in ("added", "modified", "removed") and (file_obj.get("filename") or "").lower().endswith(SAFE_BINARY_EXTS)
+
+
 def _patch_is_complete(file_obj: dict) -> bool:
     adds = file_obj.get("additions")
     dels = file_obj.get("deletions")
@@ -1102,12 +998,7 @@ def _patch_is_complete(file_obj: dict) -> bool:
     if not isinstance(adds, int) or not isinstance(dels, int) or adds < 0 or dels < 0:
         return False
     if adds == 0 and dels == 0:
-        if status == "renamed":
-            return True
-        fname = (file_obj.get("filename") or "").lower()
-        if fname.endswith(SAFE_BINARY_EXTS) and status in ("added", "modified", "removed"):
-            return True
-        return isinstance(patch, str)
+        return _no_lines_to_show(file_obj, status) or isinstance(patch, str)
     if not isinstance(patch, str) or not patch:
         return False
     p_adds, p_dels = _split_patch_lines(patch)
@@ -1167,16 +1058,6 @@ def _json_or_none(text: Any) -> Any:
         return None
 
 
-def _added_workflow_mark(fname: str, text: str, trusted_actions) -> tuple[str, str, str]:
-    """Tier, reason and category of a new workflow: only an unprivileged read-only one is YELLOW."""
-    why = privileged_workflow_reason(text)
-    if why:
-        return TIER_RED, f"adds privileged workflow `{fname}` ({why})", "workflow_edit"
-    if untrusted_uses(text, trusted_actions):
-        return TIER_RED, f"adds workflow `{fname}` referencing untrusted action(s)", "workflow_edit"
-    return TIER_YELLOW, f"adds unprivileged read-only workflow `{fname}`", "governance_tighten"
-
-
 def classify_pr_tier(
     *,
     repo: str,
@@ -1216,6 +1097,7 @@ def classify_pr_tier(
         pr_commit_shas=pr_commit_shas,
     )
     supervision_proof: dict | None = None
+    funds = is_funds_path_repo(repo, pol)
 
     tier = TIER_GREEN
     reasons: list[str] = []
@@ -1241,7 +1123,7 @@ def classify_pr_tier(
     if goes_live(pol, pr_files):
         if (
             str(pol.get("merge_deploys_urgency") or "").strip().lower() == URGENCY_DAILY_DIGEST
-            and not is_funds_path_repo(repo, pol)
+            and not funds
         ):
             mark(TIER_RED, "merging this static site publishes; owner approval batched in daily digest", "static_site_deploy")
         else:
@@ -1305,7 +1187,6 @@ def classify_pr_tier(
         if routine:
             mark(TIER_YELLOW, *routine)
             continue
-        auto_code = is_auto_code(repo, pol, paths)
 
         # 1. Explicit repo/org always-red paths. Record custom owner_paths without
         # short-circuiting so urgent checks (money/trading, deploys, secrets/IAM,
@@ -1316,17 +1197,21 @@ def classify_pr_tier(
         if any(_matches_rule(p, rule) for p in paths for rule in custom_owner_paths):
             mark(TIER_RED, f"changes owner paths: {fname}", "owner_path")
 
-        # 2. Always-RED money/trading controls (approval/frozen files, live switches, limits, risk tier).
-        if approval_file(paths, auto_code):
+        # 2. Money and trading controls (approval/frozen files, live switches, limits, risk tier).
+        if funds and approval_file(paths):
             mark(TIER_RED, f"touches approval/frozen policy file `{fname}`", "money_trading")
             continue
-        if not is_doc and money_change(changed, auto_code):
+        if funds and not is_doc and money_change(paths, changed):
             mark(TIER_RED, f"diff touches live switch, trading limit, or risk tier in `{fname}`", "money_trading")
             continue
 
         # 2b. Funds-path deny-list (AgentOps docs/ai-maintenance.md, PR #101):
         # GREEN requires positive GitHub-native push-activity proof + no unattended signal.
-        if not is_doc and any(matches_unattended_funds_deny_list(p, unattended_funds_paths) for p in paths):
+        # Step 3 judges workflows, so only a configured path counts for them here.
+        if not is_doc and any(
+            any(_matches_rule(p, rule) for rule in unattended_funds_paths) if WORKFLOW_PATH_RE.match(p)
+            else matches_unattended_funds_deny_list(p, unattended_funds_paths) for p in paths
+        ):
             if supervision_proof is None:
                 sup_ok, sup_why, sup_actor = verify_supervised_push_proof(
                     pr, push_activity, builder_login=builder_login, owner_login=owner_login,
@@ -1341,17 +1226,26 @@ def classify_pr_tier(
                 mark(TIER_RED, red_reason, "money_trading", is_uncertain=red_ambig)
                 continue
 
-        # 3. Production deploy files and workflows.
-        if any(DEPLOY_WORKFLOW_PATH_RE.match(p) or DEPLOY_PATH_RE.search(_norm_path(p)) for p in paths):
-            mark(TIER_RED, f"touches production deploy/infra path `{fname}`", "production_deploy")
+        # 3. Workflows, by what they can do before and after (gates/workflow_effect.py).
+        if any(WORKFLOW_PATH_RE.match(p) for p in paths):
+            found = workflow_reason(
+                f, base_contents.get(fname), head_contents.get(fname), funds=funds, trusted=trusted_actions,
+                verify_fn=verify_sha_targets_fn)
+            if not found and (pol.get("auto_workflows", True) is not True or pol.get("auto_pins", True) is not True):
+                found = f"changes workflow `{fname}`, which this repository reserves for the Owner", "workflow_edit"
+            if found:
+                mark(TIER_RED, *found, is_uncertain=found[1] == "uncertain")
+            else:
+                mark(TIER_YELLOW, f"workflow change without new access in `{fname}`", "workflow_routine")
             continue
 
-        # 4. Secrets / IAM paths and diff constructs.
-        what, is_cred_diff = credential_change(paths, changed)
-        if what:
-            mark(TIER_YELLOW if (allow := auto_code and not is_cred_diff) else TIER_RED, f"{what} `{fname}`", "auth_code" if allow else "secrets_iam")
-            if not allow:
-                continue
+        # 4. Credentials and new access; on the funds path also deploy files and login code.
+        if what := grants_access(paths, added, status) or (login_change(paths, changed) if funds else ""):
+            mark(TIER_RED, f"{what} `{fname}`", "secrets_iam")
+            continue
+        if funds and any(DEPLOY_PATH_RE.search(_norm_path(p)) for p in paths):
+            mark(TIER_RED, f"touches production deploy/infra path `{fname}`", "production_deploy")
+            continue
 
         # 5. Safety bypasses / test weakening anywhere.
         if TEST_PATH_RE.search(fname) and any(TEST_SKIP_RE.search(ln) for ln in added):
@@ -1361,50 +1255,7 @@ def classify_pr_tier(
             mark(TIER_RED, f"loosens safety check (bypass/ignore directive added in `{fname}`)", "rule_loosening")
             continue
 
-        # 6. Workflows (.github/workflows/*.yml).
-        if any(WORKFLOW_PATH_RE.match(p) for p in paths):
-            if status not in ("modified", "added") or prev:
-                mark(TIER_RED, f"deletes or renames workflow `{fname}`", "rule_loosening")
-                continue
-            head_text = head_contents.get(fname)
-            base_text = base_contents.get(fname)
-            if is_deploy_workflow_content(head_text) or is_deploy_workflow_content(base_text):
-                mark(TIER_RED, f"modifies production deploy workflow `{fname}`", "production_deploy")
-                continue
-            if not isinstance(head_text, str):
-                mark(TIER_RED, f"uncertain classification: unable to read workflow `{fname}` at head", "uncertain", is_uncertain=True)
-                continue
-            full_lines = head_text.splitlines()
-            if status == "modified":
-                ok_sha, sha_pairs, sha_why = parse_pure_workflow_sha_patch(patch, full_lines)
-                if ok_sha:
-                    untrusted = [r for r, _ in sha_pairs if not is_trusted_action(r, trusted_actions)]
-                    if untrusted:
-                        mark(TIER_RED, f"workflow `{fname}` pins untrusted action(s): {', '.join(sorted(set(untrusted)))}", "workflow_untrusted_pin")
-                        continue
-                    if verify_sha_targets_fn is not None:
-                        v_ok, v_why = verify_sha_targets_fn(sha_pairs)
-                        if not v_ok:
-                            mark(TIER_RED, f"workflow `{fname}` SHA pin verification failed: {v_why}", "workflow_unverified_pin")
-                            continue
-                    mark(TIER_YELLOW, f"SHA-only pin bump of trusted action(s) in `{fname}`", "trusted_action_sha_pin")
-                    continue
-                ok_ver, ver_sha_pairs, _ = is_workflow_version_bump_patch(patch, full_lines, trusted_actions)
-                if ok_ver:
-                    if ver_sha_pairs and verify_sha_targets_fn is not None:
-                        v_ok, v_why = verify_sha_targets_fn(ver_sha_pairs)
-                        if not v_ok:
-                            mark(TIER_RED, f"workflow `{fname}` SHA pin verification failed: {v_why}", "workflow_unverified_pin")
-                            continue
-                    mark(TIER_YELLOW, f"workflow version bump in `{fname}`", "workflow_version_bump")
-                    continue
-                mark(TIER_RED, f"modifies workflow `{fname}` beyond trusted SHA/version pin bumps ({sha_why})", "workflow_edit")
-                continue
-            # status == "added": allow only strictly unprivileged read-only CI workflows as YELLOW.
-            mark(*_added_workflow_mark(fname, head_text, trusted_actions))
-            continue
-
-        # 7. Governance files (policy JSON, CODEOWNERS, governance docs, security configs, gates).
+        # 6. Governance files (policy JSON, CODEOWNERS, governance docs, security configs, gates).
         if any(_is_governance_path(p) for p in paths):
             if status not in ("modified", "added") or prev:
                 mark(TIER_RED, f"deletes or renames governance file `{fname}`", "rule_loosening")
@@ -1460,20 +1311,13 @@ def classify_pr_tier(
             mark(TIER_RED, f"changes governance code/path `{fname}`", "governance_code")
             continue
 
-        # 8. Ordinary code, ordinary docs, or Dependabot dependency updates -> GREEN.
+        # 7. Ordinary code, ordinary docs, or Dependabot dependency updates -> GREEN.
         if dependabot_kind in set(pol.get("dependabot_auto", ["patch", "minor"])):
             categories.add("dependabot_patch_minor")
         elif is_doc:
             categories.add("ordinary_docs")
         else:
             categories.add("ordinary_code")
-
-    # Mixing a workflow SHA/version bump with non-workflow files fails closed to RED so
-    # code or config edits cannot piggyback on a pin-bump PR.
-    if (categories & {"trusted_action_sha_pin", "workflow_version_bump"}) and any(
-        not WORKFLOW_PATH_RE.match(str(f.get("filename") or "")) for f in pr_files
-    ):
-        mark(TIER_RED, "mixes workflow pin/version bump with non-workflow files", "workflow_mixed")
 
     # Dependabot major updates when policy asks the owner to decide stay RED.
     if dependabot_kind is not None and dependabot_kind not in set(pol.get("dependabot_auto", ["patch", "minor"])):

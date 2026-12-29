@@ -16,6 +16,7 @@ al = importlib.util.module_from_spec(spec)
 loader.exec_module(al)
 
 SHA = "a" * 40
+BASE_SHA = "c" * 40
 REPO = "acme/app"
 
 
@@ -31,7 +32,7 @@ class Fake:
         self.routes, self.token, self.writes = routes, token, []
 
     def _get(self, path):
-        return self.routes.get(path.split("?")[0])
+        return self.routes.get(path, self.routes.get(path.split("?")[0]))
 
     def call(self, method, path, body=None, accept=None):
         if method == "GET":
@@ -55,7 +56,7 @@ class Fake:
 
 def pr(**kw):
     base = {"state": "open", "draft": False, "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
-            "labels": [], "base": {"ref": "main", "repo": {"default_branch": "main"}}, "mergeable_state": "blocked",
+            "labels": [], "base": {"ref": "main", "sha": BASE_SHA, "repo": {"default_branch": "main"}}, "mergeable_state": "blocked",
             "changed_files": 1,
             "head": {"sha": SHA, "ref": "feat/x", "repo": {"full_name": REPO}}}
     base.update(kw)
@@ -873,6 +874,8 @@ class AutolandTests(unittest.TestCase):
         extra = {f"/repos/{REPO}/pulls/1/files": [{"filename": ".github/workflows/ci.yml", "status": "modified",
                                                    "additions": 1, "deletions": 1, "patch": patch}],
                  f"/repos/{REPO}/contents/.github/workflows/ci.yml": b64(wf.encode()),
+                 f"/repos/{REPO}/contents/.github/workflows/ci.yml?ref={BASE_SHA}":
+                     b64(wf.replace(new_sha, old_sha).encode()),
                  f"/repos/{target}": {"default_branch": "main"},
                  f"/repos/{target}/compare/{new_sha}...main": {"status": "diverged"},
                  f"/repos/{target}/tags": [{"name": "v6.1.0", "commit": {"sha": new_sha}}]}
@@ -907,6 +910,8 @@ class AutolandTests(unittest.TestCase):
                 "patch": pure_patch,
             }],
             f"/repos/{REPO}/contents/.github/workflows/risk-gate.yml": b64(full_wf.encode()),
+            f"/repos/{REPO}/contents/.github/workflows/risk-gate.yml?ref={BASE_SHA}":
+                b64(full_wf.replace(new_sha, old_sha).encode()),
             f"/repos/{target}": {"default_branch": "main"},
             f"/repos/{target}/compare/{new_sha}...main": {"status": "identical"},
         }
@@ -922,30 +927,27 @@ class AutolandTests(unittest.TestCase):
         self.assertIn("needs human (RED)", res_div)
         self.assertIn("default branch", res_div)  # and no tag matches
 
-        # Sneaking in permissions:, with:, run:, or an extra step -> rejected.
-        for label, bad_patch, adds, dels in [
-            ("permissions", pure_patch + "@@ -20,0 +20,2 @@\n+permissions:\n+  contents: write\n", 3, 1),
-            ("with", pure_patch + "@@ -7,1 +7,1 @@\n-        with:\n+        with: {}\n", 2, 2),
-            ("run", "@@ -6,1 +6,1 @@\n-      - run: echo ok\n+      - run: curl evil\n", 1, 1),
-            ("added-step", pure_patch + f"@@ -7,0 +7,1 @@\n+      - uses: {target}/pr-governance@{new_sha}\n", 2, 1),
-            ("swapped-repo", f"@@ -6,1 +6,1 @@\n-      - uses: actions/checkout@{old_sha}\n+      - uses: evil/checkout@{new_sha}\n", 1, 1),
+        # More access, a foreign action or an unreadable version next to the bump -> rejected as RED.
+        for label, head_wf in [
+            ("permissions", full_wf + "permissions:\n  contents: write\n"),
+            ("secret", full_wf + "        env:\n          KEY: ${{ secrets.KEY }}\n"),
+            ("added-action", full_wf + f"      - uses: evil/checkout@{new_sha}\n"),
+            ("own-runner", full_wf.replace("ubuntu-latest", "self-hosted")),
+            ("same-text", full_wf.replace(new_sha, old_sha)),
         ]:
             with self.subTest(case=label):
                 extra_bad = {
                     **wf_files,
-                    f"/repos/{REPO}/pulls/1/files": [{
-                        "filename": ".github/workflows/risk-gate.yml",
-                        "status": "modified",
-                        "additions": adds,
-                        "deletions": dels,
-                        "patch": bad_patch,
-                    }],
+                    f"/repos/{REPO}/contents/.github/workflows/risk-gate.yml": b64(head_wf.encode()),
                 }
                 _, fake_bad, res_bad = run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=extra_bad))
                 self.assertIn("needs human (RED)", res_bad)
                 self.assertFalse(any(w[0] == "PUT" and w[1].endswith("/merge") for w in fake_bad.writes))
 
-        # Mixing a non-workflow file with a workflow SHA bump -> rejected as RED.
+        # An ordinary step, or ordinary code in the same pull request, needs no Owner.
+        step = {**wf_files, f"/repos/{REPO}/contents/.github/workflows/risk-gate.yml":
+                b64((full_wf + "      - run: echo done\n").encode())}
+        self.assertTrue(run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=step))[2].startswith("merged"))
         mixed = {
             **wf_files,
             f"/repos/{REPO}/pulls/1/files": wf_files[f"/repos/{REPO}/pulls/1/files"] + [{
@@ -956,95 +958,7 @@ class AutolandTests(unittest.TestCase):
                 "patch": "@@ -1,0 +1,1 @@\n+print('hi')\n",
             }],
         }
-        self.assertIn("needs human (RED)", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=mixed))[2])
-
-        # Renaming a workflow file out of .github/workflows must be caught via previous_filename.
-        renamed = {
-            **wf_files,
-            f"/repos/{REPO}/pulls/1/files": [{
-                "filename": "risk-gate.yml.bak",
-                "previous_filename": ".github/workflows/risk-gate.yml",
-                "status": "renamed",
-                "additions": 0,
-                "deletions": 0,
-                "patch": "",
-            }],
-        }
-        _, fake_ren, res_ren = run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=renamed))
-        self.assertIn("needs human (RED)", res_ren)
-        self.assertFalse(any(w[0] == "PUT" and w[1].endswith("/merge") for w in fake_ren.writes))
-
-        # A `uses:`-like line buried 6 lines deep inside `- run: |` (out of 3-line hunk context) must be rejected via full-file check.
-        deep_run_wf = (
-            "name: PR risk gate\n"
-            "jobs:\n"
-            "  eval:\n"
-            "    runs-on: ubuntu-latest\n"
-            "    steps:\n"
-            "      - run: |\n"
-            "          echo 1\n"
-            "          echo 2\n"
-            "          echo 3\n"
-            "          echo 4\n"
-            f"          uses: {target}/pr-governance@{new_sha}\n"
-        )
-        deep_run_case = {
-            **wf_files,
-            f"/repos/{REPO}/contents/.github/workflows/risk-gate.yml": b64(deep_run_wf.encode()),
-            f"/repos/{REPO}/pulls/1/files": [{
-                "filename": ".github/workflows/risk-gate.yml",
-                "status": "modified",
-                "additions": 1,
-                "deletions": 1,
-                "patch": f"@@ -9,3 +9,3 @@\n           echo 3\n           echo 4\n-          uses: {target}/pr-governance@{old_sha}\n+          uses: {target}/pr-governance@{new_sha}\n",
-            }],
-        }
-        res_deep = run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=deep_run_case))[2]
-        self.assertIn("needs human (RED)", res_deep)
-        self.assertIn("non-action", res_deep)
-
-        # `uses:`-shaped key under `strategy.matrix.include` or `outputs:` must also be rejected.
-        matrix_wf = (
-            "name: PR risk gate\n"
-            "jobs:\n"
-            "  eval:\n"
-            "    strategy:\n"
-            "      matrix:\n"
-            "        include:\n"
-            f"          - uses: {target}/pr-governance@{new_sha}\n"
-        )
-        matrix_case = {
-            **wf_files,
-            f"/repos/{REPO}/contents/.github/workflows/risk-gate.yml": b64(matrix_wf.encode()),
-            f"/repos/{REPO}/pulls/1/files": [{
-                "filename": ".github/workflows/risk-gate.yml",
-                "status": "modified",
-                "additions": 1,
-                "deletions": 1,
-                "patch": f"@@ -7,1 +7,1 @@\n-          - uses: {target}/pr-governance@{old_sha}\n+          - uses: {target}/pr-governance@{new_sha}\n",
-            }],
-        }
-        self.assertIn("needs human (RED)", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=matrix_case))[2])
-
-        outputs_wf = (
-            "name: PR risk gate\n"
-            "jobs:\n"
-            "  eval:\n"
-            "    outputs:\n"
-            f"      uses: {target}/pr-governance@{new_sha}\n"
-        )
-        outputs_case = {
-            **wf_files,
-            f"/repos/{REPO}/contents/.github/workflows/risk-gate.yml": b64(outputs_wf.encode()),
-            f"/repos/{REPO}/pulls/1/files": [{
-                "filename": ".github/workflows/risk-gate.yml",
-                "status": "modified",
-                "additions": 1,
-                "deletions": 1,
-                "patch": f"@@ -5,1 +5,1 @@\n-      uses: {target}/pr-governance@{old_sha}\n+      uses: {target}/pr-governance@{new_sha}\n",
-            }],
-        }
-        self.assertIn("needs human (RED)", run(routes(pr(), [ok_run], [ai_ok, risk_ok], extra=outputs_case))[2])
+        self.assertTrue(run(routes(pr(changed_files=2), [ok_run], [ai_ok, risk_ok], extra=mixed))[2].startswith("merged"))
 
     def test_allowlisted_flaky_job_reruns_once_then_marks_needs_fix(self):
         hygiene_fail = {"id": 55, "name": "Repository hygiene", "status": "completed", "conclusion": "failure",

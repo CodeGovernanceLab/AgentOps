@@ -113,7 +113,7 @@ recover the branch.
 | Label | Meaning | Who acts |
 | --- | --- | --- |
 | `agent:needs-fix` | failing check, merge conflict, or (in opt-in `required` review mode only) blocking finding listed in the Autoland comment | the owner agent; any agent after the lease |
-| `needs-human` | no progress, RED-tier change (money/trading controls, funds-path deny-list without supervised push proof, deploys, secrets/IAM, rule loosening, uncertain), or escalated YELLOW change | Coordinator for stalled fixes, Owner for actionable decisions |
+| `needs-human` | no progress, RED-tier change (money/trading controls, funds-path deny-list without supervised push proof, releases without rollback, new access, deleted data, rule loosening, uncertain), or escalated YELLOW change | Coordinator for stalled fixes, Owner for actionable decisions |
 | `do-not-merge/hold` | a person paused it | the person who set it |
 
 ### Fewer Owner taps
