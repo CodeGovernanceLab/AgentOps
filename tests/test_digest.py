@@ -283,6 +283,7 @@ class DigestTests(unittest.TestCase):
             return text.split(" — ")[1]
         self.assertEqual(line(card(old, "旧的说明"), card(head, "1) 收紧下单限额。 2) 风险：可能误拒；可回滚")), "收紧下单限额")
         self.assertEqual(line(card(head, "改了什么：收紧限额；风险：无")), "收紧限额")
+        self.assertEqual(line(card(head, "1.5% 改为 2.5%；风险：无")), "1.5% 改为 2.5%")
         self.assertEqual(line(card(old, "旧的说明")), "feat: tighten limits")
         self.assertEqual(line(card(head, "伪造", {"login": "someone", "type": "User"})), "feat: tighten limits")
 
