@@ -529,6 +529,7 @@ export async function handleBatchCallback({ cb, env, fetchImpl, nowSec, secret, 
     const claim = await store.call("batch_claim", { id, ver, nowSec });
     if (!claim.ok) return refuse(claim);
     const lines = [];
+    const retry = [];
     let approved = 0;
     for (const item of claim.items) {
       const ref = `${item.repo.split("/").pop()} #${item.pr}`;
@@ -538,9 +539,13 @@ export async function handleBatchCallback({ cb, env, fetchImpl, nowSec, secret, 
       if (!pat) { skip("no_pat"); continue; }
       // Re-read the PR and validate immediately before this item's own write.
       const v = await validateReadyPr(fetchImpl, pat, item, locale, env);
-      if (!v.ok) { skip(v.status || v.reason); continue; }
+      if (!v.ok) {
+        skip(v.status || v.reason);
+        if (v.reason === "api_error") retry.push(item);
+        continue;
+      }
       const res = await addOwnerApprovedLabel(fetchImpl, pat, item.repo, item.pr);
-      if (!res.ok) { skip("write_failed"); continue; }
+      if (!res.ok) { skip("write_failed"); retry.push(item); continue; }
       approved += 1;
       lines.push(t.approved(ref, shortSha(item.head)));
       const change = { key: item.key, head: item.head, action: "labeled", label: OWNER_LABEL,
@@ -552,6 +557,10 @@ export async function handleBatchCallback({ cb, env, fetchImpl, nowSec, secret, 
     lines.push(t.resultStatus(approved));
     const base = renderBatchText(claim.batch, locale, [t.resultHeader(approved, claim.items.length), "", ...lines]);
     await edit(base, { inline_keyboard: [] }).catch(() => console.warn("Batch result edit failed"));
+    // GitHub was not reachable for these: nobody else sends their card again.
+    if (retry.length) {
+      await dailyBatch(env, store, retry, locale, nowSec, fetchImpl).catch(() => console.warn("Batch retry card not sent"));
+    }
     await answer(approved ? t.toastDone : t.allSkipped, !approved);
   }
   return ok();

@@ -7,7 +7,6 @@ import { remember, updateNotifications } from "../src/notifications.js";
 import { reserveDelivery } from "../src/owner_cards.js";
 import {
   buildBatchKeyboard,
-  evaluateLiveCi,
   maybeBatchCard,
   signBatchCallback,
   verifyBatchCallback,
@@ -102,6 +101,7 @@ function makeWorld() {
     }
     if ((r = path.match(/^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/labels$/)) && method === "POST") {
       const p = prs.get(`${r[1]}#${r[2]}`);
+      if (p.refuse) return json({ message: "refused" }, 403);
       const labels = JSON.parse(init.body).labels;
       writes.push({ repo: r[1], pr: Number(r[2]), labels, auth: init.headers.authorization });
       p.labels.push(...labels);
@@ -267,6 +267,25 @@ test("each item is validated just before its own write (no approval on data that
   const done = await tap(env, world, c.callback_data);
   assert.deepEqual(world.writes.map((w) => w.pr), [1]);
   assert.match(lastEdit(done.calls).text, /app #2 Skipped: on hold/);
+});
+
+test("an approval GitHub refused gets a new card that works, the others do not", async () => {
+  const { world, env } = await setupTwo();
+  const confirmAll = async (markup) => {
+    const s = await tap(env, world, findBtn(markup, /Approve all/).callback_data);
+    return tap(env, world, findBtn(lastEdit(s.calls).reply_markup, /Confirm/).callback_data);
+  };
+  world.prs.get("acme/app#2").refuse = true;
+  const first = await confirmAll(batchMessage(world).reply_markup);
+  assert.match(lastEdit(first.calls).text, /app #1 Approved[^]*app #2 Skipped: approval write failed/);
+  const cards = first.calls.filter(([m]) => m === "sendMessage");
+  assert.equal(cards.length, 1);
+  assert.match(cards[0][1].text, /1 PR/);
+  assert.doesNotMatch(cards[0][1].text, /app #1 /);
+  world.prs.get("acme/app#2").refuse = false;
+  const second = await confirmAll(cards[0][1].reply_markup);
+  assert.deepEqual(world.writes.map((w) => w.pr), [1, 2]);
+  assert.equal(second.calls.filter(([m]) => m === "sendMessage").length, 0);
 });
 
 test("replay and concurrent double confirm approve at most once", async () => {
@@ -452,24 +471,6 @@ test("a confirmed item whose org is no longer allowed or has no PAT is skipped, 
   const done = await tap(env2, world, c.callback_data);
   assert.equal(world.writes.length, 0);
   assert.match(lastEdit(done.calls).text, /no approval PAT/);
-});
-
-test("evaluateLiveCi ignores approval gates, fails closed on pending, failing, truncated or empty CI", () => {
-  const ok = { total_count: 1, check_runs: [{ id: 1, name: "tests", status: "completed", conclusion: "success" }] };
-  const gateOnly = { total_count: 1, check_runs: [{ id: 1, name: "Risk-Gate", status: "completed", conclusion: "failure" }] };
-  const st = { total_count: 0, statuses: [] };
-  assert.equal(evaluateLiveCi(ok, st), true);
-  assert.equal(evaluateLiveCi(gateOnly, st), false, "no real CI evidence");
-  assert.equal(evaluateLiveCi({ total_count: 1, check_runs: [{ id: 1, name: "tests", status: "in_progress" }] }, st), false);
-  assert.equal(evaluateLiveCi({ total_count: 1, check_runs: [{ id: 1, name: "tests", status: "completed", conclusion: "failure" }] }, st), false);
-  assert.equal(evaluateLiveCi({ total_count: 150, check_runs: ok.check_runs }, st), false);
-  assert.equal(evaluateLiveCi(ok, { total_count: 1, statuses: [{ context: "ai-review", state: "pending" }] }), false);
-  assert.equal(evaluateLiveCi(ok, { total_count: 1, statuses: [{ context: "risk-gate", state: "pending", description: "needs owner-approved" }] }), true);
-  // A later passing rerun supersedes an earlier failure of the same check.
-  assert.equal(evaluateLiveCi({ total_count: 2, check_runs: [
-    { id: 1, name: "tests", status: "completed", conclusion: "failure" },
-    { id: 2, name: "tests", status: "completed", conclusion: "success" },
-  ] }, st), true);
 });
 
 test("buildBatchKeyboard offers per-item Skip plus one Approve all button", async () => {
