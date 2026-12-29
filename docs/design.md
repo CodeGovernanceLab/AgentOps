@@ -281,18 +281,33 @@ Hardened funds-path supervision proof (`verify_supervised_push_proof` and
   Builder/Autofix-bot-authored `<!-- agentops-claim {"agent":"actions-autofix@github",...} -->`
   comment.
 
-Fewer Owner approvals (`gates/owner_scope.py`): three Autoland settings move routine
-changes out of `RED`. All are off by default, are read from the default branch, and are
-ignored in funds-path repositories. Turning one on is a loosening and needs the Owner.
-- `auto_pins: true`: a workflow change that only moves trusted actions to verified
-  commits is `YELLOW`, also in a deploy workflow or on an `owner_approval_paths` entry.
-  `red_paths` and `owner_paths` still win. Where `risk-gate` needs the Owner for
-  workflows, the repository also needs a PrGovernance release that accepts such pins.
-- `auto_code_paths: ["src"]`: path-based login/auth/token source matches below these paths are `YELLOW`; keys, `.env`, manifests, deploy/infra paths (`DEPLOY_PATH_RE`), and diff-based IAM/secret/OIDC constructs (`SECRETS_IAM_DIFF_RE`) stay `RED`. Never list paths deploying without rollback.
-- `auto_workflows: true`: edited unprivileged read-only workflows are `YELLOW` when gaining no secret, write permission, environment, trigger (`push`/`schedule`/`workflow_dispatch`/`release`/`merge_group`), runner, or action, and losing no guard. Workflows with existing privileges/secrets, deploy workflows, `red_paths`, `owner_paths`, and `owner_approval_paths` stay `RED` (trusted SHA pins use `auto_pins`).
+Changes are judged by their effect (`gates/owner_scope.py`), with the same rules in every
+repository, new ones included. The Owner decides what moves real money, gives new access,
+deletes data, loosens a rule, or goes live without a way back. What does none of that merges
+once its checks pass; what the rules cannot tell stays `RED`. Routine without any setting:
+- a workflow whose only differences are verified commits of trusted actions (the repository
+  owner's own actions included), time limits, retention, descriptions or comments, also in a
+  deploy workflow. A start time is routine outside funds-path repositories;
+- an edited unprivileged workflow that gains no secret, write permission, environment, trigger,
+  runner or action, loses no guard, and still runs every check it ran before;
+- a change of the central settings that only registers timers or watches. Timers of a deploy
+  workflow or a funds-path repository, and removing a watch, need the Owner;
+- a picture, document or test source whose name or text contains a word like `secret`, and
+  source code in a login folder whose changed lines decide nothing about access.
 
-Outside funds-path repositories, a picture, document or test source file is not a
-credential because its name or text contains a word like `secret`.
+`auto_pins`, `auto_workflows` (both on by default), `red_paths`, `owner_paths`, and a file named by
+itself in `owner_approval_paths` make one repository stricter. A whole folder of workflows or
+governance files in `owner_approval_paths` does not: it says what kind of file it is, and the rules
+for that kind decide. Two settings state facts, and adding them needs the Owner:
+- `auto_code_paths: ["src"]`: source that may contain login or approval-screen code and moves no
+  money. Path-based matches there are `YELLOW`; keys, `.env`, manifests, deploy/infra paths
+  (`DEPLOY_PATH_RE`) and IAM/secret/OIDC constructs (`SECRETS_IAM_DIFF_RE`) stay `RED`. Ignored in
+  funds-path repositories. Never list paths deploying without rollback.
+- `deploy_paths: ["cloudflare"]`: what `merge_deploys` publishes. Changes elsewhere do not go live
+  and are judged like any other. Without it every merge counts as a deploy.
+
+When GitHub leaves a large diff out of its file list, Autoland compares the two versions itself
+(`gates/full_patch.py`); what it cannot compare stays uncertain.
 
 A change that drops tables or columns, or empties a table, is always `RED`.
 
@@ -309,7 +324,8 @@ secret/private-repo redaction rules.
 Note on strict repositories: if a repository's `risk-gate` policy strictly
 demands `owner-approved` (without `or agent-approved`) on a `YELLOW` path,
 Autoland still respects `risk-gate` and escalates with the `[YELLOW]` tier shown
-on the card.
+on the card. PrGovernance accepts the Coordinator's `agent-approved` for workflows and
+governance files from the release that judges them by effect; before that they still escalate.
 
 | Agents handle | Owner handles |
 | --- | --- |
@@ -317,7 +333,7 @@ on the card.
 | infrastructure flakes (rerun) | all RED PRs (money/trading, deploys, secrets/IAM, rule loosening, uncertain) |
 | conflicts, branch behind base | any PR whose `risk-gate` asks for `owner-approved` |
 | ordinary code, docs, patch/minor dependency updates (GREEN) | Coordinator repository changes, `merge_deploys`, `owner_paths` |
-| rule-tightening/docs governance updates and trusted action SHA/version bumps (YELLOW) | monthly multi-model audit flags for missed RED merges |
+| rule-tightening/docs governance updates, routine workflow and timer changes, trusted action SHA/version bumps (YELLOW) | monthly multi-model audit flags for missed RED merges |
 
 ## Trust boundaries
 

@@ -180,13 +180,13 @@ def _may_refresh(pr, labels, st, blockers, comments):
 def _funds_path_beyond_entry_files(coord, gh, repo, n, pr, pol):
     """Funds-path check for a refresh, without the file names that every service has.
 
-    `main.py` counts as funds-path everywhere. In a repository that opted in to `auto_pins`
-    and is not a funds-path repository, that alone does not stop an update. The classifier
+    `main.py` counts as funds-path everywhere. In a repository that is not a funds-path
+    repository and has not turned `auto_pins` off, that alone does not stop an update. The classifier
     still counts it, so a pull request updated by Autoland then asks the Owner on Telegram.
     """
     if not coord._pr_touches_funds_path(gh, repo, n, pol, expected_count=pr.get("changed_files")):
         return False
-    if pol.get("auto_pins") is not True or is_funds_path_repo(repo, pol):
+    if pol.get("auto_pins", True) is not True or is_funds_path_repo(repo, pol):
         return True
     files = gh.pages(f"/repos/{repo}/pulls/{n}/files") or []
     if len(files) != pr.get("changed_files"):

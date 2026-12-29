@@ -46,7 +46,7 @@ class TierGuards(unittest.TestCase):
             make_file("src/config.py", "-risk_tier = level"),
             make_file("risk/check.py", "+check()"),
             make_file("src/auth.py", "+check()"),
-            make_file("src/env.py", "+scope = secrets"),
+            make_file("src/env.py", "+scope = secrets.API_KEY"),
             make_file("tests/unit.py", "+@unittest.skip"),
             make_file("src/app.py", "+# nosec"),
             make_file("infra/app.py", "+value"),
@@ -203,13 +203,13 @@ class TierGuards(unittest.TestCase):
             ("secrets_iam", "src/auth.py"),
         ):
             with self.subTest(path=path):
-                self.check([make_file(path, "+value")], "RED", category)
+                self.check([make_file(path, "+check(value)")], "RED", category)
                 self.check([make_file("src/app.py", "+value", "renamed", path)], "RED", category)
                 self.green([make_file("src/app.py", "+value", "renamed", "src/old.py")])
 
     def test_sensitive_diff_in_both_directions_but_not_documentation(self):
         for line, category in (("risk_tier = level", "money_trading"),
-                               ("scope = secrets", "secrets_iam")):
+                               ("scope = secrets.API_KEY", "secrets_iam")):
             for sign in ("+", "-"):
                 with self.subTest(line=line, sign=sign):
                     patch = sign + line
@@ -236,9 +236,9 @@ class TierGuards(unittest.TestCase):
                 path = "old.yml" if previous else WORKFLOW
                 self.check([make_file(path, "-name: checks", status, previous)], "RED", "rule_loosening")
 
-    def test_deploy_in_either_workflow_revision_overrides_pin_exception(self):
-        pin, head = pin_update()
-        self.check([pin], "YELLOW", "trusted_action_sha_pin", head_contents=head)
+    def test_deploy_in_either_workflow_revision_overrides_version_bump(self):
+        pin, head = pin_update(version=True)
+        self.check([pin], "YELLOW", "workflow_version_bump", head_contents=head)
         deploy = {WORKFLOW: head[WORKFLOW] + "    environment: production\n"}
         self.check([pin], "RED", "production_deploy", head_contents=deploy)
         self.check([pin], "RED", "production_deploy", head_contents=head, base_contents=deploy)

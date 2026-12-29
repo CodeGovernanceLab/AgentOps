@@ -108,13 +108,19 @@ class PolicyChangeTests(unittest.TestCase):
         for key in protected + exemptions:
             one = {key: ["a"]}
             both = {key: ["a", "b"]}
-            if key in protected:
+            if key == "owner_approval_paths":
+                # A first list can narrow what the gate sends to the Owner, even an empty one.
+                for first in ([], ["a"]):
+                    self.check_pair({}, {key: first}, "uncertain", "uncertain")
+                self.check_order(one, both)
+            elif key in protected:
                 self.check_order({}, one)
                 self.check_order(one, both)
             else:
                 self.check_order(one, {})
                 self.check_order(both, one)
-            self.check_default(key, [])
+            if key != "owner_approval_paths":
+                self.check_default(key, [])
             self.check_change(both, {key: ["b", "a", "a"]}, "noop")
             self.check_pair(one, {key: ["b"]}, "loosen", "loosen")
             self.check_invalid(one, {key: "a"})

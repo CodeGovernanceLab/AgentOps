@@ -286,13 +286,13 @@ class NotificationTierClassifierTests(unittest.TestCase):
 
     def test_red_production_deploys_and_secrets_iam(self):
         deploy_wf = "name: Deploy\non: [push]\njobs:\n  d:\n    environment: production\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@" + "2" * 40 + "\n"
-        sha_patch = f"@@ -6,1 +6,1 @@\n-      - uses: actions/checkout@{'1'*40}\n+      - uses: actions/checkout@{'2'*40}\n"
+        step_patch = "@@ -6,1 +6,1 @@\n-      - run: echo old\n+      - run: echo new\n"
         cases = [
             ("wrangler", make_file("wrangler.toml", "@@ -1,1 +1,1 @@\n-a = 1\n+a = 2\n"), {}, {}),
             ("dockerfile", make_file("Dockerfile", "@@ -1,1 +1,1 @@\n-FROM alpine:3.19\n+FROM alpine:3.20\n"), {}, {}),
-            ("deploy-wf-name", make_file(".github/workflows/deploy-prod.yml", sha_patch), {}, {".github/workflows/deploy-prod.yml": deploy_wf}),
-            ("deploy-wf-env", make_file(".github/workflows/ci.yml", sha_patch), {}, {".github/workflows/ci.yml": deploy_wf}),
-            ("secrets-path", make_file("src/auth/oauth.py", "@@ -1,0 +1,1 @@\n+x = 1\n"), {}, {}),
+            ("deploy-wf-name", make_file(".github/workflows/deploy-prod.yml", step_patch), {}, {".github/workflows/deploy-prod.yml": deploy_wf}),
+            ("deploy-wf-env", make_file(".github/workflows/ci.yml", step_patch), {}, {".github/workflows/ci.yml": deploy_wf}),
+            ("secrets-path", make_file("src/auth/oauth.py", "@@ -1,0 +1,1 @@\n+return True\n"), {}, {}),
             ("iam-diff", make_file("src/app.py", "@@ -1,0 +1,1 @@\n+sa = 'x@p.iam.gserviceaccount.com'\n"), {}, {}),
             ("env-secret", make_file(".env.production", "@@ -1,0 +1,1 @@\n+FOO=bar\n"), {}, {}),
             ("pem-key", make_file("certs/app.pem", "@@ -1,0 +1,1 @@\n+abc\n"), {}, {}),
