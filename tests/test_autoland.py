@@ -56,7 +56,7 @@ class Fake:
 
 def pr(**kw):
     base = {"state": "open", "draft": False, "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
-            "labels": [], "base": {"ref": "main", "sha": BASE_SHA, "repo": {"default_branch": "main"}}, "mergeable_state": "blocked",
+            "created_at": "2026-01-01T00:00:00Z", "labels": [], "base": {"ref": "main", "sha": BASE_SHA, "repo": {"default_branch": "main"}}, "mergeable_state": "blocked",
             "changed_files": 1,
             "head": {"sha": SHA, "ref": "feat/x", "repo": {"full_name": REPO}}}
     base.update(kw)

@@ -14,6 +14,7 @@ import { ownerTransition, invalidateOwnerCards } from "./owner_store.js";
 import { permitTransition } from "./permit_store.js";
 import { handleDeployment } from "./deploy_store.js";
 import { stepSignal } from "./signal_step.js";
+import { switchTransition } from "./merge_switch_store.js";
 
 export const MAX_BATCH_ITEMS = 8;
 const POOL_PREFIX = "pool:";
@@ -42,6 +43,7 @@ export class BatchStoreCore {
         await this.storage.put(key, state);
         return result;
       });
+      case "merge_switch": return this.run(() => switchTransition(this.storage, a));
       case "ops": return this.run(() => queueToggle(this.storage, a.receipt, Date.now()));
       case "daily_skips": return this.run(async () => {
         const skipped = [];

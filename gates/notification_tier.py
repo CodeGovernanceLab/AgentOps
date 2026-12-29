@@ -719,7 +719,7 @@ _UPPER_BOUND_NUM_DEFAULTS = {
     "max_fix_rounds": 5,
 }
 _LOWER_BOUND_NUM_DEFAULTS = {
-    "ai_review_wait_minutes": 30,
+    "ai_review_wait_minutes": 30, "dependabot_min_age_days": 3,
     "ai_review_followup_wait_minutes": 5,
 }
 
