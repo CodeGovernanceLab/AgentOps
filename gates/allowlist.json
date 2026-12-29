@@ -3,15 +3,17 @@
   "canonical_gate": {
     "repo": "CodeGovernanceLab/PrGovernance",
     "path": "local/merge_gate.py",
-    "ref": "f138a5808082018e3da4255b46c4bbf528f33ed5",
-    "sha256": "653e3d5008c58b227f61d12227eecb7a66b67d7c4b4e8afee664123fd3e51481"
+    "ref": "12fe5e8d31f54e328e20884f5a9cee677294dc4f",
+    "sha256": "055b47acd330344f3579a376724efff1135804f78c0f130640e0349b944ad07a"
   },
   "provenance": {
     "d9e0b9ff557d10d4c875f0bac734ce3d4246aadf96fc94f64b7fdd8a37a2e0cb": "PrGovernance local/merge_gate.py at a956acd1 (previous canonical_gate)",
-    "653e3d5008c58b227f61d12227eecb7a66b67d7c4b4e8afee664123fd3e51481": "PrGovernance local/merge_gate.py at f138a580 (PR #145, adds ai_review: advisory)"
+    "653e3d5008c58b227f61d12227eecb7a66b67d7c4b4e8afee664123fd3e51481": "PrGovernance local/merge_gate.py at f138a580 (PR #145, adds ai_review: advisory; previous canonical_gate)",
+    "055b47acd330344f3579a376724efff1135804f78c0f130640e0349b944ad07a": "PrGovernance local/merge_gate.py at 12fe5e8d (PR #153, a moved base matters only when related)"
   },
   "merge_gate_sha256": [
     "d9e0b9ff557d10d4c875f0bac734ce3d4246aadf96fc94f64b7fdd8a37a2e0cb",
-    "653e3d5008c58b227f61d12227eecb7a66b67d7c4b4e8afee664123fd3e51481"
+    "653e3d5008c58b227f61d12227eecb7a66b67d7c4b4e8afee664123fd3e51481",
+    "055b47acd330344f3579a376724efff1135804f78c0f130640e0349b944ad07a"
   ]
 }
