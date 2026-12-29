@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { dailyBatch, renderBatchText, buildBatchKeyboard, signBatchCallback } from "../src/batch.js";
+import { dailyBatch, evaluateLiveCi, renderBatchText, buildBatchKeyboard, signBatchCallback } from "../src/batch.js";
 import { batchStoreClient } from "../src/batch_store.js";
 import { reserveDelivery } from "../src/owner_cards.js";
 import { handleTelegramWebhook, signCallback } from "../src/telegram.js";
@@ -177,4 +177,22 @@ test("batch edit failure leaves later approvals intact and skipped or failed sin
   assert.deepEqual(edits.map(m => m.message_id), [51, 52, 10]);
   assert.equal(edits[1].text, "🔴 RED · app #2\nReview 2\n\n✅ 已在批量中批准，等待检查");
   assert.match(edits[2].text, /已批准 2\/4 项/);
+});
+
+test("evaluateLiveCi ignores approval gates, fails closed on pending, failing, truncated or empty CI", () => {
+  const ok = { total_count: 1, check_runs: [{ id: 1, name: "tests", status: "completed", conclusion: "success" }] };
+  const gateOnly = { total_count: 1, check_runs: [{ id: 1, name: "Risk-Gate", status: "completed", conclusion: "failure" }] };
+  const st = { total_count: 0, statuses: [] };
+  assert.equal(evaluateLiveCi(ok, st), true);
+  assert.equal(evaluateLiveCi(gateOnly, st), false, "no real CI evidence");
+  assert.equal(evaluateLiveCi({ total_count: 1, check_runs: [{ id: 1, name: "tests", status: "in_progress" }] }, st), false);
+  assert.equal(evaluateLiveCi({ total_count: 1, check_runs: [{ id: 1, name: "tests", status: "completed", conclusion: "failure" }] }, st), false);
+  assert.equal(evaluateLiveCi({ total_count: 150, check_runs: ok.check_runs }, st), false);
+  assert.equal(evaluateLiveCi(ok, { total_count: 1, statuses: [{ context: "ai-review", state: "pending" }] }), false);
+  assert.equal(evaluateLiveCi(ok, { total_count: 1, statuses: [{ context: "risk-gate", state: "pending", description: "needs owner-approved" }] }), true);
+  // A later passing rerun supersedes an earlier failure of the same check.
+  assert.equal(evaluateLiveCi({ total_count: 2, check_runs: [
+    { id: 1, name: "tests", status: "completed", conclusion: "failure" },
+    { id: 2, name: "tests", status: "completed", conclusion: "success" },
+  ] }, st), true);
 });
