@@ -28,6 +28,8 @@ const CONFIRM_TTL_SEC = 5 * 60;
 const CALLBACK_MAX_BYTES = 64;
 const HOLD_LABEL = "do-not-merge/hold";
 const OWNER_LABEL = "owner-approved";
+// A tap that ended with one of these is settled. Everything else gets a new card.
+const FINAL_REASONS = new Set(["org_not_allowed", "no_pat", "closed", "head_changed", "hold", "already_approved", "resolved", "deploy"]);
 const PASSING_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
 const APPROVAL_GATE_NAMES = new Set([
   "risk-gate",
@@ -486,6 +488,24 @@ async function showBatchConfirmation(batch, locale, secret, nowSec, edit) {
   return true;
 }
 
+// One item of a confirmed batch: re-read the PR, validate it and only then write. The batch store runs this
+// for each item as its own request, because one request allows too few outside calls for a full batch.
+export async function approveBatchItem(env, item, { locale, nowSec, sourceId, fetchImpl }) {
+  const owners = String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((o) => o.toLowerCase());
+  if (!owners.includes(orgOf(item.repo))) return { reason: "org_not_allowed" };
+  const pat = resolveOwnerPat(env, item.repo);
+  if (!pat) return { reason: "no_pat" };
+  const v = await validateReadyPr(fetchImpl, pat, item, locale, env);
+  if (!v.ok) return { reason: v.reason, status: v.status };
+  const res = await addOwnerApprovedLabel(fetchImpl, pat, item.repo, item.pr);
+  if (!res.ok) return { reason: "write_failed" };
+  const change = { key: item.key, head: item.head, action: "labeled", label: OWNER_LABEL,
+    batchApproved: true, status: COPY[locale].batchApproved };
+  await updatePrCards(env, change, locale, fetchImpl, nowSec, sourceId)
+    .catch(() => console.warn("Batch approval card sync failed"));
+  return { approved: true };
+}
+
 // ---- callbacks ----
 export async function handleBatchCallback({ cb, env, fetchImpl, nowSec, secret, locale, owners, answer, edit }) {
   const t = COPY[locale];
@@ -543,27 +563,19 @@ export async function handleBatchCallback({ cb, env, fetchImpl, nowSec, secret, 
     const lines = [];
     const retry = [];
     let approved = 0;
-    for (const item of claim.items) {
+    const results = await Promise.all(claim.items.map((item) => store.call("approve_item", {
+      id, key: item.key, locale, nowSec, sourceId: cb.message.message_id,
+    }).catch(() => ({ reason: "api_error" }))));
+    for (const [i, item] of claim.items.entries()) {
+      const res = results[i];
       const ref = `${item.repo.split("/").pop()} #${item.pr}`;
-      const skip = (reason) => lines.push(t.skipped(ref, t.reasons[reason] || reason));
-      if (!owners.includes(orgOf(item.repo))) { skip("org_not_allowed"); continue; }
-      const pat = resolveOwnerPat(env, item.repo);
-      if (!pat) { skip("no_pat"); continue; }
-      // Re-read the PR and validate immediately before this item's own write.
-      const v = await validateReadyPr(fetchImpl, pat, item, locale, env);
-      if (!v.ok) {
-        skip(v.status || v.reason);
-        if (["api_error", "ci_not_green"].includes(v.reason)) retry.push(item);
+      if (res.approved) {
+        approved += 1;
+        lines.push(t.approved(ref, shortSha(item.head)));
         continue;
       }
-      const res = await addOwnerApprovedLabel(fetchImpl, pat, item.repo, item.pr);
-      if (!res.ok) { skip("write_failed"); retry.push(item); continue; }
-      approved += 1;
-      lines.push(t.approved(ref, shortSha(item.head)));
-      const change = { key: item.key, head: item.head, action: "labeled", label: OWNER_LABEL,
-        batchApproved: true, status: t.batchApproved };
-      await updatePrCards(env, change, locale, fetchImpl, nowSec, cb.message.message_id)
-        .catch(() => console.warn("Batch approval card sync failed"));
+      lines.push(t.skipped(ref, res.status || t.reasons[res.reason] || t.reasons.api_error));
+      if (!FINAL_REASONS.has(res.reason)) retry.push(item);
     }
     await store.call("pool_remove", { keys: claim.items.map(i => i.key), heads: claim.items.map(i => i.head) });
     lines.push(t.resultStatus(approved));

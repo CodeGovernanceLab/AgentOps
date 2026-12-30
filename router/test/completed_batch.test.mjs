@@ -149,11 +149,12 @@ test("batch edit failure leaves later approvals intact and skipped or failed sin
     await store.call("remember", { key, card: { ...card, message_id: 60 + pr, head: head.slice(0, 39) + "a" } });
   }
   const writes = [];
+  const network = globalThis.fetch;
   const request = async (url, init) => {
     const { hostname, pathname } = new URL(url);
     if (hostname === "api.telegram.org") {
-      const res = await fetch(url, init);
-      if (w.telegram.at(-1).message_id === 51) return new Response(null, { status: 400 });
+      const res = await network(url, init);
+      if (JSON.parse(init.body).message_id === 51) return new Response(null, { status: 400 });
       return res;
     }
     const pr = Number(pathname.match(/(?:pulls|issues)\/(\d+)/)?.[1]);
@@ -166,6 +167,7 @@ test("batch edit failure leaves later approvals intact and skipped or failed sin
     if (pathname.endsWith("/status")) return Response.json({ statuses: [{ context: "test", state: "success" }] });
     return Response.json({ state: "open", head: { sha: pr === 3 ? "f".repeat(40) : items[pr - 1].head } });
   };
+  t.mock.method(globalThis, "fetch", request);
   const data = await signBatchCallback(secret, "A", id, 1, nowSec + 60);
   const message = { message_id: 10, chat: { id: 1 } };
   await handleTelegramWebhook(new Request("https://router.example/telegram", {

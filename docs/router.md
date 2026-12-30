@@ -172,7 +172,9 @@ in Telegram without opening GitHub:
    - `Approve all N` is two-step like single approvals (confirm valid 5 minutes, batch valid 72
      hours, same Owner user and chat checks). Confirming claims the batch atomically (`used`
      flag): a replay or a concurrent double confirm gets "already used" and writes nothing.
-   - On confirm, for EACH item in order: re-read the PR, require it open, head sha unchanged, no
+   - On confirm, the store handles EACH item as its own request, side by side, because one Worker
+     request allows too few outside calls for a full batch. An item whose request breaks off gets
+     a new card. For each item: re-read the PR, require it open, head sha unchanged, no
      hold, not already approved and CI still green (non-gate checks and statuses only; truncated
      or empty check data fails closed), then add `owner-approved` with the per-org Owner PAT
      through the same helper as the single card. Items that fail any check are skipped and listed
