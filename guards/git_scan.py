@@ -128,17 +128,46 @@ def _ref_exists(repo_dir: Path, ref: str) -> bool:
     )
 
 
-def _upstream_range(repo_dir: Path) -> list[str]:
-    """Return the range a plain `git push` publishes."""
-    upstream = subprocess.run(
-        ["git", "-C", str(repo_dir), "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=5,
+def _git_line(repo_dir: Path, *args: str) -> str:
+    """Return the output of a short Git query, or an empty string when it fails."""
+    result = subprocess.run(
+        ["git", "-C", str(repo_dir), *args], capture_output=True, text=True, check=False, timeout=5
     )
-    name = upstream.stdout.strip()
-    return [f"{name}..HEAD"] if upstream.returncode == 0 and name else ["HEAD", "--not", "--remotes"]
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def _default_remote(repo_dir: Path) -> str:
+    """Return the remote that `git push` uses when the command names none."""
+    branch = _git_line(repo_dir, "symbolic-ref", "--short", "-q", "HEAD")
+    keys = [f"branch.{branch}.pushRemote", "remote.pushDefault", f"branch.{branch}.remote"]
+    return next((name for key in keys if (name := _git_line(repo_dir, "config", "--get", key))), "origin")
+
+
+def _already_published(repo_dir: Path, remote: str) -> list[str]:
+    """Exclude the history known to exist at the destination, and nothing else.
+
+    What another remote holds, such as a private one, is not published yet. For
+    a destination without remote-tracking branches the whole history is scanned.
+    """
+    names = _git_line(repo_dir, "remote").splitlines()
+    if remote not in names:
+        def plain(url: str) -> str:
+            return url.rstrip("/").removesuffix(".git")
+
+        names = [
+            name for name in names
+            if plain(remote) in map(plain, _git_line(repo_dir, "remote", "get-url", "--push", "--all", name).splitlines())
+        ]
+        remote = names[0] if names else ""
+    return ["--not", f"--remotes={remote}"] if remote else []
+
+
+def _plain_push_range(repo_dir: Path, remote: str) -> list[str]:
+    """Return the range a `git push` without a refspec publishes."""
+    target = _git_line(repo_dir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{push}")
+    if target and target.startswith(f"{remote}/"):
+        return [f"{target}..HEAD"]
+    return ["HEAD", *_already_published(repo_dir, remote)]
 
 
 def _refspec_range(repo_dir: Path, remote: str, spec: str) -> list[str] | None:
@@ -150,7 +179,7 @@ def _refspec_range(repo_dir: Path, remote: str, spec: str) -> list[str] | None:
     remote_ref = f"refs/remotes/{remote}/{dst_short}"
     if remote and _ref_exists(repo_dir, remote_ref):
         return [f"{remote_ref}..{src}"]
-    return [src, "--not", "--remotes"]
+    return [src, *_already_published(repo_dir, remote)]
 
 
 def scan_outgoing_commits(repo_dir: Path, push_args: list[str] | None = None) -> set[str]:
@@ -158,31 +187,35 @@ def scan_outgoing_commits(repo_dir: Path, push_args: list[str] | None = None) ->
     positional, flags = _split_push_args(push_args or [])
     if flags & {"-d", "--delete"}:
         return set()
+    remote = positional[0] if positional else _default_remote(repo_dir)
+    published = _already_published(repo_dir, remote)
     if flags & {"--all", "--mirror"}:
-        ranges = [["--branches", "--not", "--remotes"]]
+        ranges = [["--branches", *published]]
         with_tags = bool(flags & {"--mirror", "--tags"})
     else:
-        specs = [_refspec_range(repo_dir, positional[0], spec) for spec in positional[1:]]
-        ranges = [spec for spec in specs if spec] if specs else [_upstream_range(repo_dir)]
+        specs = [_refspec_range(repo_dir, remote, spec) for spec in positional[1:]]
+        ranges = [spec for spec in specs if spec] if specs else [_plain_push_range(repo_dir, remote)]
         with_tags = "--tags" in flags
     if with_tags:
-        ranges.append(["--tags", "--not", "--remotes"])
+        ranges.append(["--tags", *published])
     return {hit for rev_args in ranges for hit in _scan_rev_range(repo_dir, rev_args)}
 
 
-def scan_pushed_refs(repo_dir: Path, lines: list[str]) -> set[str]:
+def scan_pushed_refs(repo_dir: Path, lines: list[str], remote: str) -> set[str]:
     """Scan the commits a pre-push hook announces on its input, whatever program pushes.
 
     Unlike the scan of a command line, this one knows the exact commits. A Git
     error raises, so that the hook blocks instead of passing unseen commits.
     """
     hits: set[str] = set()
+    published = _already_published(repo_dir, remote)
     for line in lines:
         parts = line.split()
         if len(parts) != 4 or not parts[1].strip("0"):
             continue  # a deletion publishes no commits
-        old = parts[3] if parts[3].strip("0") and _ref_exists(repo_dir, parts[3] + "^{commit}") else ""
-        rev_args = [parts[1], "--not", "--remotes", *([old] if old else [])]
+        rev_args = [parts[1], *published]
+        if parts[3].strip("0") and _ref_exists(repo_dir, parts[3] + "^{commit}"):
+            rev_args.append(f"^{parts[3]}" if not published else parts[3])
         for extra in (["--format=%B"], ["-p", "--cc", "-U0", "--no-color", "--format="]):
             log = subprocess.run(
                 ["git", "-C", str(repo_dir), "log", *extra, *rev_args],
