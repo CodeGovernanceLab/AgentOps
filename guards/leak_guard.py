@@ -199,7 +199,7 @@ def git_hook(name: str, args: list[str]) -> int:
             text = Path(args[0]).read_text(encoding="utf-8", errors="replace")
             found = scan_text(text.split(SCISSORS, 1)[0])
         else:
-            found = scan_pushed_refs(repo_dir, sys.stdin.read().splitlines(), args[0])
+            found = scan_pushed_refs(repo_dir, sys.stdin.read().splitlines(), args[0] if args else "")
     except (OSError, IndexError, subprocess.SubprocessError):
         print(f"leak-guard: {name} scan failed; blocked", file=sys.stderr)
         return 1
