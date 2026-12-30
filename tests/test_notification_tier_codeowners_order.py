@@ -1,7 +1,43 @@
 """Regression tests for last-match-wins CODEOWNERS changes."""
 import unittest
 
-from gates.notification_tier import analyze_codeowners_change
+from gates.codeowners_change import analyze_codeowners_change, without_stale_rules
+from gates.full_patch import rule_file_contents
+
+
+class StaleRuleTests(unittest.TestCase):
+    BASE = "# note\n* @team\n/src/old.py @owner\n/src/kept.py @owner\n/lib/ @owner\n/doc/*.md @owner\n"
+
+    @staticmethod
+    def tree(*paths, truncated=False):
+        return {"truncated": truncated, "tree": [{"path": p} for p in ("src", "src/kept.py", "lib", "lib/a.py", *paths)]}
+
+    def verdict(self, dropped, *trees):
+        head = self.BASE.replace(dropped + " @owner\n", "")
+        self.assertNotEqual(head, self.BASE)
+        name = ".github/CODEOWNERS"
+        texts = {"base": self.BASE, "head": head}
+        base, new = rule_file_contents(
+            [{"filename": name, "status": "modified"}], lambda path, side: texts[side], read_trees=lambda: list(trees))
+        return analyze_codeowners_change(base[name], new[name])[0]
+
+    def test_rule_of_a_missing_file_may_go(self):
+        self.assertNotEqual(self.verdict("/src/old.py", self.tree(), self.tree()), "loosen")
+
+    def test_rule_of_an_existing_path_stays_protected(self):
+        self.assertEqual(self.verdict("/src/kept.py", self.tree(), self.tree()), "loosen")
+        self.assertEqual(self.verdict("/lib/", self.tree(), self.tree()), "loosen")
+        for trees in ((self.tree("src/old.py"), self.tree()), (self.tree(), self.tree("src/old.py"))):
+            self.assertEqual(self.verdict("/src/old.py", *trees), "loosen")
+
+    def test_patterns_and_unread_trees_stay_protected(self):
+        self.assertEqual(self.verdict("/doc/*.md", self.tree(), self.tree()), "loosen")
+        for trees in ((), (self.tree(), None), (self.tree(), self.tree(truncated=True)), (self.tree(), {"tree": []})):
+            self.assertEqual(self.verdict("/src/old.py", *trees), "loosen")
+
+    def test_stale_rule_that_stays_is_not_a_new_rule(self):
+        kept = without_stale_rules(self.BASE, self.BASE, [self.tree()])
+        self.assertEqual(kept.splitlines(), self.BASE.splitlines())
 
 
 class CodeownersOrderTests(unittest.TestCase):

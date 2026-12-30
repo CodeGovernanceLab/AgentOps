@@ -2,6 +2,7 @@
 
 import difflib
 
+from gates.codeowners_change import without_stale_rules
 from gates.notification_tier import CODEOWNERS_PATH_RE, GOVERNANCE_POLICY_JSON_RE, WORKFLOW_PATH_RE, _patch_is_complete
 
 MAX_CHARS = 2_000_000
@@ -37,8 +38,11 @@ def with_full_patches(files: list[dict], read) -> list[dict]:
     return [file if _patch_is_complete(file) else _full(file, read) for file in files]
 
 
-def rule_file_contents(files: list[dict], read, overrides_path: str = "") -> tuple[dict, dict]:
-    """(base, head): the texts of changed workflows, policies, CODEOWNERS and the central settings."""
+def rule_file_contents(files: list[dict], read, overrides_path: str = "", read_trees=None) -> tuple[dict, dict]:
+    """(base, head): the texts of changed workflows, policies, CODEOWNERS and the central settings.
+
+    `read_trees()` returns the Git trees of the target branch and of the head.
+    """
     base, head = {}, {}
     for file in files:
         name = str(file.get("filename") or "")
@@ -49,4 +53,7 @@ def rule_file_contents(files: list[dict], read, overrides_path: str = "") -> tup
             head[name] = read(name, "head")
         if file.get("status") != "added":
             base[name] = read(str(file.get("previous_filename") or name), "base")
+    for name in base:
+        if read_trees and CODEOWNERS_PATH_RE.match(name) and base[name] and head.get(name):
+            base[name] = without_stale_rules(base[name], head[name], read_trees())
     return base, head
