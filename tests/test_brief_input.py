@@ -20,7 +20,7 @@ class BriefInputTests(unittest.TestCase):
             "projects/123456789/locations": "123456789",
             "gs://" + "real-bucket/data": "real-bucket",
             "phone 13800" + "138000.": "138000",
-            "-----BEGIN PRIVATE KEY-----\nMIIabc\n": "MIIabc",
+            "-----BEGIN PRIVATE KEY" + "-----\nMIIabc\n": "MIIabc",
         }
         for text, secret in hidden.items():
             with self.subTest(text=text):

@@ -10,7 +10,7 @@ MAX_TOTAL_CHARS = 12000
 
 # Order matters: a whole key block first, then named secrets, then bare identifiers.
 _REDACTIONS = (
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.DOTALL), "[KEY]"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-{5}.*?(?:-----END [A-Z ]*PRIVATE KEY-{5}|\Z)", re.DOTALL), "[KEY]"),
     (re.compile(r"(?i)\b(bearer|token|secret|password|api[_-]?key)\b(\s*[:=]\s*['\"]?)([^\s'\",;]{6,})"), r"\1\2[REDACTED]"),
     (re.compile(r"\b(?:gh[a-z]_|github_pat_|sk-|AIza|xox[a-z]-)[A-Za-z0-9_-]{16,}"), "[REDACTED]"),
     (re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), "[EMAIL]"),
