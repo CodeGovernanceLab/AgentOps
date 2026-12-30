@@ -19,7 +19,7 @@ import worker, {
   checkAutolandWatchdog,
 } from "../src/index.js";
 
-const BUILDER = "cgl-agent-builder[bot]";
+const BUILDER = "agentops-builder[bot]";
 const REVIEWERS = "reviewer-a[bot] reviewer-b[bot]";
 const OWNERS = "o";
 const repo = { full_name: "o/r", default_branch: "main" };
@@ -202,7 +202,7 @@ test("telegramAlert: critical workflow_run failures and Autoland decision cards 
   ].join("\n");
   const ev = (over = {}) => ({ action: "created", repository: repo,
     issue: { number: 12, title: "Retire monitor", pull_request: {}, html_url: "https://github.com/o/r/pull/12" },
-    comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: card }, ...over });
+    comment: { user: { login: "agentops-coordinator[bot]", type: "Bot" }, body: card }, ...over });
   const mEn = telegramAlert("issue_comment", ev(), OWNERS);
   assert.equal(mEn.split("\n").length, 7);
   assert.match(mEn, /🔴 RED · r #12\nRetire monitor\n\nWhat changed: Tightens live risk threshold/);
@@ -217,13 +217,13 @@ test("telegramAlert: critical workflow_run failures and Autoland decision cards 
   assert.equal(mLines[4], "下一步：请核对后在 GitHub 添加 owner-approved");
   assert.equal(mLines[5], ev().issue.html_url);
   assert.doesNotMatch(m, /📌 干了什么|⚠️ 最大风险|💡 建议|📎 体检|原因：|Head:/);
-  const stuck = telegramAlert("issue_comment", ev({ comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" },
+  const stuck = telegramAlert("issue_comment", ev({ comment: { user: { login: "agentops-coordinator[bot]", type: "Bot" },
     body: "@boss needs a human: no progress (same failure on 3 consecutive pushes).\n\n- **Action / rollback**: Review blockers below and push fix or comment guidance." } }), OWNERS, undefined, "", "zh");
   assert.equal(stuck, null);
   // Other commenters, edits and non-escalation comments are ignored.
   assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "someone", type: "User" }, body: card } }), OWNERS), null);
   assert.equal(telegramAlert("issue_comment", ev({ action: "edited" }), OWNERS), null);
-  assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: "**Autoland:** merged" } }), OWNERS), null);
+  assert.equal(telegramAlert("issue_comment", ev({ comment: { user: { login: "agentops-coordinator[bot]", type: "Bot" }, body: "**Autoland:** merged" } }), OWNERS), null);
 });
 
 test("sendTelegramAlert and fetch: forwards workflow_run failure without failing when unset", async () => {
@@ -520,7 +520,7 @@ test("non-urgent RED (urgency: daily_digest) suppresses immediate Telegram push;
     repository: { full_name: "CodeGovernanceLab/AgentOps" },
     issue: { number: 50, pull_request: {}, html_url: "https://github.com/CodeGovernanceLab/AgentOps/pull/50", title: "Gov config" },
     comment: {
-      user: { login: "cgl-agent-coordinator[bot]", type: "Bot" },
+      user: { login: "agentops-coordinator[bot]", type: "Bot" },
       body: [
         "@Pigbibi needs a human: changes governance code `gates/x.py`.",
         "",
@@ -531,7 +531,7 @@ test("non-urgent RED (urgency: daily_digest) suppresses immediate Telegram push;
       ].join("\n"),
     },
   };
-  assert.equal(buildDecisionCardPayload(basePayload, "cgl-agent-coordinator", "zh", true), null);
+  assert.equal(buildDecisionCardPayload(basePayload, "agentops-coordinator", "zh", true), null);
 
   const urgentPayload = {
     ...basePayload,
@@ -540,7 +540,7 @@ test("non-urgent RED (urgency: daily_digest) suppresses immediate Telegram push;
       body: basePayload.comment.body.replace('"daily_digest"', '"immediate"'),
     },
   };
-  const card = buildDecisionCardPayload(urgentPayload, "cgl-agent-coordinator", "zh", true);
+  const card = buildDecisionCardPayload(urgentPayload, "agentops-coordinator", "zh", true);
   assert.ok(card && card.tier === "RED" && card.meta?.urgency === "immediate");
 });
 

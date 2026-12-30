@@ -5,7 +5,7 @@ import unittest
 
 from test_autoland import REPO, SHA, ai_ok, al, carry_diff, ok_run, pr, risk_ok, routes, run
 
-BOT = {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}
+BOT = {"login": "agentops-coordinator[bot]", "type": "Bot"}
 H1, H2, B1, B2, ROGUE = "1" * 40, "2" * 40, "b" * 40, "c" * 40, "9" * 40
 UPDATE = ("PUT", f"/repos/{REPO}/pulls/1/update-branch", {"expected_head_sha": SHA})
 
@@ -62,7 +62,7 @@ class ChainTests(unittest.TestCase):
     def test_anything_but_verified_base_merges_of_the_same_diff_voids_it(self):
         changes = {
             "unsigned merge": {f"/repos/{REPO}/commits/{H1}": merge(SHA, B1, commit={"verification": {"verified": False}})},
-            "merge by someone else": {f"/repos/{REPO}/commits/{H1}": merge(SHA, B1, committer={"login": "cgl-agent-builder[bot]"})},
+            "merge by someone else": {f"/repos/{REPO}/commits/{H1}": merge(SHA, B1, committer={"login": "agentops-builder[bot]"})},
             "ordinary commit in between": {f"/repos/{REPO}/commits/{H1}": {**merge(SHA, B1), "parents": [{"sha": SHA}]}},
             "merge of something that is not the base": {f"/repos/{REPO}/compare/{B1}...{B2}": {"status": "diverged"}},
             "chain does not reach the approved head": {f"/repos/{REPO}/commits/{H1}": merge(ROGUE, B1)},

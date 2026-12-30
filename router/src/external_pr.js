@@ -4,7 +4,7 @@
 import { reserveDelivery, sendReserved } from "./owner_cards.js";
 import { clip, resolveLocale, tgApi } from "./telegram_api.js";
 
-const DEFAULT_COORDINATOR_LOGIN = "cgl-agent-coordinator[bot]";
+const DEFAULT_COORDINATOR_LOGIN = "agentops-coordinator[bot]";
 const NOTICE_ACTIONS = new Set(["opened", "ready_for_review"]);
 
 function normalizeBotLogin(login) {

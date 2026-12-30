@@ -19,7 +19,7 @@ function waitingPayload(over = {}) {
   return {
     action: "waiting",
     repository: { full_name: REPO, default_branch: "main" },
-    sender: { login: "cgl-agent-coordinator[bot]" },
+    sender: { login: "agentops-coordinator[bot]" },
     workflow_job: {
       id: 555001,
       run_id: RUN_ID,
@@ -78,7 +78,7 @@ test("deployment lookup returns a compact localized card with a clickable run li
       head_sha: HEAD_SHA,
       head_branch: "main",
       head_commit: { message: "ci(console): require Owner approval env (#1437)\n\nbody" },
-      triggering_actor: { login: "cgl-agent-coordinator[bot]" },
+      triggering_actor: { login: "agentops-coordinator[bot]" },
       html_url: `https://github.com/${REPO}/actions/runs/${RUN_ID}`,
     },
     [`GET /repos/${REPO}/actions/runs/${RUN_ID}/pending_deployments`]: [
@@ -172,7 +172,7 @@ async function legacyCallbackFixture() {
     `Environment: ${ENV_NAME}`,
     `Commit: ${HEAD_SHA.slice(0, 7)} (ci(console): require Owner approval env)`,
     "Merged PRs: #1437 ci(console): require Owner approval env",
-    "Triggered by: cgl-agent-coordinator[bot]",
+    "Triggered by: agentops-coordinator[bot]",
     `🔗 https://github.com/${REPO}/actions/runs/${RUN_ID}`,
   ].join("\n");
 

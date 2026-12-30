@@ -48,7 +48,7 @@ export function trustedComment(env, c) {
     return Number.isSafeInteger(app.id) && app.id > 0 && String(app.id) === String(env.COORDINATOR_APP_ID)
       && Boolean(app.slug) && login === normalizeBotLogin(app.slug);
   }
-  return login === "cgl-agent-coordinator[bot]";
+  return login === "agentops-coordinator[bot]";
 }
 
 function evidence(env, item, comments) {

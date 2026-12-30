@@ -106,7 +106,7 @@ class DigestTests(unittest.TestCase):
         comments_by_pr = {
             ("Org/RepoA", 10): [
                 {
-                    "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                    "user": {"login": "agentops-coordinator[bot]", "type": "Bot"},
                     "body": f'<!-- agentops-state {{"card_urgency":"daily_digest","escalated_head":"{sha_a}","escalated":"changes governance code","escalated_can_approve":true}} -->\nstatus',
                 },
                 # Forged non-coordinator comment attempting to override must be ignored.
@@ -117,13 +117,13 @@ class DigestTests(unittest.TestCase):
             ],
             ("Org/RepoB", 20): [
                 {
-                    "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                    "user": {"login": "agentops-coordinator[bot]", "type": "Bot"},
                     "body": f'<!-- agentops-state {{"card_urgency":"daily_digest","escalated_head":"{sha_b}","escalated":"changes owner path"}} -->\nstatus',
                 },
             ],
             ("Org/RepoC", 30): [
                 {
-                    "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                    "user": {"login": "agentops-coordinator[bot]", "type": "Bot"},
                     "body": f'<!-- agentops-state {{"card_urgency":"immediate","escalated_head":"{sha_u}","escalated":"production deploy"}} -->\nstatus',
                 },
             ],
@@ -132,7 +132,7 @@ class DigestTests(unittest.TestCase):
             prs,
             inspect_fn=lambda *_: ("ready", []),
             comments_fn=lambda r, n: comments_by_pr.get((r, n), []),
-            coordinator_login="cgl-agent-coordinator",
+            coordinator_login="agentops-coordinator",
         )
         self.assertEqual([(i["repo"], i["number"]) for i in items], [("Org/RepoA", 10)])
         msgs = digest.build_daily_red_digest_messages(items, locale="zh")
@@ -196,11 +196,11 @@ class DigestTests(unittest.TestCase):
         ]
         comments_by_pr = {
             ("Org/RepoY", 41): [{
-                "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                "user": {"login": "agentops-coordinator[bot]", "type": "Bot"},
                 "body": f'<!-- agentops-state {{"tier":"YELLOW","yellow_escalated":true,"escalated_head":"{sha_y}","escalated":"YELLOW AI reviewers disagreed"}} -->\nstatus',
             }],
             ("Org/RepoY", 42): [{
-                "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                "user": {"login": "agentops-coordinator[bot]", "type": "Bot"},
                 "body": f'<!-- agentops-state {{"tier":"YELLOW","yellow_escalated":true,"escalated_head":"{sha_y}","escalated":"YELLOW cap reached"}} -->\nstatus',
             }],
         }
@@ -208,7 +208,7 @@ class DigestTests(unittest.TestCase):
             prs,
             inspect_fn=lambda *_: ("ready", []),
             comments_fn=lambda r, n: comments_by_pr.get((r, n), []),
-            coordinator_login="cgl-agent-coordinator",
+            coordinator_login="agentops-coordinator",
         )
         self.assertEqual([(i["repo"], i["number"], i["tier"]) for i in items], [("Org/RepoY", 41, "YELLOW")])
         msgs = digest.build_daily_red_digest_messages(items, locale="zh")
@@ -239,12 +239,12 @@ class DigestTests(unittest.TestCase):
         comments_by_pr = {
             ("Org/RepoCI", 70): [{
                 "id": 701,
-                "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                "user": {"login": "agentops-coordinator[bot]", "type": "Bot"},
                 "body": f'<!-- agentops-state {{"ci_waiting_head":"{sha_ci}","ci_waiting_since":"2026-12-15T05:00:00Z","ci_waiting_timed_out":true}} -->\n**Autoland:** waiting on CI',
             }],
             ("Org/RepoCI", 71): [{
                 "id": 702,
-                "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+                "user": {"login": "agentops-coordinator[bot]", "type": "Bot"},
                 "body": f'<!-- agentops-state {{"ci_waiting_head":"{sha_fresh}","ci_waiting_since":"2026-12-15T07:30:00Z"}} -->\n**Autoland:** waiting for checks',
             }],
         }
@@ -254,7 +254,7 @@ class DigestTests(unittest.TestCase):
             inspect_fn=lambda *_: ("waiting_on_ci", []),
             coordinator_items=items,
             comments_fn=lambda r, n: comments_by_pr.get((r, n), []),
-            coordinator_login="cgl-agent-coordinator",
+            coordinator_login="agentops-coordinator",
             now=now_dt,
             ci_wait_timeout_hours=2.0,
         )
@@ -266,7 +266,7 @@ class DigestTests(unittest.TestCase):
 
     def test_list_shows_the_brief_of_the_current_head_instead_of_the_title(self):
         head, old = "a" * 40, "b" * 40
-        bot = {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}
+        bot = {"login": "agentops-coordinator[bot]", "type": "Bot"}
 
         def card(sha, brief, user=bot):
             return {"user": user, "body": f"@owner needs a human: rule.\n\n- **Independent diff brief**: {brief}\n"

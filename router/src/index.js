@@ -265,7 +265,7 @@ export async function checkAutolandWatchdog(env, fetchImpl = fetch, nowMs = Date
   return { alerted: false, message: null };
 }
 
-const DEFAULT_COORDINATOR_LOGIN = "cgl-agent-coordinator[bot]";
+const DEFAULT_COORDINATOR_LOGIN = "agentops-coordinator[bot]";
 
 export {
   ApprovalBatchStore,

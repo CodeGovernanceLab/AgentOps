@@ -24,7 +24,7 @@ function makeEnv(store) {
   };
   return {
     ALLOWED_OWNERS: "acme",
-    COORDINATOR_LOGIN: "cgl-agent-coordinator",
+    COORDINATOR_LOGIN: "agentops-coordinator",
     TELEGRAM_BOT_TOKEN: "bot-token",
     TELEGRAM_CHAT_ID: "1001",
     TELEGRAM_WEBHOOK_SECRET: "hook-secret",
@@ -66,7 +66,7 @@ function makeComment(opts = {}) {
       html_url: `https://github.com/${repo}/pull/${pr}`,
     },
     comment: {
-      user: { login: "cgl-agent-coordinator[bot]", type: "Bot" },
+      user: { login: "agentops-coordinator[bot]", type: "Bot" },
       body: [
         "@boss needs a human: governance script update.",
         "",
@@ -84,8 +84,8 @@ function makeComment(opts = {}) {
 test("a decision that is not urgent is a silent card, never an immediate one", () => {
   for (const options of [{}, { tier: "YELLOW" }, { tier: "YELLOW", urgency: "immediate" }]) {
     const payload = makeComment(options);
-    assert.equal(buildDecisionCardPayload(payload, "cgl-agent-coordinator", "en", true), null);
-    const card = buildSilentCard(payload, "cgl-agent-coordinator", "en", true);
+    assert.equal(buildDecisionCardPayload(payload, "agentops-coordinator", "en", true), null);
+    const card = buildSilentCard(payload, "agentops-coordinator", "en", true);
     assert.deepEqual([card.repo, card.pr, card.meta.head_sha, card.canApprove], ["acme/app", 127, HEAD_A, true]);
     assert.match(card.text, /Non-urgent RED PR/);
   }
@@ -93,10 +93,10 @@ test("a decision that is not urgent is a silent card, never an immediate one", (
 
 test("no silent card for urgent RED, GREEN, failing checks, or approved and closed pull requests", () => {
   const urgent = makeComment({ urgency: "immediate" });
-  assert.ok(buildDecisionCardPayload(urgent, "cgl-agent-coordinator", "en", true));
+  assert.ok(buildDecisionCardPayload(urgent, "agentops-coordinator", "en", true));
   for (const payload of [urgent, makeComment({ tier: "GREEN" }), makeComment({ ciPassed: false }), makeComment({ ciChecks: "2 passed, 1 failed" }),
     makeComment({ labels: [{ name: "owner-approved" }] }), makeComment({ state: "closed" })]) {
-    assert.equal(buildSilentCard(payload, "cgl-agent-coordinator", "en", true), null);
+    assert.equal(buildSilentCard(payload, "agentops-coordinator", "en", true), null);
   }
 });
 

@@ -8,7 +8,7 @@ import { inspectOwnerPr, ownerApi } from "./owner_evidence.js";
 import { publishOwnerCard, reserveDecision, reserveDelivery, sendReserved } from "./owner_cards.js";
 import { toggleReceipt, toggleSummary } from "./toggles.js";
 
-const DEFAULT_COORDINATOR_LOGIN = "cgl-agent-coordinator[bot]";
+const DEFAULT_COORDINATOR_LOGIN = "agentops-coordinator[bot]";
 
 // A decision that is not urgent: the full card with its buttons, sent without a sound.
 export function buildSilentCard(payload, coordinatorLogin = DEFAULT_COORDINATOR_LOGIN, localeRaw = "en", interactive = false) {

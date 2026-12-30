@@ -130,8 +130,8 @@ function cardFor(repo, n, head, extra = {}) {
     action: "created",
     repository: { full_name: repo, default_branch: "main" },
     issue: { number: n, title: `PR ${n}`, pull_request: {}, html_url: `https://github.com/${repo}/pull/${n}` },
-    comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body },
-  }, "cgl-agent-coordinator", "en", true);
+    comment: { user: { login: "agentops-coordinator[bot]", type: "Bot" }, body },
+  }, "agentops-coordinator", "en", true);
 }
 
 async function setupTwo({ extraEnv = {} } = {}) {
@@ -358,7 +358,7 @@ test("a single READY PR keeps today's single card and no batch is created", asyn
     return world.fetchImpl(url, init);
   };
   try {
-    const wh = { ...env, WEBHOOK_SECRET: "gh-secret", COORDINATOR_LOGIN: "cgl-agent-coordinator", BUILDER_LOGIN: "builder[bot]" };
+    const wh = { ...env, WEBHOOK_SECRET: "gh-secret", COORDINATOR_LOGIN: "agentops-coordinator", BUILDER_LOGIN: "builder[bot]" };
     // Build raw comment bodies directly (cardFor only returns the parsed payload).
     const raw = (n, head) => [
       `@boss needs a human: touches production deploy workflow for PR ${n}.`, "", "**Owner Decision Card**",
@@ -371,7 +371,7 @@ test("a single READY PR keeps today's single card and no batch is created", asyn
       const body = JSON.stringify({
         action: "created", repository: { full_name: "acme/app", default_branch: "main" },
         issue: { number: n, title: `PR ${n}`, pull_request: {}, html_url: `https://github.com/acme/app/pull/${n}` },
-        comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: raw(n, head) },
+        comment: { user: { login: "agentops-coordinator[bot]", type: "Bot" }, body: raw(n, head) },
       });
       return worker.fetch(new Request("https://router.example/", {
         method: "POST", body,

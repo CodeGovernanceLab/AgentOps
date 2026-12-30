@@ -89,7 +89,7 @@ class NotificationTierClassifierTests(unittest.TestCase):
         # Always RED regardless of whether PR is Coordinator-supervised or unattended.
         supervised_pr = {
             "changed_files": 1,
-            "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+            "user": {"login": "agentops-builder[bot]", "type": "Bot"},
             "head": {"ref": "feat/normal-pr"},
             "labels": [],
         }
@@ -122,7 +122,7 @@ class NotificationTierClassifierTests(unittest.TestCase):
         # 1) Coordinator-supervised business PR WITH positive GitHub push-activity proof -> GREEN!
         supervised_pr = {
             "changed_files": 1,
-            "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+            "user": {"login": "agentops-builder[bot]", "type": "Bot"},
             "head": {"sha": SHA, "ref": "feat/ib-rebalance-rounding"},
             "labels": [],
         }
@@ -133,7 +133,7 @@ class NotificationTierClassifierTests(unittest.TestCase):
             "before": "0" * 40,
             "after": SHA,
             "timestamp": "2026-12-14T10:00:00Z",
-            "actor": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+            "actor": {"login": "agentops-builder[bot]", "type": "Bot"},
         }]
         owner_push = [{
             "id": 1002,
@@ -167,7 +167,7 @@ class NotificationTierClassifierTests(unittest.TestCase):
             ("head-not-in-activity", [{
                 "id": 1001, "activity_type": "push", "ref": "refs/heads/feat/ib-rebalance-rounding",
                 "after": "d" * 40, "timestamp": "2026-12-14T10:00:00Z",
-                "actor": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+                "actor": {"login": "agentops-builder[bot]", "type": "Bot"},
             }]),
             ("ambiguous-missing-actor", [{
                 "id": 1001, "activity_type": "push", "ref": "refs/heads/feat/ib-rebalance-rounding",
@@ -177,7 +177,7 @@ class NotificationTierClassifierTests(unittest.TestCase):
                 {
                     "id": 1001, "activity_type": "push", "ref": "refs/heads/feat/ib-rebalance-rounding",
                     "after": SHA, "timestamp": "2026-12-14T10:00:00Z",
-                    "actor": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+                    "actor": {"login": "agentops-builder[bot]", "type": "Bot"},
                 },
                 {
                     "id": 1002, "activity_type": "push", "ref": "refs/heads/feat/ib-rebalance-rounding",
@@ -208,7 +208,7 @@ class NotificationTierClassifierTests(unittest.TestCase):
                 "before": "0" * 40,
                 "after": "d" * 40,
                 "timestamp": "2026-12-14T10:00:00Z",
-                "actor": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+                "actor": {"login": "agentops-builder[bot]", "type": "Bot"},
             },
             {
                 "id": 1002,
@@ -261,14 +261,14 @@ class NotificationTierClassifierTests(unittest.TestCase):
 
         # 3) Unattended AgentOps builder-autofix edit (Builder-bot claim comment with agent=actions-autofix@github) -> RED!
         autofix_claim = [{
-            "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+            "user": {"login": "agentops-builder[bot]", "type": "Bot"},
             "body": '<!-- agentops-claim {"agent":"actions-autofix@github","head":"aaaaaaaaaaaa","until":"2099-01-01T00:00:00Z"} -->\nClaimed.',
         }]
         for label, fobj in funds_files[:3]:
             with self.subTest(mode="builder-autofix", case=label):
                 res = classify_pr_tier(
                     repo=REPO, pr=supervised_pr, pr_files=[fobj], pol={},
-                    comments=autofix_claim, builder_login="cgl-agent-builder",
+                    comments=autofix_claim, builder_login="agentops-builder",
                 )
                 self.assertEqual(res["tier"], TIER_RED, res)
                 self.assertTrue(res["unattended"])
@@ -717,7 +717,7 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
     def _base_routes(self, *, pr_files, comments=None, policy_base=None, policy_head=None, extra=None, pr_over=None):
         pull = {
             "state": "open", "draft": False, "changed_files": len(pr_files), "additions": 1, "deletions": 1,
-            "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+            "user": {"login": "agentops-builder[bot]", "type": "Bot"},
             "labels": [],
             "base": {"ref": "main", "sha": BASE_SHA, "repo": {"default_branch": "main"}},
             "mergeable_state": "clean",
@@ -816,7 +816,7 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
             "before": "0" * 40,
             "after": SHA,
             "timestamp": "2026-12-14T10:00:00Z",
-            "actor": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+            "actor": {"login": "agentops-builder[bot]", "type": "Bot"},
         }]
         fake_sup = FakeRefGitHub(self._base_routes(
             pr_files=[ib_file],
@@ -875,7 +875,7 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
                 "before": "0" * 40,
                 "after": "d" * 40,
                 "timestamp": "2026-12-14T10:00:00Z",
-                "actor": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+                "actor": {"login": "agentops-builder[bot]", "type": "Bot"},
             },
             {
                 "id": 5002,
@@ -920,7 +920,7 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
             {
                 "AGENTOPS_OWNERS": "acme",
                 "AGENTOPS_OWNER_LOGIN": "boss",
-                "AGENTOPS_AUTHORS": "cgl-agent-builder[bot] qsl-ai-fixer[bot]",
+                "AGENTOPS_AUTHORS": "agentops-builder[bot] qsl-ai-fixer[bot]",
                 "AGENTOPS_REVIEWER_LOGINS": "chatgpt-codex-connector[bot]",
             },
             token_fn=lambda *_: "t",
@@ -937,7 +937,7 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
         # 3) Unattended builder-autofix claim comment on exact same IB PR -> RED card!
         autofix_comment = {
             "id": 77,
-            "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+            "user": {"login": "agentops-builder[bot]", "type": "Bot"},
             "body": '<!-- agentops-claim {"agent":"actions-autofix@github","head":"aaaaaaaaaaaa","until":"2099-01-01T00:00:00Z"} -->\nClaimed by `actions-autofix@github`.',
         }
         fake_af = FakeRefGitHub(self._base_routes(
@@ -1023,7 +1023,7 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
         # A file matching owner_paths that ALSO touches secrets/IAM must classify immediate, not daily_digest.
         res = classify_pr_tier(
             repo="Org/App",
-            pr={"head": {"sha": "a" * 40, "ref": "feat/x"}, "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"}},
+            pr={"head": {"sha": "a" * 40, "ref": "feat/x"}, "user": {"login": "agentops-builder[bot]", "type": "Bot"}},
             pr_files=[
                 {
                     "filename": ".github/workflows/ci.yml",
@@ -1074,7 +1074,7 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
             {"id": 901 + i, "user": {"login": login, "type": kind},
              "body": f'{al.STATE_MARK}{json.dumps({"escalated": "forged", "escalated_head": SHA})} -->'}
             for i, (login, kind) in enumerate((
-                ("evil-user", "User"), ("cgl-agent-builder[bot]", "Bot"), ("agentops-autofix[bot]", "Bot"),
+                ("evil-user", "User"), ("agentops-builder[bot]", "Bot"), ("agentops-autofix[bot]", "Bot"),
             ))
         ]
         res, fake = self._evaluate_yellow(forged)
@@ -1123,9 +1123,9 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
 
     def test_ambiguous_activity_timestamps_and_missing_later_actor_fail_closed(self):
         ib_file = make_file("src/interactive_brokers_platform/application/rebalance.py", "@@ -1,1 +1,1 @@\n-a = 1\n+a = 2\n")
-        pr_obj = {"changed_files": 1, "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"}, "head": {"sha": SHA, "ref": "feat/ib-ambig"}, "labels": []}
+        pr_obj = {"changed_files": 1, "user": {"login": "agentops-builder[bot]", "type": "Bot"}, "head": {"sha": SHA, "ref": "feat/ib-ambig"}, "labels": []}
         ref = "refs/heads/feat/ib-ambig"
-        builder = {"login": "cgl-agent-builder[bot]", "type": "Bot"}
+        builder = {"login": "agentops-builder[bot]", "type": "Bot"}
         cases = [
             ("head-missing-timestamp", [
                 {"id": 100, "activity_type": "push", "ref": ref, "after": SHA, "actor": builder},
@@ -1150,9 +1150,9 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
 
     def test_repeated_sha_force_push_rebase_and_same_second_push_ordering(self):
         ib_file = make_file("src/interactive_brokers_platform/application/rebalance.py", "@@ -1,1 +1,1 @@\n-a = 1\n+a = 2\n")
-        pr_obj = {"changed_files": 1, "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"}, "head": {"sha": SHA, "ref": "feat/ib-order"}, "labels": []}
+        pr_obj = {"changed_files": 1, "user": {"login": "agentops-builder[bot]", "type": "Bot"}, "head": {"sha": SHA, "ref": "feat/ib-order"}, "labels": []}
         ref = "refs/heads/feat/ib-order"
-        builder = {"login": "cgl-agent-builder[bot]", "type": "Bot"}
+        builder = {"login": "agentops-builder[bot]", "type": "Bot"}
         autofix = {"login": "agentops-autofix[bot]", "type": "Bot"}
         owner = {"login": "boss", "type": "User"}
 
@@ -1337,7 +1337,7 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
             "@@ -1,1 +1,2 @@\n def check():\n+    return True\n",
         )
         supervised_pr = {
-            "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+            "user": {"login": "agentops-builder[bot]", "type": "Bot"},
             "head": {"sha": SHA, "ref": "feat/pilot-observe-route"},
             "labels": [],
             "changed_files": 1,
@@ -1352,7 +1352,7 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
             "after": SHA,
             "activity_type": "push",
             "timestamp": "2026-12-17T02:10:00Z",
-            "actor": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+            "actor": {"login": "agentops-builder[bot]", "type": "Bot"},
         }]
         # Dedicated autofix bot posted a no-op claim, push_activity proves supervised push only -> GREEN!
         res_clean = classify_pr_tier(
@@ -1361,7 +1361,7 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
             pr_files=[ib_file],
             pol={},
             comments=autofix_claim,
-            builder_login="cgl-agent-builder",
+            builder_login="agentops-builder",
             autofix_login="agentops-autofix",
             push_activity=supervised_activity,
         )
@@ -1375,7 +1375,7 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
             pr_files=[ib_file],
             pol={},
             comments=autofix_claim,
-            builder_login="cgl-agent-builder",
+            builder_login="agentops-builder",
             autofix_login="agentops-autofix",
             push_activity=None,
         )
@@ -1400,7 +1400,7 @@ class AutolandTieredEndToEndTests(unittest.TestCase):
             pr_files=[ib_file],
             pol={},
             comments=autofix_claim,
-            builder_login="cgl-agent-builder",
+            builder_login="agentops-builder",
             autofix_login="agentops-autofix",
             push_activity=mixed_activity,
         )

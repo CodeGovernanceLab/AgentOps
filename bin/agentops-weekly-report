@@ -60,7 +60,7 @@ def parse_coordinator_state(comments: list[dict], coordinator_login: str) -> dic
     return {}
 
 
-def classify_merged_pr(pr: dict, state: dict, coordinator_login: str = "cgl-agent-coordinator") -> dict | None:
+def classify_merged_pr(pr: dict, state: dict, coordinator_login: str = "agentops-coordinator") -> dict | None:
     """Turn a merged PR + Coordinator state into a weekly report entry, or None if not Autoland-managed."""
     merged_at = pr.get("merged_at") or pr.get("closed_at") or ""
     if not merged_at:
@@ -242,7 +242,7 @@ def collect_weekly_entries(
     owners: list[str],
     *,
     days: int = 7,
-    coordinator_login: str = "cgl-agent-coordinator",
+    coordinator_login: str = "agentops-coordinator",
     now_dt: dt.datetime | None = None,
     token_fn=token_for,
     get_json_fn=gh_get_json,
@@ -292,7 +292,7 @@ def main() -> int:
         return 1
     days = max(1, int(os.environ.get("AGENTOPS_WEEKLY_DAYS", "7")))
     locale = os.environ.get("AGENTOPS_TELEGRAM_LOCALE", "en").strip().lower()
-    coordinator_login = os.environ.get("AGENTOPS_COORDINATOR_LOGIN", "cgl-agent-coordinator").strip()
+    coordinator_login = os.environ.get("AGENTOPS_COORDINATOR_LOGIN", "agentops-coordinator").strip()
     dry_run = os.environ.get("AGENTOPS_DRY_RUN", "").lower() in ("1", "true", "yes")
 
     entries = collect_weekly_entries(owners, days=days, coordinator_login=coordinator_login)

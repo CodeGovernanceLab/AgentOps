@@ -7,7 +7,7 @@ from gates import merge_limits as ml
 from tests.test_autoland import REPO, SHA, Fake, ai_ok, al, bad_run, ok_run, pr, risk_ok, routes, run
 
 ACT = {"slug": "github-actions"}
-COORD = {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}
+COORD = {"login": "agentops-coordinator[bot]", "type": "Bot"}
 TIP, CULPRIT, GOOD = "1" * 40, "2" * 40, "3" * 40
 RULES = {f"/repos/{REPO}/rules/branches/main": [{"type": "required_status_checks", "parameters": {
     "required_status_checks": [{"context": c} for c in ("test", "pr-template", "risk-gate")]}}]}
@@ -130,7 +130,7 @@ class RevertTests(unittest.TestCase):
 
 
 class NewVersionTests(unittest.TestCase):
-    CFG = {"AGENTOPS_AUTHORS": "cgl-agent-builder[bot] dependabot[bot]"}
+    CFG = {"AGENTOPS_AUTHORS": "agentops-builder[bot] dependabot[bot]"}
 
     def update(self, days, *, state=None, version="1.0.1", name="x", policy=None, labels=(), runs=(ok_run,), extra=None):
         date = al.iso(al.now() - timedelta(days=days))

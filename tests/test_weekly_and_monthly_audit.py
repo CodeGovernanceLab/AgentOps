@@ -26,23 +26,23 @@ monthly = _load("agentops_monthly_audit", "bin/agentops-monthly-audit")
 class WeeklyReportTests(unittest.TestCase):
     def test_parse_classify_group_and_format(self):
         coord_comment = {
-            "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+            "user": {"login": "agentops-coordinator[bot]", "type": "Bot"},
             "body": '<!-- agentops-state {"auto_approved":true,"merged":"' + "a" * 40 + '","tier":"YELLOW"} -->\n**Autoland:** merged',
         }
-        st = weekly.parse_coordinator_state([coord_comment], "cgl-agent-coordinator")
+        st = weekly.parse_coordinator_state([coord_comment], "agentops-coordinator")
         self.assertEqual(st["tier"], "YELLOW")
 
         pr_green = {
             "repo": "acme/app", "number": 11, "title": "Bump requests", "html_url": "https://github.com/acme/app/pull/11",
-            "merged_at": "2026-12-10T10:00:00Z", "labels": [], "merged_by": {"login": "cgl-agent-coordinator[bot]"},
+            "merged_at": "2026-12-10T10:00:00Z", "labels": [], "merged_by": {"login": "agentops-coordinator[bot]"},
         }
         pr_yellow = {
             "repo": "acme/app", "number": 12, "title": "Pin PrGovernance", "html_url": "https://github.com/acme/app/pull/12",
-            "merged_at": "2026-12-11T10:00:00Z", "labels": [], "merged_by": {"login": "cgl-agent-coordinator[bot]"},
+            "merged_at": "2026-12-11T10:00:00Z", "labels": [], "merged_by": {"login": "agentops-coordinator[bot]"},
         }
         pr_red = {
             "repo": "acme/app", "number": 13, "title": "Update deploy", "html_url": "https://github.com/acme/app/pull/13",
-            "merged_at": "2026-12-12T10:00:00Z", "labels": [{"name": "owner-approved"}], "merged_by": {"login": "cgl-agent-coordinator[bot]"},
+            "merged_at": "2026-12-12T10:00:00Z", "labels": [{"name": "owner-approved"}], "merged_by": {"login": "agentops-coordinator[bot]"},
         }
         pr_human = {
             "repo": "acme/app", "number": 14, "title": "Manual merge", "html_url": "https://github.com/acme/app/pull/14",

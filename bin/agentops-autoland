@@ -457,9 +457,9 @@ class Coordinator:
         except ValueError:
             self.fix_callback_timeout = 5.0
         self.owners = cfg.get("AGENTOPS_OWNERS", "").split()
-        self.builder = norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN") or "cgl-agent-builder")
+        self.builder = norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN") or "agentops-builder")
         self.autofix = norm_login(cfg.get("AGENTOPS_AUTOFIX_LOGIN") or "agentops-autofix")
-        self.coordinator = norm_login(cfg.get("AGENTOPS_COORDINATOR_LOGIN") or "cgl-agent-coordinator")
+        self.coordinator = norm_login(cfg.get("AGENTOPS_COORDINATOR_LOGIN") or "agentops-coordinator")
         self.owner_login = (cfg.get("AGENTOPS_OWNER_LOGIN") or "").strip()
         # PR authors Autoland acts for: "<app>[bot]" entries must be App bots, others user accounts.
         self.authors = (cfg.get("AGENTOPS_AUTHORS") or "").split() or [f"{self.builder}[bot]"]

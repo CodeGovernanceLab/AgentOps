@@ -20,7 +20,7 @@ function setup({ minutes = "15" } = {}) {
     getAlarm: async () => world.alarm,
   };
   const env = {
-    ALLOWED_OWNERS: "acme", COORDINATOR_LOGIN: "cgl-agent-coordinator", TELEGRAM_BOT_TOKEN: "bot-token",
+    ALLOWED_OWNERS: "acme", COORDINATOR_LOGIN: "agentops-coordinator", TELEGRAM_BOT_TOKEN: "bot-token",
     TELEGRAM_CHAT_ID: "1001", TELEGRAM_WEBHOOK_SECRET: "hook-secret", TELEGRAM_OWNER_USER_ID: "42",
     TELEGRAM_LOCALE: "en", OWNER_APPROVAL_PAT_ACME: "acme-pat", CARD_COLLECT_MINUTES: minutes,
   };
@@ -60,11 +60,11 @@ function cardFor(pr) {
   return buildDecisionCardPayload({
     action: "created", repository: { full_name: "acme/app", default_branch: "main" },
     issue: { number: pr, title: `Change ${pr}`, state: "open", labels: [], pull_request: {}, html_url: `https://github.com/acme/app/pull/${pr}` },
-    comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: [
+    comment: { user: { login: "agentops-coordinator[bot]", type: "Bot" }, body: [
       "@boss needs a human: rule.", "", "**Owner Decision Card**", "- **Notification tier**: RED",
       "- **CI checks**: 4 passed, 0 failed", "- **Action / rollback**: Add `owner-approved` to approve; Autoland then merges.", "",
       `<!-- agentops-decision ${JSON.stringify(meta)} -->`].join("\n") },
-  }, "cgl-agent-coordinator", "en", true);
+  }, "agentops-coordinator", "en", true);
 }
 
 test("pull requests of one matter that arrive within the wait give one card", async () => {

@@ -51,7 +51,7 @@ class OpsAndMergeabilityTests(unittest.TestCase):
             issue = {
                 "number": 42,
                 "state": "open",
-                "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+                "user": {"login": "agentops-builder[bot]", "type": "Bot"},
                 "labels": [{"name": label}],
                 "body": f"agentops-workflow: {wf}\n",
                 "html_url": f"https://github.com/{REPO}/issues/42",
@@ -86,7 +86,7 @@ class OpsAndMergeabilityTests(unittest.TestCase):
         self.assertEqual(len(alerts), 1)
         self.assertEqual(alerts[0].splitlines(), [
             "⚠️ 工作流已停用 · app", "", "工作流：heartbeat.yml",
-            "申请人：cgl-agent-builder（机器人） (#42)", f"https://github.com/{REPO}/issues/42",
+            "申请人：agentops-builder（机器人） (#42)", f"https://github.com/{REPO}/issues/42",
         ])
 
         # Enable and run must NOT trigger disable alert.
@@ -105,14 +105,14 @@ class OpsAndMergeabilityTests(unittest.TestCase):
         pr_states = [
             {
                 "state": "open", "draft": False,
-                "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+                "user": {"login": "agentops-builder[bot]", "type": "Bot"},
                 "labels": [], "base": {"ref": "main", "repo": {"default_branch": "main"}},
                 "mergeable_state": "unknown",
                 "head": {"sha": SHA, "ref": "feat/x", "repo": {"full_name": REPO}},
             },
             {
                 "state": "open", "draft": False,
-                "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+                "user": {"login": "agentops-builder[bot]", "type": "Bot"},
                 "labels": [], "base": {"ref": "main", "repo": {"default_branch": "main"}},
                 "mergeable_state": "clean",
                 "head": {"sha": SHA, "ref": "feat/x", "repo": {"full_name": REPO}},
@@ -131,7 +131,7 @@ class OpsAndMergeabilityTests(unittest.TestCase):
             f"/repos/{REPO}/issues/7/comments": [],
             f"/repos/{REPO}/commits/{SHA}/check-runs": {"check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]},
             f"/repos/{REPO}/commits/{SHA}/statuses": [{"context": "risk-gate", "state": "success", "description": "R1: cleared"}],
-            f"/repos/{REPO}/pulls/7/commits": [{"sha": SHA, "author": {"login": "cgl-agent-builder[bot]"}, "commit": {"message": "feat: x"}}],
+            f"/repos/{REPO}/pulls/7/commits": [{"sha": SHA, "author": {"login": "agentops-builder[bot]"}, "commit": {"message": "feat: x"}}],
             f"/repos/{REPO}/pulls/7/files": [{"filename": "app.py", "status": "modified", "additions": 1, "deletions": 0, "patch": "@@ -1,0 +1,1 @@\n+x = 1\n"}],
             f"/repos/{REPO}/pulls/7/reviews": [],
             ("PUT", f"/repos/{REPO}/pulls/7/merge"): 200,
@@ -152,7 +152,7 @@ class OpsAndMergeabilityTests(unittest.TestCase):
     def test_mergeable_state_unknown_exhausted_logs_and_waits(self):
         pr_unknown = {
             "state": "open", "draft": False,
-            "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+            "user": {"login": "agentops-builder[bot]", "type": "Bot"},
             "labels": [], "base": {"ref": "main", "repo": {"default_branch": "main"}},
             "mergeable_state": "unknown",
             "head": {"sha": SHA, "ref": "feat/x", "repo": {"full_name": REPO}},
@@ -179,14 +179,14 @@ class OpsAndMergeabilityTests(unittest.TestCase):
         pr_states = [
             {
                 "state": "open", "draft": False,
-                "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+                "user": {"login": "agentops-builder[bot]", "type": "Bot"},
                 "labels": [], "base": {"ref": "main", "repo": {"default_branch": "main"}},
                 "mergeable_state": "unknown",
                 "head": {"sha": SHA, "ref": "feat/x", "repo": {"full_name": REPO}},
             },
             {
                 "state": "open", "draft": False,
-                "user": {"login": "cgl-agent-builder[bot]", "type": "Bot"},
+                "user": {"login": "agentops-builder[bot]", "type": "Bot"},
                 "labels": [], "base": {"ref": "release", "repo": {"default_branch": "main"}},
                 "mergeable_state": "clean",
                 "head": {"sha": SHA, "ref": "feat/x", "repo": {"full_name": REPO}},

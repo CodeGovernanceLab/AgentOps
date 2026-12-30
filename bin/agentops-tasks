@@ -86,7 +86,7 @@ def classify(me, item, comments, builder, coordinator):
 
 
 def claim_bots_from_config(cfg: dict) -> tuple[str, ...]:
-    builder = al.norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN", "cgl-agent-builder"))
+    builder = al.norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN", "agentops-builder"))
     autofix = al.norm_login(cfg.get("AGENTOPS_AUTOFIX_LOGIN", "agentops-autofix"))
     return tuple(dict.fromkeys(b for b in (builder, autofix) if b))
 
@@ -95,9 +95,9 @@ def main(argv):
     cfg = al.load_config()
     me = cfg.get("AGENTOPS_AGENT", "")
     owners = cfg.get("AGENTOPS_OWNERS", "").split()
-    builder = al.norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN", "cgl-agent-builder"))
+    builder = al.norm_login(cfg.get("AGENTOPS_BUILDER_LOGIN", "agentops-builder"))
     claim_bots = claim_bots_from_config(cfg)
-    coordinator = al.norm_login(cfg.get("AGENTOPS_COORDINATOR_LOGIN", "cgl-agent-coordinator"))
+    coordinator = al.norm_login(cfg.get("AGENTOPS_COORDINATOR_LOGIN", "agentops-coordinator"))
     if not me:
         raise SystemExit("set AGENTOPS_AGENT (for example antigravity@laptop) in the config")
 
