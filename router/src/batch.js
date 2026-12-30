@@ -553,7 +553,7 @@ export async function handleBatchCallback({ cb, env, fetchImpl, nowSec, secret, 
       const v = await validateReadyPr(fetchImpl, pat, item, locale, env);
       if (!v.ok) {
         skip(v.status || v.reason);
-        if (v.reason === "api_error") retry.push(item);
+        if (["api_error", "ci_not_green"].includes(v.reason)) retry.push(item);
         continue;
       }
       const res = await addOwnerApprovedLabel(fetchImpl, pat, item.repo, item.pr);
@@ -569,7 +569,7 @@ export async function handleBatchCallback({ cb, env, fetchImpl, nowSec, secret, 
     lines.push(t.resultStatus(approved));
     const base = renderBatchText(claim.batch, locale, [t.resultHeader(approved, claim.items.length), "", ...lines]);
     await edit(base, { inline_keyboard: [] }).catch(() => console.warn("Batch result edit failed"));
-    // GitHub was not reachable for these: nobody else sends their card again.
+    // GitHub was not reachable, or a check was not green at this moment: nobody else sends their card again.
     if (retry.length) {
       await dailyBatch(env, store, retry, locale, nowSec, fetchImpl).catch(() => console.warn("Batch retry card not sent"));
     }
