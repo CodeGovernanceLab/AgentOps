@@ -95,6 +95,13 @@ class OwnerScopeTests(unittest.TestCase):
                 self.assertEqual(self.tier(changed(name, line)), "GREEN")
                 self.assertEqual(self.tier(changed(name, line), repo=FUNDS), "RED")
 
+    def test_a_scan_rule_that_names_an_identity_pool_grants_nothing(self):
+        line = "regex = 'projects/1/locations/global/workloadIdentityPools'"
+        self.assertEqual(self.tier(changed(".githooks/.gitleaks.toml", line)), "GREEN")
+        self.assertEqual(self.tier(changed(".githooks/rules.toml", line)), "RED")
+        # The active rules of a repository stay with the Owner when they get weaker.
+        self.assertEqual(self.tier(changed(".gitleaks.toml", "[allowlist]")), "RED")
+
     def test_new_cloud_access_and_key_files_need_the_owner_everywhere(self):
         for line in ("pool = 'projects/1/locations/global/workloadIdentityPools/gh'",
                      "sa = 'bot@proj.iam.gserviceaccount.com'", "id-token: write", "resource = aws_iam_role"):
