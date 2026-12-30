@@ -5,7 +5,7 @@ workers_dev = true
 
 # Decision cards wait this long for others and then go out as one card. 0 sends each at once.
 [vars]
-CARD_COLLECT_MINUTES = "15"
+CARD_COLLECT_MINUTES = "5"
 
 [triggers]
 crons = ["7,37 * * * *"]

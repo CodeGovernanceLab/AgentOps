@@ -157,7 +157,7 @@ in Telegram without opening GitHub:
    - When two or more READY PRs exist the router sends or updates ONE batch card instead of
      separate cards: per PR `repo#num`, a one-line summary and the short head sha, a per-item
      `Skip` button and `Approve all N`. A single READY PR never gets a batch card.
-   - The first READY PR waits `CARD_COLLECT_MINUTES` (`wrangler.toml`, 15) for others, so that the
+   - The first READY PR waits `CARD_COLLECT_MINUTES` (`wrangler.toml`, 5) for others, so that the
      pull requests of one matter arrive as one card. Later ones do not extend the wait. While a card
      with buttons is already waiting for the Owner, a new PR joins it at once and the earlier single
      card loses its buttons. The wait ends with an alarm of the store: every PR is read again, what
