@@ -118,6 +118,7 @@ if str(ROOT) not in sys.path:
 from gates.base_update import gate_base_update, only_base_outdated, refresh_or_fix, update_behind_branch
 from gates.ci_wait import wait_for_ci
 from gates.clearing_label import clear_label
+from gates.brief_input import diff_excerpt, local_brief, redact
 from gates.brief_sanitize import sanitize_independent_brief
 from gates.dependabot_guard import find_dependabot_rebase_rejection, parse_dependabot_entries
 from gates.full_patch import rule_file_contents, with_full_patches
@@ -1716,14 +1717,6 @@ class Coordinator:
         joined = " | ".join(parts)
         return joined[:197] + "..." if len(joined) > 200 else joined
 
-    @staticmethod
-    def _redact_diff(text: str) -> str:
-        return re.sub(
-            r"(?i)\b(bearer|token|secret|password|api[_-]?key)\b(\s*[:=]\s*['\"]?)([^\s'\",;]{6,})",
-            r"\1\2[REDACTED]",
-            text,
-        )
-
     def generate_independent_brief(
         self,
         repo: str,
@@ -1742,21 +1735,8 @@ class Coordinator:
             return ""
         if not pr_files:
             return ""
-        chunks: list[str] = []
-        budget = 12000
-        for f in pr_files[:20]:
-            fname = f.get("filename") or ""
-            status = f.get("status") or "modified"
-            patch = self._redact_diff(str(f.get("patch") or ""))
-            entry = f"--- {fname} ({status}, +{f.get('additions', 0)}/-{f.get('deletions', 0)})\n{patch[:1800]}"
-            if len(entry) > budget:
-                entry = entry[:budget]
-            chunks.append(entry)
-            budget -= len(entry)
-            if budget <= 0:
-                break
-        diff_excerpt = "\n".join(chunks).strip()
-        if not diff_excerpt:
+        diff = diff_excerpt(pr_files)
+        if not diff:
             return ""
         zh = self.telegram_locale.startswith("zh")
         sys_prompt = (
@@ -1777,7 +1757,7 @@ class Coordinator:
         tier_line = f"\nNotification tier: {tier}" if tier else ""
         signals_line = f"\nClassification signals: {'; '.join(tier_reasons[:3])}" if tier_reasons else ""
         user_prompt = (
-            f"Repo: {repo}#{n}{tier_line}\nEscalation reason: {reason}{signals_line}{ci_line}\n\nDiff excerpt:\n{diff_excerpt}"
+            f"Repo: {repo.split('/')[-1]}#{n}{tier_line}\nEscalation reason: {redact(reason)}{redact(signals_line)}{ci_line}\n\nDiff excerpt:\n{diff}"
         )
         try:
             if self.brief_fn is not None:
@@ -1815,6 +1795,11 @@ class Coordinator:
             return sanitize_independent_brief(raw_text, zh=zh)
         except Exception:
             return ""
+
+    def card_brief(self, repo: str, n: int, reason: str, pr_files: list[dict], **context) -> str:
+        """The model's brief, or the local one when no model answers."""
+        zh = self.telegram_locale.startswith("zh")
+        return self.generate_independent_brief(repo, n, reason, pr_files, **context) or local_brief(pr_files, zh=zh)
 
     @staticmethod
     def _pick_sensitive_files(pr_files: list[dict], blockers=()) -> list[str]:
@@ -2048,7 +2033,7 @@ class Coordinator:
                 if sens:
                     card_ctx["sensitive_files"] = sens
                 ci_txt = self._ci_brief_summary(card_ctx.get("runs") or [], card_ctx.get("statuses") or {})
-                brief = self.generate_independent_brief(
+                brief = self.card_brief(
                     repo, n, reason, pr_files, ci_summary=ci_txt,
                     tier=tier, tier_reasons=card_ctx.get("tier_reasons"),
                 )
