@@ -17,6 +17,22 @@ Agent products' own GitHub integrations (for example a tool's cloud agent App)
 are not part of this model: they cannot merge to protected default branches,
 so use them only through the Builder identity.
 
+## Shared guards
+
+`guards/` checks what leaves a machine: personal data, real cloud identifiers and
+addresses in commits, pull requests, uploads and service tools, and the names of
+new cloud resources. The rules do not depend on the tool.
+
+- `python3 guards/install.py` previews, `--apply` installs one copy in
+  `~/.config/agentops/guards` and registers it with every tool found on the machine.
+- What differs between tools is only in `guards/tools.json`. A new tool with hooks
+  of its own is a new entry there.
+- Commits and pushes of every other tool can run the same scan as a Git hook:
+  `leak_guard.py --git pre-commit|commit-msg|pre-push`. Browser and service tools do
+  not pass through Git; only a tool's own hooks can check them.
+- The installer reports shared rules (`guards/rules/`) that a tool's rule file does
+  not have. It never changes that file, which also holds rules of the machine.
+
 ## Workstation agents (Claude Code, Codex, Antigravity)
 
 1. `bootstrap.sh workstation` sets git to use Builder tokens only under

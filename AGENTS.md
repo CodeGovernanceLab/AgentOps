@@ -21,6 +21,7 @@ across the owner's repositories without migrating credentials. Read
 - `bin/agentops-pr` — manual helpers to wait for checks or land a pull request.
 - `bin/agentops-executor` — retired legacy remote-executor helper (kept for compatibility only; do not use for new hosts).
 - `gates/` — allowlisted private merge-gate loader, `pr_files.py` (waits for the full file list), `owner_carry.py` (same-diff id for carrying `owner-approved` across a base update), review receipt parser, three-tier notification classifier (`notification_tier.py`), the rules for what needs the Owner (`owner_scope.py`, for workflows `workflow_effect.py`), `merge_limits.py` (brake and revert for a red default branch, waiting time for new versions), `merge_refusal.py` (after GitHub refused a merge), `router_client.py` (signed requests to the router), `autofix_pause.py` (the daily notice when autofix cannot work), workflow timers (`timers.py`), and model vendor resolution / HTTP audit client (`cross_vendor_review.py`, used by `bin/agentops-monthly-audit`; AI reviews are advisory).
+- `guards/` — leak and cloud-naming checks for every coding tool: `install.py` puts one copy on the machine and registers it with the tools in `tools.json`; `leak_guard.py --git <hook>` is the same check as a Git hook; `rules/` holds the shared personal rules.
 - `router/` — Cloudflare Worker that turns Coordinator App webhooks into Autoland runs.
 - `bootstrap.sh` — prepares a host for its roles, then runs the doctor.
 - `config.example` — the only place host-specific values are described.
