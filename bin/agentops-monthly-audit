@@ -424,7 +424,7 @@ def audit_pr_item(
     pol: dict | None = None,
     pr_obj: dict | None = None,
     comments: list[dict] | None = None,
-    builder_login: str = "cgl-agent-builder",
+    builder_login: str = "agentops-builder",
     owner_login: str = "",
     autofix_login: str = "agentops-autofix",
     push_activity: list[dict] | None = None,
@@ -692,7 +692,7 @@ def collect_auto_approved(
     owners: list[str],
     *,
     days: int = 31,
-    coordinator_login: str = "cgl-agent-coordinator",
+    coordinator_login: str = "agentops-coordinator",
     now_dt: dt.datetime | None = None,
     token_fn=token_for, seed: str = "",
 ) -> list[dict]:
@@ -775,8 +775,8 @@ def main() -> int:
     days = max(1, int(os.environ.get("AGENTOPS_AUDIT_DAYS", "31")))
     sample_size = max(1, int(os.environ.get("AGENTOPS_AUDIT_SAMPLE_SIZE", "20")))
     seed = os.environ.get("AGENTOPS_AUDIT_SEED", "").strip() or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m")
-    coordinator_login = os.environ.get("AGENTOPS_COORDINATOR_LOGIN", "cgl-agent-coordinator").strip()
-    builder_login = os.environ.get("AGENTOPS_BUILDER_LOGIN", "cgl-agent-builder").strip()
+    coordinator_login = os.environ.get("AGENTOPS_COORDINATOR_LOGIN", "agentops-coordinator").strip()
+    builder_login = os.environ.get("AGENTOPS_BUILDER_LOGIN", "agentops-builder").strip()
     autofix_login = os.environ.get("AGENTOPS_AUTOFIX_LOGIN", "agentops-autofix").strip()
     owner_login = os.environ.get("AGENTOPS_OWNER_LOGIN", "").strip()
     dry_run = os.environ.get("AGENTOPS_DRY_RUN", "").lower() in ("1", "true", "yes")

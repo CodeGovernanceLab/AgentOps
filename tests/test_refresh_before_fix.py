@@ -7,7 +7,7 @@ from test_autoland import GHA, REPO, SHA, ai_ok, al, bad_run, ok_run, pr, risk_o
 
 UPDATE = ("PUT", f"/repos/{REPO}/pulls/1/update-branch", {"expected_head_sha": SHA})
 COMPARE = f"/repos/{REPO}/compare/main...{SHA}"
-BOT = {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}
+BOT = {"login": "agentops-coordinator[bot]", "type": "Bot"}
 
 
 class RefreshBeforeFixTests(unittest.TestCase):

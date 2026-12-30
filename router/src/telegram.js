@@ -13,7 +13,7 @@ import { handlePermitCallback } from "./permit_card.js";
 import { hex, callbackMac } from "./signature.js";
 const enc = new TextEncoder();
 
-const DEFAULT_COORDINATOR_LOGIN = "cgl-agent-coordinator[bot]";
+const DEFAULT_COORDINATOR_LOGIN = "agentops-coordinator[bot]";
 const INITIAL_TTL_SEC = 72 * 3600;
 const CONFIRM_TTL_SEC = 5 * 60;
 

@@ -88,7 +88,7 @@ class PublicOutputTests(unittest.TestCase):
         pull = {"repo": "acme/open", "number": 3, "state": "open", "head": {"sha": sha}, "labels": ["needs-human"], "title": "x"}
         state = ('<!-- agentops-state {"tier":"YELLOW","card_urgency":"immediate","escalated_head":"%s",'
                  '"escalated":"YELLOW cap reached"} -->\nx' % sha)
-        comment = {"id": 1, "body": state, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}}
+        comment = {"id": 1, "body": state, "user": {"login": "agentops-coordinator[bot]", "type": "Bot"}}
         items = digest.select_daily_red_digest_items(
             [pull], comments_fn=lambda repo, num: [comment], inspect_fn=lambda *a: ("ready", []),
             now=datetime(2026, 12, 22, tzinfo=timezone.utc))

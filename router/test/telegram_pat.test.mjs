@@ -36,7 +36,7 @@ test("buildDecisionCardPayload keeps next-step guidance when interactive buttons
     repository: { full_name: "OrgAlpha/RepoOne" },
     issue: { number: 5, title: "Adjust policy", pull_request: {}, html_url: "https://github.com/OrgAlpha/RepoOne/pull/5" },
     comment: {
-      user: { login: "cgl-agent-coordinator[bot]", type: "Bot" },
+      user: { login: "agentops-coordinator[bot]", type: "Bot" },
       body: [
         "@boss needs a human: changes owner paths.",
         "",
@@ -46,11 +46,11 @@ test("buildDecisionCardPayload keeps next-step guidance when interactive buttons
       ].join("\n"),
     },
   };
-  const nonInteractiveEn = buildDecisionCardPayload(payload, "cgl-agent-coordinator", "en", false);
-  const interactiveEn = buildDecisionCardPayload(payload, "cgl-agent-coordinator", "en", true);
+  const nonInteractiveEn = buildDecisionCardPayload(payload, "agentops-coordinator", "en", false);
+  const interactiveEn = buildDecisionCardPayload(payload, "agentops-coordinator", "en", true);
   assert.match(nonInteractiveEn.text, /Next step: Review and add owner-approved on GitHub/);
   assert.match(interactiveEn.text, /Next step: Review the diff and approve, hold or close/);
-  const compactZh = buildDecisionCardPayload(payload, "cgl-agent-coordinator", "zh", true);
+  const compactZh = buildDecisionCardPayload(payload, "agentops-coordinator", "zh", true);
   assert.equal(compactZh.text.split("\n").length, 5);
   assert.doesNotMatch(compactZh.text, /👉 操作：|^Head:/m);
 });

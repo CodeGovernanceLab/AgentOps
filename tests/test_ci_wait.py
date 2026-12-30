@@ -10,7 +10,7 @@ class NoChecksTests(unittest.TestCase):
     def silent_pr(self, *, waited_minutes, approved=False, runs=(), rules=()):
         """A docs-only change that no workflow path filter matches."""
         since = al.iso(al.now() - al.timedelta(minutes=waited_minutes))
-        state = {"id": 42, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+        state = {"id": 42, "user": {"login": "agentops-coordinator[bot]", "type": "Bot"},
                  "body": f"{al.STATE_MARK}{json.dumps({'ci_waiting_head': SHA, 'ci_waiting_since': since})} -->\nx"}
         extra = {f"/repos/{REPO}/rules/branches/main": list(rules), f"/repos/{REPO}/issues/1/timeline": [
             {"event": "committed", "sha": SHA},

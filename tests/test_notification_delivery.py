@@ -72,7 +72,7 @@ class DailyTests(unittest.TestCase):
 
     def select(self):
         self.other = []
-        comment = {"user": {"type": "Bot", "login": "cgl-agent-coordinator[bot]"},
+        comment = {"user": {"type": "Bot", "login": "agentops-coordinator[bot]"},
                    "body": al.STATE_MARK + json.dumps(self.state) + " -->"}
         return digest.select_daily_red_digest_items([self.pull], comments_fn=lambda *_: [comment],
                                                     inspect_fn=self.checks.inspect, coordinator_items=self.other)

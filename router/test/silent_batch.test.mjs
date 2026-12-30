@@ -17,7 +17,7 @@ function makeEnv() {
     setAlarm: async () => {},
   } }, {});
   return {
-    ALLOWED_OWNERS: "acme", COORDINATOR_LOGIN: "cgl-agent-coordinator", TELEGRAM_BOT_TOKEN: "bot-token",
+    ALLOWED_OWNERS: "acme", COORDINATOR_LOGIN: "agentops-coordinator", TELEGRAM_BOT_TOKEN: "bot-token",
     TELEGRAM_CHAT_ID: "1001", TELEGRAM_WEBHOOK_SECRET: "hook-secret", TELEGRAM_OWNER_USER_ID: "42",
     OWNER_APPROVAL_PAT_ACME: "acme-pat",
     APPROVAL_BATCH_STORE: { idFromName: n => n, get: () => ({ fetch: (url, init) => store.fetch(new Request(url, init)) }) },
@@ -56,7 +56,7 @@ function comment(pr, { tier = "YELLOW", urgency = "immediate", deploy = false } 
     repository: { full_name: "acme/app", default_branch: "main" },
     issue: { number: pr, title: `Change ${pr}`, state: "open", labels: [], pull_request: {}, html_url: `https://github.com/acme/app/pull/${pr}` },
     comment: {
-      user: { login: "cgl-agent-coordinator[bot]", type: "Bot" },
+      user: { login: "agentops-coordinator[bot]", type: "Bot" },
       body: ["@boss needs a human: risk-gate: R2: needs owner-approved.", "", "**Owner Decision Card**",
         `- **Notification tier**: ${tier}`, "- **CI checks**: 4 passed, 0 failed",
         "- **Action / rollback**: Add `owner-approved` to approve; Autoland then merges.", "",
@@ -67,7 +67,7 @@ function comment(pr, { tier = "YELLOW", urgency = "immediate", deploy = false } 
 
 const silent = (env, world, pr, options) => deliverSilentCard(comment(pr, options), env, "en", world.fetchImpl);
 const urgent = (env, world, pr) => maybeBatchCard(env, buildDecisionCardPayload(
-  comment(pr, { tier: "RED" }), "cgl-agent-coordinator", "en", true), { fetchImpl: world.fetchImpl, locale: "en" });
+  comment(pr, { tier: "RED" }), "agentops-coordinator", "en", true), { fetchImpl: world.fetchImpl, locale: "en" });
 
 test("the second medium-risk card forms one silent batch and retires the first card's buttons", async () => {
   const env = makeEnv();

@@ -45,7 +45,7 @@ test("a closed PR answers on first tap and confirmation with no GitHub write", a
 
 test("telegramAlert: parses the card Autoland generates, honors login and owner allowlist", () => {
   const card = readFileSync(new URL("./fixtures/decision-card.md", import.meta.url), "utf8");
-  const ev = (login = "cgl-agent-coordinator[bot]", r = repo) => ({ action: "created", repository: r,
+  const ev = (login = "agentops-coordinator[bot]", r = repo) => ({ action: "created", repository: r,
     issue: { number: 7, title: "x".repeat(500), pull_request: {}, html_url: "https://github.com/o/r/pull/7" },
     comment: { user: { login, type: "Bot" }, body: card } });
   const m = telegramAlert("issue_comment", ev(), OWNERS, undefined, "", "zh");
@@ -70,14 +70,14 @@ test("telegramAlert: parses the card Autoland generates, honors login and owner 
   );
   assert.ok(m.split("\n").every((line) => line.length <= 280));
   // Logins compare case-insensitively; a custom login replaces the default.
-  assert.ok(telegramAlert("issue_comment", ev("CGL-Agent-Coordinator[bot]"), OWNERS));
+  assert.ok(telegramAlert("issue_comment", ev("AgentOps-Coordinator[bot]"), OWNERS));
   assert.equal(telegramAlert("issue_comment", ev(), OWNERS, "other-coordinator[bot]"), null);
   assert.ok(telegramAlert("issue_comment", ev("other-coordinator[bot]"), OWNERS, "Other-Coordinator[bot]"));
   // Repositories outside ALLOWED_OWNERS never alert.
   assert.equal(telegramAlert("issue_comment", ev(), "someone-else"), null);
   // An empty field does not swallow the next line.
   const gap = card.replace(/- \*\*CI checks\*\*: .*/, "- **CI checks**:");
-  const g = telegramAlert("issue_comment", { ...ev(), comment: { user: { login: "cgl-agent-coordinator[bot]", type: "Bot" }, body: gap } }, OWNERS);
+  const g = telegramAlert("issue_comment", { ...ev(), comment: { user: { login: "agentops-coordinator[bot]", type: "Bot" }, body: gap } }, OWNERS);
   assert.doesNotMatch(g, /CI: - \*\*AI review/);
 });
 
@@ -99,7 +99,7 @@ async function approvalFixture() {
     repository: repo,
     issue: { number: 42, title: "Adjust auth", pull_request: {}, html_url: "https://github.com/o/r/pull/42" },
     comment: {
-      user: { login: "cgl-agent-coordinator[bot]", type: "Bot" },
+      user: { login: "agentops-coordinator[bot]", type: "Bot" },
       body: [
         "@boss needs a human: merging this repository deploys; owner approval needed.",
         "",
@@ -114,7 +114,7 @@ async function approvalFixture() {
         `<!-- agentops-decision {"deploy":true,"head_sha":"${headSha}","pr":42,"repo":"o/r"} -->`,
       ].join("\n"),
     },
-  }, "cgl-agent-coordinator", "zh", true);
+  }, "agentops-coordinator", "zh", true);
   const kb = await buildInitialKeyboard(cardPayload, secret, nowSec);
   assert.ok(kb.inline_keyboard[0].every((b) => Buffer.byteLength(b.callback_data, "utf8") <= 64));
 

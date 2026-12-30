@@ -12,11 +12,11 @@ NEED = {"context": "risk-gate", "state": "failure", "creator": GHA,
 def evaluate(statuses, state=None, extra=None):
     comments = [receipt()]
     if state is not None:
-        comments.append({"id": 5, "user": {"login": "cgl-agent-coordinator[bot]", "type": "Bot"},
+        comments.append({"id": 5, "user": {"login": "agentops-coordinator[bot]", "type": "Bot"},
                          "body": f"{al.STATE_MARK}{json.dumps(state)} -->\nx"})
     pull = pr(labels=[{"name": "agent-approved"}])
     _, fake, result = run(routes(pull, [ok_run], statuses, comments=comments, extra=extra),
-                          cfg={"AGENTOPS_COORDINATOR_LOGIN": "cgl-agent-coordinator"})
+                          cfg={"AGENTOPS_COORDINATOR_LOGIN": "agentops-coordinator"})
     return result, [w for w in fake.writes if w[1].startswith(LABELS) and w[0] in ("POST", "DELETE")], fake
 
 

@@ -36,7 +36,7 @@ test("external PRs are detected accurately and never enter Autoland or Autofix t
   assert.deepEqual(autofixTargets("pull_request", { ...payload, action: "labeled", label: { name: "agent:needs-fix" } }, AUTHORS, "acme"), []);
 
   // Allowlisted authors, coordinator bot, drafts, and closed PRs are not treated as external.
-  for (const login of ["agentops-builder[bot]", "owner-user", "dependabot[bot]", "cgl-agent-coordinator[bot]"]) {
+  for (const login of ["agentops-builder[bot]", "owner-user", "dependabot[bot]", "agentops-coordinator[bot]"]) {
     assert.equal(isExternalPr({ ...payload.pull_request, user: { login } }, AUTHORS), false);
   }
   assert.equal(isExternalPr({ ...payload.pull_request, draft: true }, AUTHORS), false);

@@ -7,7 +7,7 @@ export function toggleReceipt(p, env) {
   const c = p.comment;
   const bot = (s) => String(s || "").toLowerCase().replace(/\[bot\]$/, "");
   if (p.action !== "created" || !c?.id || p.issue?.pull_request || !p.issue?.number) return null;
-  if (c.user?.type !== "Bot" || bot(c.user.login) !== bot(env.COORDINATOR_LOGIN || "cgl-agent-coordinator")) return null;
+  if (c.user?.type !== "Bot" || bot(c.user.login) !== bot(env.COORDINATOR_LOGIN || "agentops-coordinator")) return null;
   const author = p.issue.user;
   if (author?.type !== "Bot" || !String(env.BUILDER_LOGIN || "").split(/[\s,]+/).some(x => bot(x) === bot(author.login))) return null;
   const match = String(c.body || "").match(/^Autoland:\n[\s\S]*\n<!-- agentops-ops (\{.*\}) -->$/);

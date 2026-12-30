@@ -21,7 +21,7 @@ function makeCommentPayload(body, number = 55) {
       html_url: `https://github.com/acme/app/pull/${number}`,
     },
     comment: {
-      user: { login: "cgl-agent-coordinator[bot]", type: "Bot" },
+      user: { login: "agentops-coordinator[bot]", type: "Bot" },
       body,
     },
   };
@@ -42,7 +42,7 @@ test("RED card separates badge, subject and facts in both locales and keeps the 
     `<!-- agentops-decision {"deploy":false,"head_sha":"${HEAD_SHA}","pr":55,"repo":"acme/app","tier":"RED"} -->`,
   ].join("\n");
 
-  const zh = buildDecisionCardPayload(makeCommentPayload(body), "cgl-agent-coordinator", "zh", true);
+  const zh = buildDecisionCardPayload(makeCommentPayload(body), "agentops-coordinator", "zh", true);
   assert.equal(zh.tier, "RED");
   assert.equal(zh.canApprove, true);
   const zhLines = zh.text.split("\n");
@@ -59,11 +59,11 @@ test("RED card separates badge, subject and facts in both locales and keeps the 
     "- **Independent diff brief**: 放开了实盘开关；可能导致真实下单；建议暂缓",
     "- **Decision summary**: **B1 — hold lease.** Keeps the run lease until persisted.",
   );
-  const boldCard = buildDecisionCardPayload(makeCommentPayload(boldFallbackBody), "cgl-agent-coordinator", "zh", true);
+  const boldCard = buildDecisionCardPayload(makeCommentPayload(boldFallbackBody), "agentops-coordinator", "zh", true);
   assert.match(boldCard.text, /^改了什么：B1 — hold lease$/m);
   assert.doesNotMatch(boldCard.text, /\*\*/);
 
-  const en = buildDecisionCardPayload(makeCommentPayload(body), "cgl-agent-coordinator", "en", true);
+  const en = buildDecisionCardPayload(makeCommentPayload(body), "agentops-coordinator", "en", true);
   assert.deepEqual(en.text.split("\n"), [
     "🔴 RED · app #55",
     "Governance or trading update",
@@ -91,8 +91,8 @@ test("Escalated YELLOW cards are suppressed from immediate Telegram push (batche
     `<!-- agentops-decision {"deploy":false,"head_sha":"${HEAD_SHA}","pr":56,"repo":"acme/app","tier":"YELLOW"} -->`,
   ].join("\n");
 
-  assert.equal(buildDecisionCardPayload(makeCommentPayload(body, 56), "cgl-agent-coordinator", "zh", true), null);
-  assert.equal(buildDecisionCardPayload(makeCommentPayload(body, 56), "cgl-agent-coordinator", "en", true), null);
+  assert.equal(buildDecisionCardPayload(makeCommentPayload(body, 56), "agentops-coordinator", "zh", true), null);
+  assert.equal(buildDecisionCardPayload(makeCommentPayload(body, 56), "agentops-coordinator", "en", true), null);
 });
 
 test("GREEN card is suppressed and missing/uncertain tier defaults to RED", () => {
@@ -114,7 +114,7 @@ test("GREEN card is suppressed and missing/uncertain tier defaults to RED", () =
     "- **Notification tier**: MAYBE",
     "- **Action / rollback**: Add `owner-approved` to approve; Autoland then merges.",
   ].join("\n");
-  const fallback = buildDecisionCardPayload(makeCommentPayload(unknownBody, 58), "cgl-agent-coordinator", "en", false);
+  const fallback = buildDecisionCardPayload(makeCommentPayload(unknownBody, 58), "agentops-coordinator", "en", false);
   assert.equal(fallback.tier, "RED");
   assert.match(fallback.text, /^🔴 RED · app #58/);
   assert.match(fallback.text, /Classification uncertain \(defaulted to RED\)/);
@@ -141,7 +141,7 @@ test("Two-step confirmation Cancel strips confirmation banner cleanly in both lo
     "",
     `<!-- agentops-decision {"deploy":false,"head_sha":"${HEAD_SHA}","pr":59,"repo":"acme/app","tier":"RED"} -->`,
   ].join("\n");
-  const card = buildDecisionCardPayload(makeCommentPayload(body, 59), "cgl-agent-coordinator", "zh", true);
+  const card = buildDecisionCardPayload(makeCommentPayload(body, 59), "agentops-coordinator", "zh", true);
   const kb = await buildInitialKeyboard(card, secret, nowSec);
   const tgCalls = [];
   const fakeFetch = async (url, init) => {
@@ -180,13 +180,13 @@ test("YELLOW cap-hit escalations are suppressed from immediate Telegram push (da
     "",
     `<!-- agentops-decision {"deploy":false,"head_sha":"${HEAD_SHA}","pr":60,"repo":"acme/app","tier":"YELLOW"} -->`,
   ].join("\n");
-  assert.equal(buildDecisionCardPayload(makeCommentPayload(dailyBody, 60), "cgl-agent-coordinator", "zh", true), null);
+  assert.equal(buildDecisionCardPayload(makeCommentPayload(dailyBody, 60), "agentops-coordinator", "zh", true), null);
 
   const budgetBody = dailyBody.replace(
     "YELLOW daily review cap reached (10/10); escalating to Owner without retry.",
     "YELLOW monthly review budget ceiling reached ($5.00/$5.00); escalating to Owner without retry.",
   );
-  assert.equal(buildDecisionCardPayload(makeCommentPayload(budgetBody, 61), "cgl-agent-coordinator", "en", true), null);
+  assert.equal(buildDecisionCardPayload(makeCommentPayload(budgetBody, 61), "agentops-coordinator", "en", true), null);
 });
 
 test("RED PR card with failing/pending CI or ci_passed=false is suppressed, while urgent production incidents still alert", () => {
@@ -201,12 +201,12 @@ test("RED PR card with failing/pending CI or ci_passed=false is suppressed, whil
     "",
     `<!-- agentops-decision {"ci_passed":false,"deploy":true,"head_sha":"${HEAD_SHA}","pr":62,"repo":"acme/app","tier":"RED","urgency":"immediate"} -->`,
   ].join("\n");
-  assert.equal(buildDecisionCardPayload(makeCommentPayload(failingCiBody, 62), "cgl-agent-coordinator", "zh", true), null);
+  assert.equal(buildDecisionCardPayload(makeCommentPayload(failingCiBody, 62), "agentops-coordinator", "zh", true), null);
 
   const pendingCiBody = failingCiBody
     .replace("- **CI checks**: 3 passed, 1 failed", "- **CI checks**: pending")
     .replace('"ci_passed":false,', "");
-  assert.equal(buildDecisionCardPayload(makeCommentPayload(pendingCiBody, 63), "cgl-agent-coordinator", "en", true), null);
+  assert.equal(buildDecisionCardPayload(makeCommentPayload(pendingCiBody, 63), "agentops-coordinator", "en", true), null);
 
   // Urgent production / funds-path workflow incident still alerts immediately (unaffected by PR card CI gate).
   const wfPayload = {
@@ -222,7 +222,7 @@ test("RED PR card with failing/pending CI or ci_passed=false is suppressed, whil
       html_url: "https://github.com/QuantStrategyLab/InteractiveBrokersPlatform/actions/runs/9001",
     },
   };
-  const incident = telegramAlert("workflow_run", wfPayload, "QuantStrategyLab", "cgl-agent-coordinator", "", "zh");
+  const incident = telegramAlert("workflow_run", wfPayload, "QuantStrategyLab", "agentops-coordinator", "", "zh");
   assert.ok(incident);
   assert.match(incident, /生产运行告警/);
 });
@@ -240,7 +240,7 @@ test("Chinese RED card shows AI caution in the risk line ONLY for concrete diff 
     "- **Action / rollback**: Add `owner-approved` to approve; Autoland then merges. Rollback via single `git revert` of squash commit.",
     "",
     `<!-- agentops-decision {"ci_passed":true,"deploy":true,"head_sha":"${HEAD_SHA}","pr":64,"repo":"acme/app","tier":"RED","urgency":"immediate"} -->`,
-  ].join("\n"), 64), "cgl-agent-coordinator", "zh", true);
+  ].join("\n"), 64), "agentops-coordinator", "zh", true);
 
   // 1) Generic hold/CI/risk-gate comment in part 3 -> suppressed; the heading and two facts stay.
   const ciNoise = makeZhCard("新增部署审批环境；仅影响发布流程，可一键回滚；建议先暂缓，等 risk-gate 和 CI 全绿");

@@ -13,7 +13,7 @@ class BaseUpdateTests(unittest.TestCase):
     base = "d" * 40
     preview = "f" * 40
     update = ("PUT", f"/repos/{REPO}/pulls/1/update-branch", {"expected_head_sha": SHA})
-    bot = {"login": "cgl-agent-coordinator[bot]", "type": "Bot"}
+    bot = {"login": "agentops-coordinator[bot]", "type": "Bot"}
     outdated = "Base branch advanced since this head was built; update the branch first"
 
     def test_save_state_compares_the_whole_body_and_keeps_cache_current(self):

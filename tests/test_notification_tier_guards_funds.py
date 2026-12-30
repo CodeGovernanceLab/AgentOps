@@ -11,7 +11,7 @@ from tests.test_notification_tiers import REPO, SHA, SHA2
 
 
 PR = {"head": {"ref": "topic", "sha": SHA}}
-BUILDER = {"type": "Bot", "login": "cgl-agent-builder[bot]"}
+BUILDER = {"type": "Bot", "login": "agentops-builder[bot]"}
 AUTOFIX = {"type": "Bot", "login": "agentops-autofix[bot]"}
 OWNER = {"type": "User", "login": "owner"}
 EARLIER = "2026-01-01T00:00:00Z"
@@ -55,7 +55,7 @@ class SupervisionProofTests(unittest.TestCase):
         self.check([push(dict(BUILDER, login="[bot]"))], False, "[bot]")
         self.check([push(AUTOFIX)], False, AUTOFIX["login"], builder_login=AUTOFIX["login"],
                    pol={"unattended_authors": ["other"]})
-        self.check([push()], False, BUILDER["login"], pol={"unattended_authors": ["app/cgl-agent-builder"]})
+        self.check([push()], False, BUILDER["login"], pol={"unattended_authors": ["app/agentops-builder"]})
         for actor in (None, {}, {"type": "Bot"}, {"login": "owner"}, dict(OWNER, type="Organization")):
             with self.subTest(actor=actor):
                 self.check([push(actor)], False, owner_login="owner")

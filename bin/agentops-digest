@@ -62,7 +62,7 @@ def waiting_timed_out(st, head, now, hours):
 
 def select_daily_red_digest_items(
     prs, *, comments_fn, inspect_fn, coordinator_items=None,
-    coordinator_login="cgl-agent-coordinator", now=None, ci_wait_timeout_hours=2.0,
+    coordinator_login="agentops-coordinator", now=None, ci_wait_timeout_hours=2.0,
 ):
     """Return only live approvals. Send CI timeouts and stalled work to a separate queue."""
     now = now or dt.datetime.now(dt.timezone.utc)
@@ -401,7 +401,7 @@ def main() -> int:
         print("AGENTOPS_OWNERS is empty", file=sys.stderr)
         return 1
     stalled_hours = int(os.environ.get("AGENTOPS_STALLED_HOURS", "24"))
-    coordinator_login = os.environ.get("AGENTOPS_COORDINATOR_LOGIN", "cgl-agent-coordinator").strip()
+    coordinator_login = os.environ.get("AGENTOPS_COORDINATOR_LOGIN", "agentops-coordinator").strip()
     locale = os.environ.get("AGENTOPS_TELEGRAM_LOCALE", "en").strip().lower()
     dry_run = os.environ.get("AGENTOPS_DRY_RUN", "").lower() in ("1", "true", "yes")
     all_prs, repositories = [], []
