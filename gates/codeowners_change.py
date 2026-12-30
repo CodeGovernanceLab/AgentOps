@@ -32,6 +32,24 @@ def _is_removed_exact_path(pattern: str, removed_paths: set[str]) -> bool:
     return "/" in pattern and pattern.lstrip("/") in removed_paths
 
 
+def without_stale_rules(base: str, head: str, trees: list) -> str:
+    """The base CODEOWNERS without the dropped rules for one path that exists in none of the Git trees.
+
+    Such a rule protects nothing, so removing it loosens nothing. Without complete trees every rule stays.
+    """
+    if not trees or not all(isinstance(t, dict) and t.get("truncated") is False and t.get("tree") for t in trees):
+        return base
+    kept = set(head.splitlines())
+    known = {str(entry.get("path")) for tree in trees for entry in tree["tree"]}
+
+    def stale(line: str) -> bool:
+        pattern = (line.split() or [""])[0]
+        exact = "/" in pattern.rstrip("/") and not any(ch in pattern for ch in "*?[\\#")
+        return exact and pattern.strip("/") not in known
+
+    return "\n".join(line for line in base.splitlines() if line in kept or not stale(line))
+
+
 def _index_codeowners(
     base_rules: list[tuple[str, set[str]]], head_rules: list[tuple[str, set[str]]]
 ) -> tuple[dict[str, set[str]], dict[str, set[str]], str]:

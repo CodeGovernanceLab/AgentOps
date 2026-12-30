@@ -2123,17 +2123,17 @@ class Coordinator:
         """Classify PR into RED / YELLOW / GREEN using governance-native signals only."""
         files = pr_files if pr_files is not None else (gh.pages(f"/repos/{repo}/pulls/{n}/files") or [])
         all_comments = comments if comments is not None else (gh.pages(f"/repos/{repo}/issues/{n}/comments") or [])
-        head_info = pr.get("head") or {}
-        head_sha, head_ref = head_info.get("sha") or "", head_info.get("ref") or ""
+        head_sha, head_ref = ((pr.get("head") or {}).get(key) or "" for key in ("sha", "ref"))
         base_info = pr.get("base") or {}
-        base_ref = base_info.get("sha") or base_info.get("ref") or ""
+        base_ref, tree_refs = base_info.get("sha") or base_info.get("ref") or "", (base_info.get("ref"), head_sha)
 
         def read(path, side):
             ref = head_sha if side == "head" else base_ref
             return self.file_text(gh, repo, path, ref) if ref else None
 
         overrides_path = self.overrides_path if repo.lower() == (self.overrides_repo or "").lower() else ""
-        base_contents, head_contents = rule_file_contents(files, read, overrides_path)
+        base_contents, head_contents = rule_file_contents(files, read, overrides_path, lambda: [
+            gh.get(f"/repos/{repo}/git/trees/{urllib.parse.quote(str(ref), safe='')}?recursive=1") for ref in tree_refs])
         touched_paths = list(dict.fromkeys(
             str(f.get(key)) for f in files for key in ("filename", "previous_filename") if f.get(key)))
         files = with_full_patches(files, read)

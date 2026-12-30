@@ -441,7 +441,8 @@ governance files from the release that judges them by effect; before that they s
   `governance/merge_gate.py`, `CODEOWNERS`) are evaluated against base vs. head
   content: any loosening or uncertain edit is `RED` (always Owner); provably
   tightening-only or docs-only edits are `YELLOW` (merged once the hard
-  gates pass).
+  gates pass). Dropping a `CODEOWNERS` rule for one path that exists
+  neither on the target branch nor in the pull request loosens nothing.
 - State comments (`<!-- agentops-state ... -->`) count **only** from the Coordinator bot account;
   forged copies from any other user or bot are ignored. Claims are posted by the
   Builder or Autofix bot to coordinate cooperating agents and are not a security

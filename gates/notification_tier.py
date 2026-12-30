@@ -1021,7 +1021,7 @@ class _Classification:
             if not name:
                 self.mark(TIER_RED, "uncertain classification: file entry missing filename", "uncertain", uncertain=True)
                 continue
-            if not _patch_is_complete(file):
+            if (self.funds or file.get("status") != "removed") and not _patch_is_complete(file):  # a deletion: only its path counts
                 self.mark(TIER_RED, f"uncertain classification: incomplete diff patch for `{name}`", "uncertain", uncertain=True)
             self.check_file(file, name, base.get(name), head.get(name), overrides_path, gate_sync)
 

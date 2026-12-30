@@ -140,6 +140,11 @@ class TierGuards(unittest.TestCase):
         for changes in ({"patch": None}, {"additions": 2}, {"deletions": 1}):
             self.check([dict(CODE, **changes)], "RED", "ordinary_code", "uncertain", uncertain=True)
         self.green([CODE])
+        # Of a deleted file only the path counts, except where trading rules read the removed lines.
+        gone = dict(CODE, status="removed", additions=0, deletions=90000, patch=None)
+        self.green([gone])
+        self.check([gone], "RED", "ordinary_code", "uncertain", uncertain=True, pol={"funds_path_repo": True})
+        self.check([dict(gone, filename=".gitleaks.toml")], "RED", "rule_loosening")
         self.check([dict(DOC, patch="")], "RED", "coordinator_self", "ordinary_docs",
                    "uncertain", uncertain=True, is_coordinator_repo=True)
 
