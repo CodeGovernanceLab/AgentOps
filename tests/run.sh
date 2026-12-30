@@ -128,8 +128,8 @@ fixture BLOCKED success '[{"context":"ai-review","state":"success","description"
 sed -i 's/"labels":\[\]/"labels":[{"name":"pre-agent-approved"}]/' "$tmp/fx/view.json"
 land >/dev/null || true; nt grep -q '^merge' "$tmp/fx/actions.log"
 
-# content boundary: no IPv4 addresses or private key material in tracked files
-nt git grep -nE '([0-9]{1,3}\.){3}[0-9]{1,3}' -- ':!tests/run.sh' ':!.github/'
+# content boundary (the leak rules name documentation ranges and published constants): no IPv4 addresses or private key material in tracked files
+nt git grep -nE '([0-9]{1,3}\.){3}[0-9]{1,3}' -- ':!tests/run.sh' ':!.github/' ':!guards/leak_rules.py' ':!tests/test_leak_guard.py'
 nt git grep -n 'PRIVATE KEY-----' -- ':!tests/run.sh'
 
 # coordinator evaluator and task tools (Python, stdlib only)

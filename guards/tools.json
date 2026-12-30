@@ -1,0 +1,11 @@
+{
+  "claude": {"home": ".claude", "rules": "CLAUDE.md", "home_env": "CLAUDE_CONFIG_DIR", "config": "settings.json", "format": "groups",
+             "event": "PreToolUse", "matchers": ["Bash", "mcp_.*"], "timeout": 10},
+  "codex": {"home": ".codex", "rules": "AGENTS.md", "home_env": "CODEX_HOME", "config": "hooks.json", "format": "groups",
+            "event": "PreToolUse", "matchers": ["Bash", "mcp_.*"], "timeout": 10},
+  "antigravity": {"home": ".gemini/config", "rules": "AGENTS.md", "config": "hooks.json", "format": "named",
+                  "event": "PreToolUse", "matchers": ["run_command", "invoke_subagent", "send_message", "mcp_.*"],
+                  "timeout": 10},
+  "cursor": {"home": ".cursor", "config": "hooks.json", "format": "flat",
+             "event": "beforeShellExecution", "timeout": 10}
+}
