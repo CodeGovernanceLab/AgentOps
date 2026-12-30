@@ -44,13 +44,14 @@ export async function gh(fetchImpl, method, path, token, body) {
   return res.status === 204 ? null : res.json();
 }
 
-export async function installationTokenForRepo(env, repoFullName, permissions, fetchImpl = fetch) {
+// `also` names more repositories of the same owner that the one token may read.
+export async function installationTokenForRepo(env, repoFullName, permissions, fetchImpl = fetch, also = []) {
   const [owner, name] = String(repoFullName || "").split("/");
   if (!owner || !name) throw new Error("invalid repo");
   const jwt = await appJwt(env.COORDINATOR_APP_ID, env.COORDINATOR_PRIVATE_KEY);
   const inst = await gh(fetchImpl, "GET", `/repos/${owner}/${name}/installation`, jwt);
   const tok = await gh(fetchImpl, "POST", `/app/installations/${inst.id}/access_tokens`, jwt, {
-    repositories: [name],
+    repositories: [...new Set([name, ...also])],
     permissions,
   });
   return { owner, name, token: tok.token };

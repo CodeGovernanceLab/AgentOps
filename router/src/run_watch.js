@@ -89,12 +89,40 @@ async function readRules(env, fetchImpl) {
   ));
 }
 
-async function plannedRuns(env, repo, file, fetchImpl) {
-  const { token } = await installationTokenForRepo(env, repo, { actions: "read" }, fetchImpl);
-  const pages = await Promise.all(["schedule", "workflow_dispatch"].map((event) => (
-    gh(fetchImpl, "GET", `/repos/${repo}/actions/workflows/${file}/runs?event=${event}&per_page=100`, token)
+const ownerOf = (repo) => repo.split("/")[0].toLowerCase();
+
+// A free Worker may make 50 outside calls per wake-up, and the hourly pass needs some of them.
+// So there is one token per owner instead of one per workflow; if a repository in it cannot be
+// reached, each one is asked for alone, so that it does not hide the others.
+function tokensPerOwner(env, entries, fetchImpl) {
+  const tokens = new Map();
+  const tokenOf = async (repo, names) => (
+    await installationTokenForRepo(env, repo, { actions: "read" }, fetchImpl, names)
+  ).token;
+  return async (repo) => {
+    const owner = ownerOf(repo);
+    if (!tokens.has(owner)) {
+      const names = entries.filter((entry) => ownerOf(entry.repo) === owner).map((entry) => entry.repo.split("/")[1]);
+      tokens.set(owner, await tokenOf(repo, names).catch(() => ""));
+    }
+    return tokens.get(owner) || tokenOf(repo);
+  };
+}
+
+async function readRuns({ repo, file }, token, filters, fetchImpl) {
+  const pages = await Promise.all(filters.map((filter) => (
+    gh(fetchImpl, "GET", `/repos/${repo}/actions/workflows/${file}/runs?${filter}per_page=100`, token)
   )));
   return pages.flatMap((page) => page.workflow_runs);
+}
+
+// One call is enough while all is well. Before a report, look again without the runs of other
+// events, which could hide an older planned start.
+async function findingsFor(env, entry, token, nowMs, fetchImpl) {
+  const seen = (title, startedMs) => newestStart(env, entry, title, startedMs, nowMs);
+  const evaluate = async (filters) => evaluateRuns(await readRuns(entry, token, filters, fetchImpl), entry.rule, nowMs, seen);
+  const findings = await evaluate([""]);
+  return findings.some(({ bad }) => bad) ? evaluate(["event=schedule&", "event=workflow_dispatch&"]) : findings;
 }
 
 async function newestStart(env, { repo, file }, title, startedMs, nowMs) {
@@ -121,13 +149,12 @@ async function report(env, { repo, file }, finding, nowMs, send) {
 export async function checkRunWatch(env, nowMs, send, fetchImpl = fetch) {
   const owners = String(env.ALLOWED_OWNERS || "").toLowerCase().split(/[\s,]+/).filter(Boolean);
   let firstError;
-  for (const entry of await readRules(env, fetchImpl)) {
+  const entries = await readRules(env, fetchImpl);
+  const tokenFor = tokensPerOwner(env, entries, fetchImpl);
+  for (const entry of entries) {
     try {
-      const { repo, file, rule } = entry;
-      if (!owners.includes(repo.split("/")[0].toLowerCase()) || !validRule(file, rule)) throw new Error("invalid run_watch entry");
-      const runs = await plannedRuns(env, repo, file, fetchImpl);
-      const seen = (title, startedMs) => newestStart(env, entry, title, startedMs, nowMs);
-      for (const finding of await evaluateRuns(runs, rule, nowMs, seen)) {
+      if (!owners.includes(ownerOf(entry.repo)) || !validRule(entry.file, entry.rule)) throw new Error("invalid run_watch entry");
+      for (const finding of await findingsFor(env, entry, await tokenFor(entry.repo), nowMs, fetchImpl)) {
         await report(env, entry, finding, nowMs, send);
       }
     } catch (err) {
