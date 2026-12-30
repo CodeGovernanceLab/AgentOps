@@ -395,9 +395,9 @@ governance files from the release that judges them by effect; before that they s
   the default branch is older than that (`gates/timers.py`). Make sure that a manual run
   with these inputs behaves like a scheduled one. `disabled_manually` workflows are skipped;
   `disabled_inactivity` is reported as a timer problem (`autoland-health`). Where a late
-  GitHub `schedule` run does harm, remove it and register the workflow in
-  `TIMER_MANAGED_WORKFLOW_ENTRIES` (`router/src/alert_registries.js`) or `TIMER_WORKFLOWS`
-  so failures alert with zero `event=schedule` history (`router/src/workflow_alerts.js`).
+  GitHub `schedule` run does harm, remove it: the entry under `timers` is enough for
+  the router to alert on failures with zero `event=schedule` history
+  (`router/src/workflow_alerts.js`).
 - A run that never starts, or waits for an offline runner, sends no webhook. For workflows
   under `run_watch` in Owner overrides, the router checks once daily (09:07 UTC) without a
   runner (`max_open_hours`, `max_age_days`), alerting, reminding weekly, and reporting
