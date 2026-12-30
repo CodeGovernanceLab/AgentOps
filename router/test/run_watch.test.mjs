@@ -45,8 +45,8 @@ function github({ runs = HEALTHY, overrides = { "acme/app": { run_watch: { "scan
       return Response.json({ content: Buffer.from(JSON.stringify(overrides)).toString("base64") });
     }
     if (failRepo && url.includes(failRepo)) return new Response("{}", { status: 502 });
-    assert.match(url, /\/actions\/workflows\/scan\.yml\/runs\?event=/);
-    return Response.json({ workflow_runs: runs.filter((r) => url.includes(`event=${r.event}&`)) });
+    assert.match(url, /\/actions\/workflows\/scan\.yml\/runs\?(event=\w+&)?per_page=100$/);
+    return Response.json({ workflow_runs: runs.filter((r) => !url.includes("event=") || url.includes(`event=${r.event}&`)) });
   };
 }
 
@@ -143,6 +143,35 @@ test("one bad entry fails the check but does not hide the others", async () => {
     await assert.rejects(checkRunWatch(env, NOW, async (_env, text) => sent.push(text), github(options)), /502|invalid run_watch/);
     assert.equal(sent.length, 1);
   }
+});
+
+test("a healthy round makes one call per workflow and one token per owner", async () => {
+  const names = Array.from({ length: 30 }, (_, i) => `app${i}`);
+  const overrides = Object.fromEntries(names.map((name) => [`acme/${name}`, { run_watch: { "scan.yml": RULE } }]));
+  const calls = [];
+  const answer = github({ overrides });
+  const round = (refuse = () => false) => checkRunWatch(env, NOW, async () => {}, async (url, init) => {
+    calls.push({ url, body: init.body });
+    return refuse(url, init) ? new Response("{}", { status: 422 }) : answer(url);
+  });
+  await round();
+  assert.equal(calls.length, 3 + 2 + names.length);
+  assert.deepEqual(JSON.parse(calls[4].body), { repositories: names, permissions: { actions: "read" } });
+  // A repository that left the installation spoils the common token: ask for each one alone.
+  const gone = (_url, init) => JSON.parse(init.body || "{}").repositories?.includes("app7");
+  calls.length = 0;
+  await assert.rejects(round(gone), /422/);
+  assert.equal(calls.filter(({ url }) => url.includes("/actions/")).length, names.length - 1);
+});
+
+test("runs of other events cannot hide a planned start", async () => {
+  watched();
+  const planned = run(3, "weekly");
+  const answer = github({ runs: [planned, run(20, "monthly")] });
+  const crowded = async (url) => (/runs\?per_page/.test(url) ? Response.json({ workflow_runs: [run(1, "push", { event: "push" })] }) : answer(url));
+  const sent = [];
+  await checkRunWatch(env, NOW, async (_env, text) => sent.push(text), crowded);
+  assert.deepEqual(sent, []);
 });
 
 test("the router checks once a day and reports a check that cannot run", async () => {
