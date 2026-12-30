@@ -248,14 +248,14 @@ test("sendTelegramAlert and fetch: forwards workflow_run failure without failing
   const envQsl = { ...env, ALLOWED_OWNERS: `${OWNERS},QuantStrategyLab` };
   const body = JSON.stringify({
     action: "completed",
-    repository: { full_name: "QuantStrategyLab/CharlesSchwabPlatform", default_branch: "main" },
+    repository: { full_name: "QuantStrategyLab/LongBridgePlatform", default_branch: "main" },
     workflow_run: {
       name: "Execution Report Heartbeat",
       path: ".github/workflows/execution-report-heartbeat.yml",
       event: "schedule",
       conclusion: "failure",
       head_branch: "main",
-      html_url: "https://github.com/QuantStrategyLab/CharlesSchwabPlatform/actions/runs/3",
+      html_url: "https://github.com/QuantStrategyLab/LongBridgePlatform/actions/runs/3",
     },
   });
   const req = new Request("https://router.example/", { method: "POST", body, headers: { "x-github-event": "workflow_run", "x-hub-signature-256": sign("w", body) } });

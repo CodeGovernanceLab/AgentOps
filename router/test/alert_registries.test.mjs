@@ -17,10 +17,9 @@ import {
   shouldAlertWorkflowRun,
 } from "../src/index.js";
 
-test("TRADING_PATH_WORKFLOWS is an explicit 6-entry registry (no regex, excludes workflow_dispatch diagnostics)", () => {
-  assert.equal(TRADING_PATH_WORKFLOW_ENTRIES.length, 6);
+test("TRADING_PATH_WORKFLOWS is an explicit 5-entry registry (no regex, excludes workflow_dispatch diagnostics)", () => {
+  assert.equal(TRADING_PATH_WORKFLOW_ENTRIES.length, 5);
   for (const [repo, file, event] of [
-    ["QuantStrategyLab/CharlesSchwabPlatform", "execution-report-heartbeat.yml", "schedule"],
     ["QuantStrategyLab/FirstradePlatform", "execution-report-heartbeat.yml", "schedule"],
     ["QuantStrategyLab/InteractiveBrokersPlatform", "execution-report-heartbeat.yml", "schedule"],
     ["QuantStrategyLab/LongBridgePlatform", "execution-report-heartbeat.yml", "schedule"],

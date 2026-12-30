@@ -41,11 +41,6 @@ function buildRegistryMap(entries) {
 // Explicit trading-path workflows (threshold = 1 failure). Never a name regex.
 export const TRADING_PATH_WORKFLOW_ENTRIES = Object.freeze([
   {
-    repo: "QuantStrategyLab/CharlesSchwabPlatform",
-    file: "execution-report-heartbeat.yml",
-    reason: "Schwab live execution report heartbeat",
-  },
-  {
     repo: "QuantStrategyLab/FirstradePlatform",
     file: "execution-report-heartbeat.yml",
     reason: "Firstrade live execution report heartbeat",
