@@ -155,6 +155,8 @@ def login_change(paths: list[str], changed: list[str]) -> str:
 
 _KEY_FILE_RE = re.compile(
     r"(?:^|/)\.env(?:[._-](?!(?:example|sample|template)$).*)?$|\.(?:pem|key|p12|pfx|jks|keystore)$", re.I)
+# The rules of the secret scan name what they search for, for example an identity pool. They grant nothing.
+_SCAN_RULES_RE = re.compile(r"(?:^|/)\.gitleaks\.toml$")
 _SCRIPT_RE = re.compile(r"\.(?:sh|bash|ps1|go|rs|rb|php|sql|c|cc|cpp|h|m|mm)$", re.I)
 
 
@@ -166,7 +168,8 @@ def grants_access(paths: list[str], added: list[str], status: str = "") -> str:
         return "adds or changes the key file"
     if plain_names(paths) or paths and all(TEST_PATH_RE.search(p) or p.startswith("docs/") for p in paths):
         return ""
-    if any(IAM_DIFF_RE.search(line) for line in added):
+    scan_rules = bool(paths) and all(_SCAN_RULES_RE.search(p) for p in paths)
+    if not scan_rules and any(IAM_DIFF_RE.search(line) for line in added):
         return "grants cloud access in"
     code = all(rx.search(p) for p in paths for rx in [SOURCE_EXT_RE if SOURCE_EXT_RE.search(p) else _SCRIPT_RE])
     if not code and any(SECRETS_IAM_PATH_RE.search(_norm_path(p)) for p in paths):
