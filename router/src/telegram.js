@@ -182,7 +182,8 @@ function worstCase(reason, locale, deploy) {
   if (/yellow|reviewer/i.test(reason)) {
     return zh ? "审查未解决的问题可能随代码合入" : "Unresolved review findings could reach the default branch";
   }
-  return pick(REASON_MAP, reason, locale, sentence(reason) || (zh ? "影响尚未确定" : "Impact is uncertain"));
+  // The reason is English; a Chinese card must not show it.
+  return pick(REASON_MAP, reason, locale, zh ? "影响尚未确定，请先看差异" : sentence(reason) || "Impact is uncertain");
 }
 
 function decisionSummary(brief, title, review, reason, locale, deploy) {
