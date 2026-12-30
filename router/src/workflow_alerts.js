@@ -8,6 +8,7 @@ import {
   workflowRegistryKey,
 } from "./alert_registries.js";
 import { gh, installationTokenForRepo } from "./github.js";
+import { readOwnerOverrides } from "./owner_overrides.js";
 import { displayLine, formatWorkflowAlert, formatWorkflowRecovery, resolveLocale, workflowFailure } from "./telegram.js";
 
 export const ALERT_WORKFLOW_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure"]);
@@ -309,9 +310,22 @@ async function withTimerRunAsScheduled(env, p, fetchImpl) {
   if (!target) return p;
   const workflowPath = target.run.path || target.run.workflow_path || "";
   if (isTimerManagedWorkflow(env, target.repo, workflowPath)) return scheduled;
-  // Agents also start diagnostics through a bot. Those workflows have no schedule.
+  // Agents also start diagnostics through a bot. Those workflows have no schedule and no timer.
   const planned = await listRuns(env, target, ["&event=schedule"], fetchImpl);
-  return planned && !planned.length ? p : scheduled;
+  return planned && !planned.length && !(await hasOwnerTimer(env, target.repo, workflowPath, fetchImpl)) ? p : scheduled;
+}
+
+// A workflow under `timers` in the private Owner settings is a scheduled job, whether or not
+// GitHub also has a schedule for it. Unreadable settings count as "yes": better one alert too many.
+async function hasOwnerTimer(env, repo, workflowPath, fetchImpl) {
+  try {
+    const overrides = await readOwnerOverrides(env, fetchImpl);
+    const policy = Object.entries(overrides).find(([name]) => name.toLowerCase() === repo.toLowerCase())?.[1];
+    return Object.keys(policy?.timers || {}).some((file) => normalizeWorkflowFile(file) === normalizeWorkflowFile(workflowPath));
+  } catch (err) {
+    console.error("owner settings lookup failed:", String(err));
+    return true;
+  }
 }
 
 async function workflowHistory(env, target, fetchImpl) {

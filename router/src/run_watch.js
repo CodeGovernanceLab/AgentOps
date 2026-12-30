@@ -12,6 +12,7 @@
 import { batchStoreClient } from "./batch_store.js";
 import { evaluateCronSignal } from "./cron_signal.js";
 import { gh, installationTokenForRepo } from "./github.js";
+import { readOwnerOverrides } from "./owner_overrides.js";
 import { displayLine, resolveLocale } from "./telegram.js";
 import { asScheduled, formatAutolandCheck } from "./workflow_alerts.js";
 
@@ -83,13 +84,7 @@ export function formatRunWatch(repo, file, finding, nowMs, localeRaw) {
 }
 
 async function readRules(env, fetchImpl) {
-  const owner = String(env.DISPATCH_REPO || "").split("/")[0];
-  const repo = env.POLICY_OVERRIDES_REPO || `${owner}/AgentOpsRecords`;
-  const { token } = await installationTokenForRepo(env, repo, { contents: "read" }, fetchImpl);
-  const file = await gh(fetchImpl, "GET", `/repos/${repo}/contents/autoland/policy-overrides.json`, token);
-  const bytes = Uint8Array.from(atob(file.content.replace(/\s/g, "")), (c) => c.charCodeAt(0));
-  const overrides = JSON.parse(new TextDecoder().decode(bytes));
-  return Object.entries(overrides).flatMap(([name, policy]) => (
+  return Object.entries(await readOwnerOverrides(env, fetchImpl)).flatMap(([name, policy]) => (
     Object.entries(policy?.run_watch || {}).map(([workflow, rule]) => ({ repo: name, file: workflow, rule }))
   ));
 }

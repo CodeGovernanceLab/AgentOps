@@ -91,7 +91,7 @@ export const IMMEDIATE_SCHEDULE_WORKFLOW_ENTRIES = Object.freeze([
 export const IMMEDIATE_SCHEDULE_WORKFLOWS = buildRegistryMap(IMMEDIATE_SCHEDULE_WORKFLOW_ENTRIES);
 
 // Explicit timer-managed workflows (started via workflow_dispatch by a bot, may have no `schedule` history).
-// Private repositories managed by timers can also be configured via the router `TIMER_WORKFLOWS` env var.
+// Workflows under `timers` in the private Owner settings need no entry here.
 export const TIMER_MANAGED_WORKFLOW_ENTRIES = Object.freeze([
   {
     repo: "CodeGovernanceLab/AgentOps",
