@@ -1,5 +1,4 @@
 // Fake GitHub, Telegram and batch store for the tests of the batch card.
-import test from "node:test";
 import { buildDecisionCardPayload, handleTelegramWebhook } from "../src/index.js";
 import { ApprovalBatchStore } from "../src/batch_store.js";
 import { maybeBatchCard } from "../src/batch.js";
