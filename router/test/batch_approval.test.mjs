@@ -269,20 +269,21 @@ test("each item is validated just before its own write (no approval on data that
   assert.match(lastEdit(done.calls).text, /app #2 Skipped: on hold/);
 });
 
-test("an approval GitHub refused gets a new card that works, the others do not", async () => {
+for (const [what, bad, good, why] of [["GitHub refused", { refuse: true }, { refuse: false }, "approval write failed"],
+  ["with a check not green", { ci: "red" }, { ci: "green" }, "CI is not green"]]) test(`an approval ${what} gets a new card that works, the others do not`, async () => {
   const { world, env } = await setupTwo();
   const confirmAll = async (markup) => {
     const s = await tap(env, world, findBtn(markup, /Approve all/).callback_data);
     return tap(env, world, findBtn(lastEdit(s.calls).reply_markup, /Confirm/).callback_data);
   };
-  world.prs.get("acme/app#2").refuse = true;
+  Object.assign(world.prs.get("acme/app#2"), bad);
   const first = await confirmAll(batchMessage(world).reply_markup);
-  assert.match(lastEdit(first.calls).text, /app #1 Approved[^]*app #2 Skipped: approval write failed/);
+  assert.match(lastEdit(first.calls).text, new RegExp("app #1 Approved[^]*app #2 Skipped: " + why));
   const cards = first.calls.filter(([m]) => m === "sendMessage");
   assert.equal(cards.length, 1);
   assert.match(cards[0][1].text, /1 PR/);
   assert.doesNotMatch(cards[0][1].text, /app #1 /);
-  world.prs.get("acme/app#2").refuse = false;
+  Object.assign(world.prs.get("acme/app#2"), good);
   const second = await confirmAll(cards[0][1].reply_markup);
   assert.deepEqual(world.writes.map((w) => w.pr), [1, 2]);
   assert.equal(second.calls.filter(([m]) => m === "sendMessage").length, 0);

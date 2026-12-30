@@ -25,6 +25,8 @@ from gates.tier_patterns import (
 
 _SECRET_RE = re.compile(r"\bsecrets\b(?:\s*\.\s*(\w+)|\s*\[\s*['\"](\w+)['\"]\s*\])?")
 _SECRET_KEY_RE = re.compile(r"^\s*['\"]?secrets['\"]?\s*:\s*$")
+# The title of a step or job. The word "secrets" in it uses none.
+_PLAIN_NAME_RE = re.compile(r"^\s*(?:-\s+)?name\s*:(?!.*\$\{\{)\s*[\w'\"]")
 _WRITE_RE = re.compile(r"(?:^|[\s{,])['\"]?([a-z-]+)['\"]?\s*:\s*['\"]?write\b|\b(write-all)\b")
 _ENVIRONMENT_RE = re.compile(r"(?:^|[\s{,])['\"]?environment['\"]?\s*:\s*(.*)$")
 _RUNNER_RE = re.compile(r"(?:^|[\s{,])['\"]?runs-on['\"]?\s*:\s*(.*)$")
@@ -86,7 +88,7 @@ def _values(lines: list[str], pattern) -> set[str]:
 
 def _secrets(lines: list[str]) -> set[str]:
     names = {match[1] or match[2] or "every secret" for line in lines if not _SECRET_KEY_RE.match(line)
-             for match in _SECRET_RE.finditer(line)}
+             for match in _SECRET_RE.finditer(line) if match[1] or match[2] or not _PLAIN_NAME_RE.match(line)}
     return names - {"GITHUB_TOKEN"}
 
 
@@ -169,6 +171,8 @@ def checks_less(base_text: str, head_text: str) -> str:
     """Why a workflow that checks pull requests now checks less, or ""."""
     if not _PR_CHECK_RE.search(base_text):
         return ""
+    if not _PR_CHECK_RE.search(head_text):
+        return "no longer checks pull requests"
     base, head = _lines(base_text), _lines(head_text)
     if lost := _checks(base) - _checks(head):
         return f"no longer runs `{sorted(lost)[0]}`"
