@@ -26,6 +26,7 @@ import sys
 import tempfile
 import urllib.parse
 from datetime import timedelta
+from itertools import islice
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -33,6 +34,7 @@ if str(HERE.parent) not in sys.path:
     sys.path.insert(0, str(HERE.parent))
 
 from gates import notification_tier as nt, weekly_fix  # noqa: E402
+from gates.review_receipt import AI_RECEIPT_MARK, matches_head_sha, receipt_matches_head  # noqa: E402
 from gates.fix_runner_supply import classify_runner_failure, is_quota_exhausted, paused_notice  # noqa: E402,F401
 
 
@@ -49,8 +51,6 @@ tasks_mod = _load_module("agentops_tasks", HERE / "agentops-tasks")
 
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SAFE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
-AI_RECEIPT_MARK = "ai-review-receipt:v1"
-AI_RECEIPT_RE = re.compile(r"<!--\s*ai-review-receipt:v1\s*(\{.*?\})\s*-->", re.S)
 MAX_INLINE_REVIEW_COMMENTS = 20
 MAX_REVIEW_COMMENT_CHARS = 1200
 MAX_REVIEW_CONTEXT_CHARS = 8000
@@ -165,11 +165,43 @@ def won_claim_race(comments: list[dict], builder, my_comment_id: int, head_sha: 
     return bool(active_ids) and min(active_ids) == my_comment_id
 
 
-def _matches_head_sha(commit_sha: str, head_sha: str) -> bool:
-    if not head_sha:
-        return True
-    csha = (commit_sha or "").strip().lower()
-    return len(csha) >= 7 and head_sha.lower().startswith(csha[:12])
+def _issue_context(comments, coordinator, trusted, head_sha):
+    autoland = receipt = ""
+    for comment in reversed(comments):
+        body = comment.get("body") or ""
+        user = comment.get("user") or {}
+        if not autoland and al.is_bot(user, coordinator) and body.startswith(al.STATE_MARK):
+            autoland = body
+        if not receipt and trusted(user) and AI_RECEIPT_MARK in body and receipt_matches_head(body, head_sha):
+            receipt = body
+        if autoland and receipt:
+            break
+    return autoland, receipt
+
+
+def _clip(text, limit):
+    return text if len(text) <= limit else text[:limit - 3].rstrip() + "..."
+
+
+def _review_bodies(reviews, trusted, head_sha, *, inline):
+    for review in reviews:
+        if not trusted(review.get("user") or {}):
+            continue
+        commit = review.get("commit_id") or (review.get("original_commit_id") if inline else "")
+        if not matches_head_sha(str(commit or "").strip(), head_sha):
+            continue
+        if inline and "line" in review and review["line"] is None and review.get("subject_type") != "file":
+            continue
+        body = (review.get("body") or "").strip()
+        if body:
+            yield review, body
+
+
+def _inline_note(review, body):
+    path = (review.get("path") or "").strip()
+    line = review.get("line") or review.get("original_line")
+    loc = f"{path}:{line}" if path and line else (path or "PR")
+    return f"- `{loc}`:\n{_clip(body, MAX_REVIEW_COMMENT_CHARS)}"
 
 
 def extract_review_context(
@@ -180,83 +212,22 @@ def extract_review_context(
     pr_review_comments: list[dict] | None = None,
     pr_reviews: list[dict] | None = None,
 ) -> tuple[str, str]:
-    """Return (latest_autoland_comment, latest_trusted_ai_review_comment).
+    """Use the latest trusted receipt plus inline notes, falling back to the latest matching review."""
+    slugs = {al.norm_login(r) for r in reviewers if r.strip()}
 
-    Fails closed for AI review comments: requires a configured reviewer bot
-    slug (normalized via ``al.norm_login``) and matching ``commit_sha`` when
-    ``head_sha`` is provided. Supports both issue-comment ``ai-review-receipt:v1``
-    payloads and inline PR review comments / reviews (e.g. Codex).
-    """
-    autoland_body = ""
-    issue_review_body = ""
-    normalized_reviewers = {al.norm_login(r) for r in reviewers if r.strip()}
-    for c in reversed(comments):
-        body = c.get("body") or ""
-        user = c.get("user") or {}
-        if not autoland_body and al.is_bot(user, coordinator) and body.startswith(al.STATE_MARK):
-            autoland_body = body
-        if not issue_review_body and normalized_reviewers and AI_RECEIPT_MARK in body:
-            if any(al.is_bot(user, slug) for slug in normalized_reviewers):
-                if head_sha:
-                    m = AI_RECEIPT_RE.search(body)
-                    if not m:
-                        continue
-                    try:
-                        receipt = json.loads(m.group(1))
-                        csha = ((receipt.get("review") or {}).get("commit_sha")) or ""
-                    except (ValueError, AttributeError):
-                        continue
-                    if not _matches_head_sha(csha, head_sha):
-                        continue
-                issue_review_body = body
-        if autoland_body and issue_review_body:
-            break
+    def trusted(user):
+        return any(al.is_bot(user, slug) for slug in slugs)
 
-    inline_parts: list[str] = []
-    if normalized_reviewers and pr_review_comments:
-        for rc in pr_review_comments:
-            if len(inline_parts) >= MAX_INLINE_REVIEW_COMMENTS:
-                break
-            user = rc.get("user") or {}
-            if not any(al.is_bot(user, slug) for slug in normalized_reviewers):
-                continue
-            csha = str(rc.get("commit_id") or rc.get("original_commit_id") or "").strip()
-            if not _matches_head_sha(csha, head_sha):
-                continue
-            if "line" in rc and rc.get("line") is None and rc.get("subject_type") != "file":
-                continue
-            body = (rc.get("body") or "").strip()
-            if not body:
-                continue
-            path = (rc.get("path") or "").strip()
-            line = rc.get("line") or rc.get("original_line")
-            loc = f"{path}:{line}" if path and line else (path or "PR")
-            if len(body) > MAX_REVIEW_COMMENT_CHARS:
-                body = body[: MAX_REVIEW_COMMENT_CHARS - 3].rstrip() + "..."
-            inline_parts.append(f"- `{loc}`:\n{body}")
-
-    review_sections: list[str] = []
-    if issue_review_body:
-        review_sections.append(issue_review_body.strip())
-    if inline_parts:
-        review_sections.append("\n\n".join(inline_parts))
-    if not review_sections and normalized_reviewers and pr_reviews:
-        for rv in reversed(pr_reviews):
-            user = rv.get("user") or {}
-            if not any(al.is_bot(user, slug) for slug in normalized_reviewers):
-                continue
-            csha = str(rv.get("commit_id") or "").strip()
-            if not _matches_head_sha(csha, head_sha):
-                continue
-            body = (rv.get("body") or "").strip()
-            if body:
-                review_sections.append(body)
-                break
-
-    review_body = "\n\n".join(review_sections).strip()
-    if len(review_body) > MAX_REVIEW_CONTEXT_CHARS:
-        review_body = review_body[: MAX_REVIEW_CONTEXT_CHARS - 3].rstrip() + "..."
-    return autoland_body, review_body
+    autoland, receipt = _issue_context(comments, coordinator, trusted, head_sha)
+    if not slugs:
+        return autoland, ""
+    sections = [receipt.strip()] if receipt else []
+    inline = _review_bodies(pr_review_comments or [], trusted, head_sha, inline=True)
+    sections.extend(_inline_note(review, body) for review, body in islice(inline, MAX_INLINE_REVIEW_COMMENTS))
+    if not sections:
+        reviews = _review_bodies(reversed(pr_reviews or []), trusted, head_sha, inline=False)
+        sections.append(next((body for _, body in reviews), ""))
+    return autoland, _clip("\n\n".join(sections).strip(), MAX_REVIEW_CONTEXT_CHARS)
 
 
 def build_fix_prompt(repo: str, pr_obj: dict, autoland_comment: str, review_comment: str) -> str:
@@ -453,8 +424,29 @@ class FixWorker:
         self.run_cmd(["git", "-C", str(mirror), "worktree", "remove", "--force", str(wt)], capture_output=True, text=True)
         shutil.rmtree(wt, ignore_errors=True)
 
+    def _claim_blocker(self, gh, repo, n, pr, comments, sha):
+        reason = batch_cleanup_budget_violation(pr)
+        if reason:
+            return reason
+        if _is_unattended_worker(self.me, self.token_role):
+            files = gh.pages(f"/repos/{repo}/pulls/{n}/files")
+            if int(pr.get("changed_files") or 0) > 0 and not files:
+                return "unable to verify files for funds-path guard"
+            hit = pr_touches_funds_deny_list(files)
+            if hit:
+                return f"touches funds-path deny-list `{hit}`"
+        attempts, active = head_claim_attempts(comments, self.claim_bots, sha)
+        if active:
+            return f"active claim on {sha[:7]}"
+        limit = self.max_attempts_per_head
+        if is_batch_cleanup_pr(pr):
+            limit = min(limit, BATCH_CLEANUP_MAX_ATTEMPTS)
+        if attempts >= limit:
+            return f"max {limit} attempts reached for {sha[:7]}"
+        return None
+
     def process_pr(self, repo: str, n: int, *, lease_hours: float = 2.0) -> tuple[str, str]:
-        """Return (outcome, message) where outcome is one of 'skipped', 'acted', 'error'."""
+        """Check eligibility and the per-head budget before claiming, then run on that exact head."""
         if not REPO_RE.match(repo):
             return "error", f"{repo}#{n}: invalid repo"
         owner = repo.split("/")[0]
@@ -471,30 +463,10 @@ class FixWorker:
         status, _ = tasks_mod.classify(self.me, pr_obj, comments, self.claim_bots, self.coordinator)
         if status not in ("mine", "claimable"):
             return "skipped", f"{repo}#{n}: skipped ({status})"
-        head = pr_obj["head"]
-        head_sha = head["sha"]
-        head_ref = head["ref"]
-        budget_err = batch_cleanup_budget_violation(pr_obj)
-        if budget_err:
-            return "skipped", f"{repo}#{n}: skipped ({budget_err})"
-        if _is_unattended_worker(self.me, self.token_role):
-            pr_files = gh.pages(f"/repos/{repo}/pulls/{n}/files")
-            expected_files = int(pr_obj.get("changed_files") or 0)
-            if expected_files > 0 and not pr_files:
-                return "skipped", f"{repo}#{n}: skipped (unable to verify files for funds-path guard)"
-            funds_hit = pr_touches_funds_deny_list(pr_files)
-            if funds_hit:
-                return "skipped", f"{repo}#{n}: skipped (touches funds-path deny-list `{funds_hit}`)"
-        attempts, active_for_head = head_claim_attempts(comments, self.claim_bots, head_sha)
-        if active_for_head:
-            return "skipped", f"{repo}#{n}: skipped (active claim on {head_sha[:7]})"
-        effective_max_attempts = (
-            min(self.max_attempts_per_head, BATCH_CLEANUP_MAX_ATTEMPTS)
-            if is_batch_cleanup_pr(pr_obj)
-            else self.max_attempts_per_head
-        )
-        if attempts >= effective_max_attempts:
-            return "skipped", f"{repo}#{n}: skipped (max {effective_max_attempts} attempts reached for {head_sha[:7]})"
+        head_sha, head_ref = pr_obj["head"]["sha"], pr_obj["head"]["ref"]
+        reason = self._claim_blocker(gh, repo, n, pr_obj, comments, head_sha)
+        if reason:
+            return "skipped", f"{repo}#{n}: skipped ({reason})"
         if self.dry:
             return "acted", f"{repo}#{n}: would claim and run fix ({status}, {head_sha[:7]})"
         if not self.runner:
@@ -506,20 +478,16 @@ class FixWorker:
         if claim_status != "claimed":
             return "skipped", f"{repo}#{n}: skipped ({claim_reason})"
 
-        pr_review_comments: list[dict] = []
-        pr_reviews: list[dict] = []
+        inline, reviews = [], []
         if self.reviewers:
-            pr_review_comments = gh.pages(f"/repos/{repo}/pulls/{n}/comments") or []
-            pr_reviews = gh.pages(f"/repos/{repo}/pulls/{n}/reviews") or []
-        autoland_c, review_c = extract_review_context(
-            comments,
-            self.coordinator,
-            self.reviewers,
-            head_sha=head_sha,
-            pr_review_comments=pr_review_comments,
-            pr_reviews=pr_reviews,
-        )
-        prompt = build_fix_prompt(repo, pr_obj, autoland_c, review_c)
+            inline = gh.pages(f"/repos/{repo}/pulls/{n}/comments") or []
+            reviews = gh.pages(f"/repos/{repo}/pulls/{n}/reviews") or []
+        state, review = extract_review_context(comments, self.coordinator, self.reviewers, head_sha=head_sha,
+                                               pr_review_comments=inline, pr_reviews=reviews)
+        prompt = build_fix_prompt(repo, pr_obj, state, review)
+        return self._run_fix(gh, repo, n, head_ref, head_sha, prompt)
+
+    def _run_fix(self, gh, repo, n, head_ref, head_sha, prompt):
         mirror: Path | None = None
         wt: Path | None = None
         prompt_file: Path | None = None
