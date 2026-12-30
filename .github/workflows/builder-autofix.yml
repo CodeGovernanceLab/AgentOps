@@ -57,7 +57,6 @@ jobs:
       AGENTOPS_FIX_RUNNER: ${{ vars.AGENTOPS_FIX_RUNNER }}
       AGENTOPS_FIX_TIMEOUT: ${{ vars.AGENTOPS_FIX_TIMEOUT }}
       AI_GATEWAY_URL: ${{ vars.AI_GATEWAY_URL }}
-      OPENCODE_MODEL: ${{ vars.OPENCODE_MODEL }}
       OPENCODE_BASE_URL: ${{ vars.OPENCODE_BASE_URL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -120,19 +119,17 @@ jobs:
           npm_config_ignore_scripts=false npm install --no-audit --no-fund -g "opencode-ai@${OPENCODE_CLI_VERSION}"
       - name: Mint central AI gateway token
         if: steps.guard.outputs.ready == 'true' && vars.AI_GATEWAY_URL != ''
-        continue-on-error: true
         uses: CodeGovernanceLab/AiTaskService/.github/actions/gateway-token@8165c08952716a0ba706c45841bcb88951e52108
       - name: Run fix worker
         if: steps.guard.outputs.ready == 'true'
         env:
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           TARGET_REPO: ${{ github.event.client_payload.repo || inputs.repo }}
           TARGET_PR: ${{ github.event.client_payload.pr || inputs.pr }}
           MAX_PRS: ${{ github.event.client_payload.max_prs || inputs.max_prs || '1' }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
-          # Prefer the central AI gateway via short-lived OIDC token when available.
+          # OpenCode reaches a model only through the central AI gateway, with a short-lived token.
           if [ -n "${AI_GATEWAY_URL:-}" ] && [ -n "${AI_GATEWAY_TOKEN:-}" ] && [[ "${AGENTOPS_FIX_RUNNER:-}" == opencode\ run* ]]; then
             gw_cfg="$RUNNER_TEMP/opencode-gateway.json"
             python3 - "$gw_cfg" <<'PY'
@@ -161,7 +158,6 @@ jobs:
               json.dump(cfg, fh, indent=2)
           PY
             export OPENCODE_CONFIG="$gw_cfg"
-            unset OPENCODE_API_KEY
             export AGENTOPS_FIX_RUNNER=$(python3 - <<'PY'
           import os, shlex
           parts = shlex.split(os.environ.get("AGENTOPS_FIX_RUNNER", ""))
@@ -181,10 +177,9 @@ jobs:
           print(" ".join(shlex.quote(p) for p in out))
           PY
           )
-          elif [ -n "${OPENCODE_MODEL:-}" ] && [[ "${AGENTOPS_FIX_RUNNER:-}" == opencode\ run* ]] && [[ "${AGENTOPS_FIX_RUNNER}" != *"--model"* ]] && [[ "${AGENTOPS_FIX_RUNNER}" != *" -m "* ]]; then
-            model_arg="$OPENCODE_MODEL"
-            [[ "$model_arg" == */* ]] || model_arg="opencode-go/$model_arg"
-            export AGENTOPS_FIX_RUNNER="${AGENTOPS_FIX_RUNNER} --model ${model_arg}"
+          elif [[ "${AGENTOPS_FIX_RUNNER:-}" == opencode\ run* ]]; then
+            echo "::error::The AI gateway is not configured (AI_GATEWAY_URL)."
+            exit 1
           fi
           args=(--max-prs "$MAX_PRS")
           if [ "$DRY_RUN" = "true" ]; then
