@@ -20,6 +20,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write # AI gateway sign-in, to read the cost of the week
 
 concurrency:
   group: weekly-merge-report
@@ -37,6 +38,7 @@ jobs:
       AGENTOPS_COORDINATOR_APP_ID: ${{ vars.AGENTOPS_COORDINATOR_APP_ID }}
       AGENTOPS_COORDINATOR_LOGIN: ${{ vars.AGENTOPS_COORDINATOR_LOGIN }}
       AGENTOPS_TELEGRAM_LOCALE: ${{ vars.AGENTOPS_TELEGRAM_LOCALE || 'en' }}
+      AI_GATEWAY_URL: ${{ vars.AI_GATEWAY_URL }}
       AGENTOPS_WEEKLY_DAYS: ${{ inputs.days || '7' }}
       AGENTOPS_DRY_RUN: ${{ inputs.dry_run == true && 'true' || 'false' }}
     steps:
@@ -60,6 +62,10 @@ jobs:
               echo "AGENTOPS_COORDINATOR_KEY=$dir/coordinator.pem"
             } > "$dir/config" )
           echo "AGENTOPS_CONFIG=$dir/config" >> "$GITHUB_ENV"
+      - name: Mint central AI gateway token
+        if: ${{ vars.AI_GATEWAY_URL != '' }}
+        continue-on-error: true
+        uses: CodeGovernanceLab/AiTaskService/.github/actions/gateway-token@8165c08952716a0ba706c45841bcb88951e52108
       - name: Generate weekly merge report
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
