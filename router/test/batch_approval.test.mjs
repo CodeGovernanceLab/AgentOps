@@ -1,170 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import worker, { buildDecisionCardPayload, handleTelegramWebhook } from "../src/index.js";
-import { BatchStoreCore } from "../src/batch_store.js";
+import worker from "../src/index.js";
 import { remember, updateNotifications } from "../src/notifications.js";
 import { reserveDelivery } from "../src/owner_cards.js";
+import { buildBatchKeyboard, maybeBatchCard, signBatchCallback, verifyBatchCallback } from "../src/batch.js";
 import {
-  buildBatchKeyboard,
-  maybeBatchCard,
-  signBatchCallback,
-  verifyBatchCallback,
-} from "../src/batch.js";
-
-const SECRET = "wh-secret";
-const NOW = 1_800_000_000;
-const sha = (c) => c.repeat(40);
-
-const baseEnv = (extra = {}) => ({
-  ALLOWED_OWNERS: "acme",
-  TELEGRAM_BOT_TOKEN: "tg-token",
-  TELEGRAM_CHAT_ID: "1001",
-  TELEGRAM_OWNER_USER_ID: "2002",
-  TELEGRAM_WEBHOOK_SECRET: SECRET,
-  TELEGRAM_LOCALE: "en",
-  OWNER_APPROVAL_PAT_ACME: "acme-pat",
-  ...extra,
-});
-
-// Durable-Object-shaped namespace backed by a Map; every storage call yields so concurrent ops interleave.
-function makeStoreNs() {
-  const m = new Map();
-  const tick = () => new Promise((r) => setImmediate(r));
-  const storage = {
-    async get(k) { await tick(); return m.has(k) ? structuredClone(m.get(k)) : undefined; },
-    async put(k, v) { await tick(); m.set(k, structuredClone(v)); },
-    async delete(k) { await tick(); m.delete(k); },
-    async list({ prefix }) {
-      await tick();
-      return new Map([...m].filter(([k]) => k.startsWith(prefix)).map(([k, v]) => [k, structuredClone(v)]));
-    },
-  };
-  const core = new BatchStoreCore(storage);
-  return {
-    raw: m,
-    idFromName: (n) => n,
-    get: () => ({
-      fetch: async (_url, init) => {
-        const { op, args } = JSON.parse(init.body);
-        return Response.json(await core.call(op, args));
-      },
-    }),
-  };
-}
-
-// Fake GitHub + Telegram.
-function makeWorld() {
-  const prs = new Map();
-  const writes = [];
-  const tg = [];
-  let msgSeq = 100;
-  const hooks = { afterLabel: null };
-  const addPr = (repo, n, over = {}) => prs.set(`${repo}#${n}`, {
-    state: "open", head: sha("a"), labels: [], ci: "green", ...over,
-  });
-  const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-  const fetchImpl = async (url, init = {}) => {
-    const method = (init.method || "GET").toUpperCase();
-    const u = String(url);
-    if (u.startsWith("https://api.telegram.org/")) {
-      const m = u.split("/").pop();
-      const body = JSON.parse(init.body);
-      tg.push([m, body]);
-      return json({ ok: true, result: { message_id: m === "sendMessage" ? ++msgSeq : undefined } });
-    }
-    const path = u.replace("https://api.github.com", "");
-    let r;
-    if ((r = path.match(/^\/repos\/([^/]+\/[^/]+)\/pulls\/(\d+)$/))) {
-      const p = prs.get(`${r[1]}#${r[2]}`);
-      if (!p) return json({ message: "nf" }, 404);
-      p.reads = (p.reads || 0) + 1;
-      return json({ state: p.state, merged: p.reads === p.mergeOnRead, head: { sha: p.head }, labels: p.labels.map((name) => ({ name })) });
-    }
-    if ((r = path.match(/^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/comments/))) {
-      const p = prs.get(`${r[1]}#${r[2]}`);
-      return json((p?.comments || []).map((body) => ({ body })));
-    }
-    if ((r = path.match(/^\/repos\/([^/]+\/[^/]+)\/commits\/([0-9a-f]{40})\/check-runs/))) {
-      const p = [...prs.entries()].find(([k, v]) => k.startsWith(r[1] + "#") && v.head === r[2])?.[1];
-      const conclusion = !p || p.ci === "green" ? "success" : "failure";
-      return json({
-        total_count: 2,
-        check_runs: [
-          { id: 1, name: "tests", status: "completed", conclusion },
-          { id: 2, name: "risk-gate", status: "completed", conclusion: "action_required", output: { title: "needs owner-approved", summary: "" } },
-        ],
-      });
-    }
-    if (path.match(/^\/repos\/[^/]+\/[^/]+\/commits\/[0-9a-f]{40}\/status/)) {
-      return json({ total_count: 1, statuses: [{ context: "risk-gate", state: "pending", description: "R2: needs owner-approved" }] });
-    }
-    if ((r = path.match(/^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/labels$/)) && method === "POST") {
-      const p = prs.get(`${r[1]}#${r[2]}`);
-      if (p.refuse) return json({ message: "refused" }, 403);
-      const labels = JSON.parse(init.body).labels;
-      writes.push({ repo: r[1], pr: Number(r[2]), labels, auth: init.headers.authorization });
-      p.labels.push(...labels);
-      if (hooks.afterLabel) hooks.afterLabel(r[1], Number(r[2]));
-      return json([]);
-    }
-    return json({ message: `unmocked ${method} ${path}` }, 404);
-  };
-  return { prs, writes, tg, fetchImpl, addPr, hooks };
-}
-
-function cardFor(repo, n, head, extra = {}) {
-  const body = [
-    `@boss needs a human: touches production deploy workflow for PR ${n}.`,
-    "",
-    "**Owner Decision Card**",
-    "- **Notification tier**: RED",
-    `- **Independent diff brief**: change ${n} does a thing; risk ${n} is bounded; ok`,
-    "- **Diff scope**: 1 file(s) (+1/-1)",
-    "- **CI checks**: 4 passed, 0 failed",
-    "- **Action / rollback**: Add `owner-approved` to approve; Autoland then merges. Rollback via single `git revert`.",
-    "",
-    `<!-- agentops-decision {"ci_passed":true,"deploy":${extra.deploy ? "true" : "false"},"head_sha":"${head}","pr":${n},"repo":"${repo}","tier":"RED","urgency":"immediate"} -->`,
-  ].join("\n");
-  return buildDecisionCardPayload({
-    action: "created",
-    repository: { full_name: repo, default_branch: "main" },
-    issue: { number: n, title: `PR ${n}`, pull_request: {}, html_url: `https://github.com/${repo}/pull/${n}` },
-    comment: { user: { login: "agentops-coordinator[bot]", type: "Bot" }, body },
-  }, "agentops-coordinator", "en", true);
-}
-
-async function setupTwo({ extraEnv = {} } = {}) {
-  const world = makeWorld();
-  world.addPr("acme/app", 1, { head: sha("a") });
-  world.addPr("acme/app", 2, { head: sha("b") });
-  const env = baseEnv({ APPROVAL_BATCH_STORE: makeStoreNs(), ...extraEnv });
-  const o1 = await maybeBatchCard(env, cardFor("acme/app", 1, sha("a")), { fetchImpl: world.fetchImpl, nowSec: NOW, locale: "en" });
-  await o1.afterSend?.(55);
-  const o2 = await maybeBatchCard(env, cardFor("acme/app", 2, sha("b")), { fetchImpl: world.fetchImpl, nowSec: NOW + 1, locale: "en" });
-  return { world, env, o1, o2 };
-}
-
-const batchMessage = (world) => world.tg.filter(([m]) => m === "sendMessage").at(-1)[1];
-const buttons = (markup) => markup.inline_keyboard.flat().filter((b) => b.callback_data);
-const findBtn = (markup, re) => buttons(markup).find((b) => re.test(b.text));
-
-function tapReq(env, data, { nowSec = NOW + 5, from = 2002, chat = 1001, text = "batch" } = {}) {
-  const req = new Request("https://router.example/telegram", {
-    method: "POST",
-    headers: { "x-telegram-bot-api-secret-token": SECRET, "content-type": "application/json" },
-    body: JSON.stringify({ callback_query: { id: "cbq", from: { id: from }, message: { message_id: 101, chat: { id: chat }, text }, data } }),
-  });
-  return { req, nowSec };
-}
-async function tap(env, world, data, opts = {}) {
-  const { req, nowSec } = tapReq(env, data, opts);
-  const before = world.tg.length;
-  const res = await handleTelegramWebhook(req, env, world.fetchImpl, nowSec);
-  return { res, calls: world.tg.slice(before) };
-}
-const lastEdit = (calls) => calls.filter(([m]) => m === "editMessageText").at(-1)?.[1];
-const lastAnswer = (calls) => calls.filter(([m]) => m === "answerCallbackQuery").at(-1)?.[1];
+  SECRET, NOW, sha, storeEnv, makeWorld, cardFor, setupTwo, batchMessage, buttons, findBtn, tap, lastEdit, lastAnswer,
+} from "./batch_world.mjs";
 
 test("batch happy path: second READY card forms ONE batch card; two-step confirm approves every item", async () => {
   const { world, env, o1, o2 } = await setupTwo();
@@ -257,16 +100,56 @@ test("stale head, hold, closed and non-green items are skipped and reported; the
   assert.deepEqual(w2.world.writes.map((w) => w.pr), [1]);
 });
 
-test("each item is validated just before its own write (no approval on data that went stale mid-batch)", async () => {
+test("each item is validated again after the confirmation (no approval on data that went stale)", async () => {
   const { world, env } = await setupTwo();
   const a = findBtn(batchMessage(world).reply_markup, /Approve all 2/);
   const s = await tap(env, world, a.callback_data);
   const c = findBtn(lastEdit(s.calls).reply_markup, /Confirm/);
-  // PR 2 gets a hold the moment PR 1 has been written.
-  world.hooks.afterLabel = (repo, n) => { if (n === 1) world.prs.get("acme/app#2").labels.push("do-not-merge/hold"); };
+  // PR 2 gets a hold after the Owner saw the list.
+  world.prs.get("acme/app#2").labels.push("do-not-merge/hold");
   const done = await tap(env, world, c.callback_data);
   assert.deepEqual(world.writes.map((w) => w.pr), [1]);
   assert.match(lastEdit(done.calls).text, /app #2 Skipped: on hold/);
+});
+
+test("a full batch: each item has its own request, and one that breaks off gets a new card", async () => {
+  const world = makeWorld();
+  const env = storeEnv(world);
+  const prs = [1, 2, 3, 4, 5, 6, 7, 8];
+  for (const n of prs) {
+    world.addPr("acme/app", n, { head: sha(String(n)) });
+    const res = await maybeBatchCard(env, cardFor("acme/app", n, sha(String(n))), { fetchImpl: world.fetchImpl, nowSec: NOW, locale: "en" });
+    await res.afterSend?.(50);
+  }
+  const ns = env.APPROVAL_BATCH_STORE;
+  const stub = ns.get();
+  const items = [];
+  ns.get = () => ({ fetch: (url, init) => {
+    const { op, args } = JSON.parse(init.body);
+    if (op !== "approve_item") return stub.fetch(url, init);
+    items.push(args.key);
+    return args.key === "acme/app#5" ? Promise.reject(new Error("too many subrequests")) : stub.fetch(url, init);
+  } });
+  const direct = [];
+  const only = { ...world, fetchImpl: (url, init) => { direct.push(String(url)); return world.fetchImpl(url, init); } };
+  const s1 = await tap(env, only, findBtn([...world.tg].reverse().find(([, b]) => /8 PRs/.test(b.text))[1].reply_markup, /Approve all 8/).callback_data);
+  const done = await tap(env, only, findBtn(lastEdit(s1.calls).reply_markup, /Confirm/).callback_data);
+  assert.equal(items.length, 8);
+  assert.ok(direct.every((url) => url.startsWith("https://api.telegram.org/")), "the tap itself makes no GitHub calls");
+  assert.deepEqual(world.writes.map((w) => w.pr).sort(), prs.filter((n) => n !== 5));
+  assert.match(lastEdit(done.calls).text, /app #5 Skipped/);
+  assert.match(done.calls.find(([m]) => m === "sendMessage")[1].text, /1 PR/);
+});
+
+test("the store approves only items of a confirmed batch", async () => {
+  const { world, env } = await setupTwo();
+  const id = [...env.APPROVAL_BATCH_STORE.raw.keys()].find((k) => k.startsWith("batch:")).slice(6);
+  const call = (key) => env.APPROVAL_BATCH_STORE.get().fetch("https://store/rpc", {
+    method: "POST", body: JSON.stringify({ op: "approve_item", args: { id, key, locale: "en", nowSec: NOW } }),
+  }).then((r) => r.json());
+  assert.deepEqual(await call("acme/app#1"), { reason: "api_error" });
+  assert.deepEqual(await call("acme/other#9"), { reason: "api_error" });
+  assert.deepEqual(world.writes, []);
 });
 
 for (const [what, bad, good, why] of [["GitHub refused", { refuse: true }, { refuse: false }, "approval write failed"],
@@ -342,7 +225,7 @@ test("expired token and expired stored batch approve nothing", async () => {
 test("a single READY PR keeps today's single card and no batch is created", async () => {
   const world = makeWorld();
   world.addPr("acme/app", 1);
-  const env = baseEnv({ APPROVAL_BATCH_STORE: makeStoreNs() });
+  const env = storeEnv(world);
   const out = await maybeBatchCard(env, cardFor("acme/app", 1, sha("a")), { fetchImpl: world.fetchImpl, nowSec: NOW, locale: "en" });
   assert.equal(out.handled, false);
   assert.equal(world.tg.filter(([m]) => m === "sendMessage").length, 0);
@@ -412,7 +295,7 @@ test("PRs that are not READY (hold, red CI, no store/PAT) never join a batch", a
     const world = makeWorld();
     world.addPr("acme/app", 1);
     world.addPr("acme/app", 2, { head: sha("b") });
-    const env = baseEnv({ APPROVAL_BATCH_STORE: makeStoreNs(), ...extra });
+    const env = storeEnv(world, extra);
     prep(world);
     await maybeBatchCard(env, cardFor("acme/app", 1, sha("a")), { fetchImpl: world.fetchImpl, nowSec: NOW });
     const out = await maybeBatchCard(env, cardFor("acme/app", 2, sha("b")), { fetchImpl: world.fetchImpl, nowSec: NOW + 1 });
@@ -468,8 +351,8 @@ test("a confirmed item whose org is no longer allowed or has no PAT is skipped, 
   const a = findBtn(batchMessage(world).reply_markup, /Approve all 2/);
   const s = await tap(env, world, a.callback_data);
   const c = findBtn(lastEdit(s.calls).reply_markup, /Confirm/);
-  const env2 = { ...env, OWNER_APPROVAL_PAT_ACME: "" };
-  const done = await tap(env2, world, c.callback_data);
+  env.OWNER_APPROVAL_PAT_ACME = "";
+  const done = await tap(env, world, c.callback_data);
   assert.equal(world.writes.length, 0);
   assert.match(lastEdit(done.calls).text, /no approval PAT/);
 });
@@ -529,7 +412,7 @@ test("B6: a release joins the batch with a note, and one the card did not name i
 
 test("signed daily digest batches current RED and escalated YELLOW only, with mandatory checks", async () => {
   const world = makeWorld();
-  const env = baseEnv({ APPROVAL_BATCH_STORE: makeStoreNs() });
+  const env = storeEnv(world);
   const items = [1, 2, 3, 4].map(n => {
     const head_sha = sha(String(n));
     world.addPr("acme/app", n, { head: head_sha, labels: ["needs-human"], state: n === 3 ? "closed" : "open" });

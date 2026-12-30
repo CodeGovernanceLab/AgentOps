@@ -7,6 +7,7 @@
 // a batch can be claimed exactly once and a concurrent double confirm cannot approve twice.
 
 import { queueAdvisory, wakeAdvisory } from "./advisory.js";
+import { approveBatchItem } from "./batch.js";
 import { deliverCollected } from "./collect.js";
 import { armBy, flushToggles, queueToggle, toggleSummary } from "./toggles.js";
 import { prHeading } from "./pr_state.js";
@@ -78,8 +79,15 @@ export class BatchStoreCore {
       case "batch_set_msg": return this.run(() => this.batchSetMsg(a.id, a.chatId, a.messageId, a.quiet));
       case "batch_skip": return this.run(() => this.batchSkip(a.id, a.index, a.ver, a.nowSec));
       case "batch_claim": return this.run(() => this.batchClaim(a.id, a.ver, a.nowSec));
+      case "batch_claimed_item": return this.run(() => this.batchClaimedItem(a.id, a.key));
       default: return { ok: false, error: "bad_op" };
     }
+  }
+
+  // Only an item of a batch that the Owner confirmed, and that was not skipped before.
+  async batchClaimedItem(id, key) {
+    const b = await this.storage.get(BATCH_PREFIX + id);
+    return (b?.used && b.items.find((it) => it.key === key && !it.skipped)) || null;
   }
 
   // Run records get deleted, so keep the newest start. An unknown job counts from its first check.
@@ -326,8 +334,9 @@ export class BatchStoreCore {
 
 // JSON RPC over fetch. Batches share one object. Each deployment run has its own queue.
 export class ApprovalBatchStore {
-  constructor(state, env) {
+  constructor(state, env, fetchImpl = (...args) => fetch(...args)) {
     this.env = env;
+    this.fetchImpl = fetchImpl;
     this.core = new BatchStoreCore(state.storage);
   }
 
@@ -348,6 +357,14 @@ export class ApprovalBatchStore {
     });
   }
 
+  // Outside the queue as well: the items of one batch run side by side, each with its own call limit.
+  async approveItem({ id, key, locale, nowSec, sourceId }) {
+    const item = await this.core.call("batch_claimed_item", { id, key });
+    if (!item) return { reason: "api_error" };
+    const env = { ...this.env, APPROVAL_BATCH_STORE: this.local() };
+    return approveBatchItem(env, item, { locale, nowSec, sourceId, fetchImpl: this.fetchImpl });
+  }
+
   local() {
     return { idFromName: (name) => name, get: () => ({ fetch: (url, init) => this.fetch(new Request(url, init)) }) };
   }
@@ -355,6 +372,7 @@ export class ApprovalBatchStore {
   async fetch(request) {
     let body;
     try { body = await request.json(); } catch { return Response.json({ ok: false, error: "bad_json" }, { status: 400 }); }
+    if (body.op === "approve_item") return Response.json(await this.approveItem(body.args));
     if (body.op === "advisory") {
       return Response.json(await this.core.run(() => queueAdvisory(this.core.storage, body.args)));
     }
