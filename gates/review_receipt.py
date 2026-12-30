@@ -87,3 +87,28 @@ def should_wait_advisory(advisory: bool, found, wait_ai: bool, blockers: list, m
                 and not (ms == "behind" and needs_human in labels and owner_ok not in labels))
 
 
+# The fix worker accepts the first AI receipt and a short head SHA.
+# Autoland's parse_review_receipt above requires a single marker.
+AI_RECEIPT_MARK = "ai-review-receipt:v1"
+AI_RECEIPT_RE = re.compile(r"<!--\s*ai-review-receipt:v1\s*(\{.*?\})\s*-->", re.S)
+
+
+def matches_head_sha(commit_sha: str, head_sha: str) -> bool:
+    if not head_sha:
+        return True
+    csha = (commit_sha or "").strip().lower()
+    return len(csha) >= 7 and head_sha.lower().startswith(csha[:12])
+
+
+def receipt_matches_head(body, head_sha):
+    if not head_sha:
+        return True
+    match = AI_RECEIPT_RE.search(body)
+    if not match:
+        return False
+    try:
+        receipt = json.loads(match.group(1))
+        commit = (receipt.get("review") or {}).get("commit_sha")
+    except (ValueError, AttributeError):
+        return False
+    return matches_head_sha(commit, head_sha)

@@ -462,6 +462,44 @@ def _autofix_bot_pushed_branch(
     return not matched_head
 
 
+def _signal_values(pol, key, defaults):
+    return tuple(str(x).strip().lower() for x in pol.get(key) or defaults if str(x).strip())
+
+
+def _pr_signals(pr, pol, autofix_login):
+    authors = _unattended_author_keys(pol, autofix_login)
+    branches = _signal_values(pol, "unattended_branch_prefixes", DEFAULT_UNATTENDED_BRANCH_PREFIXES)
+    labels = _signal_values(pol, "unattended_labels", DEFAULT_UNATTENDED_LABELS)
+    user = pr.get("user") or {}
+    login = str(user.get("login") or "").strip()
+    if user.get("type") == "Bot" and _norm_login_key(login) in authors:
+        yield f"author:{login}"
+    ref = str((pr.get("head") or {}).get("ref") or "").strip()
+    if ref.lower().startswith(branches):
+        yield f"branch:{ref}"
+    for label in pr.get("labels") or []:
+        name = str(label.get("name") if isinstance(label, dict) else label).strip()
+        if name and name.lower() in labels:
+            yield f"label:{name}"
+
+
+def _claim_signals(comments, bots, prefixes, no_push_bot):
+    for comment in comments or []:
+        if not isinstance(comment, dict):
+            continue
+        user = comment.get("user") or {}
+        key = _norm_login_key(user.get("login"))
+        if user.get("type") != "Bot" or key not in bots:
+            continue
+        body = str(comment.get("body") or "")
+        if not body.startswith(_CLAIM_MARK) or " -->" not in body:
+            continue
+        payload = _json_or_none(body[len(_CLAIM_MARK):body.index(" -->")])
+        agent = str((payload or {}).get("agent") or "").strip()
+        if agent.lower().startswith(prefixes) and key != no_push_bot:
+            yield f"claim:{agent}"
+
+
 def detect_unattended_agent(
     pr: dict | None,
     comments: list[dict] | None = None,
@@ -472,92 +510,21 @@ def detect_unattended_agent(
     push_activity: list[dict] | None = None,
     pr_commit_shas: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> tuple[bool, list[str]]:
-    """Detect unattended AI PRs/edits using governance-native GitHub signals only.
-
-    Separates unattended agents (`builder-autofix`, QuantAIService `ai-fix`) from
-    Coordinator-supervised business PRs using:
-      1. Author identity: GitHub App bot login (e.g. `agentops-autofix[bot]`, `qsl-ai-fixer[bot]`).
-      2. Head branch prefix: `ai-fix/`, `autofix/`, `builder-autofix/`, `chore/weekly-cleanup-`.
-      3. PR labels: `ai-fix`, `builder-autofix`, `unattended-ai`, `batch-hygiene`.
-      4. Builder/Autofix-bot-authored `<!-- agentops-claim {"agent": "actions-autofix@github", ...} -->`
-         comment showing `builder-autofix` claimed and edited the PR unattended.
-    """
+    """Preserve signal order: bot author, branch, labels, then trusted claim comments."""
     pr = pr if isinstance(pr, dict) else {}
     pol = pol if isinstance(pol, dict) else {}
-    signals: list[str] = []
-
-    authors = _unattended_author_keys(pol, autofix_login)
-    branch_prefixes = tuple(
-        str(p).strip().lower()
-        for p in (pol.get("unattended_branch_prefixes") or DEFAULT_UNATTENDED_BRANCH_PREFIXES)
-        if str(p).strip()
-    )
-    unattended_labels = {
-        str(lb).strip().lower()
-        for lb in (pol.get("unattended_labels") or DEFAULT_UNATTENDED_LABELS)
-        if str(lb).strip()
-    }
-    claim_prefixes = tuple(
-        str(p).strip().lower()
-        for p in (pol.get("unattended_claim_prefixes") or DEFAULT_UNATTENDED_CLAIM_PREFIXES)
-        if str(p).strip()
-    )
-
-    user = pr.get("user") or {}
-    login = str(user.get("login") or "").strip()
-    if user.get("type") == "Bot" and _norm_login_key(login) in authors:
-        signals.append(f"author:{login}")
-
-    head_ref = str((pr.get("head") or {}).get("ref") or "").strip()
-    low_ref = head_ref.lower()
-    for prefix in branch_prefixes:
-        if low_ref.startswith(prefix):
-            signals.append(f"branch:{head_ref}")
-            break
-
-    for lb in pr.get("labels") or []:
-        name = str(lb.get("name") if isinstance(lb, dict) else lb).strip()
-        if name and name.lower() in unattended_labels:
-            sig = f"label:{name}"
-            if sig not in signals:
-                signals.append(sig)
-
-    builder_key = _norm_login_key(builder_login)
-    autofix_key = _norm_login_key(autofix_login)
-    claim_bot_keys = {k for k in (builder_key, autofix_key) if k}
-    distinct_autofix_never_pushed = (
-        bool(autofix_key)
-        and autofix_key != builder_key
-        and not _autofix_bot_pushed_branch(
-            pr, push_activity, autofix_login=autofix_login, pol=pol, pr_commit_shas=pr_commit_shas,
-        )
-    )
-    for c in comments or []:
-        if not isinstance(c, dict):
-            continue
-        cuser = c.get("user") or {}
-        c_key = _norm_login_key(cuser.get("login") or "")
-        if cuser.get("type") != "Bot" or c_key not in claim_bot_keys:
-            continue
-        body = str(c.get("body") or "")
-        if not body.startswith(_CLAIM_MARK) or " -->" not in body:
-            continue
-        try:
-            payload = json.loads(body[len(_CLAIM_MARK):body.index(" -->")])
-        except ValueError:
-            continue
-        agent = str((payload or {}).get("agent") or "").strip()
-        if agent and any(agent.lower().startswith(p) for p in claim_prefixes):
-            # A no-op claim posted by the dedicated autofix App does not mean
-            # autofix edited code when GitHub push activity proves zero pushes
-            # by any unattended actor on the PR branch.
-            if c_key == autofix_key and distinct_autofix_never_pushed:
-                continue
-            sig = f"claim:{agent}"
-            if sig not in signals:
-                signals.append(sig)
-
-    return bool(signals), signals
+    signals = list(_pr_signals(pr, pol, autofix_login))
+    prefixes = _signal_values(pol, "unattended_claim_prefixes", DEFAULT_UNATTENDED_CLAIM_PREFIXES)
+    builder, autofix = _norm_login_key(builder_login), _norm_login_key(autofix_login)
+    # Ignore a dedicated autofix App's no-op claim only with positive evidence
+    # that no unattended actor pushed to this PR branch.
+    no_push_bot = None
+    if autofix and autofix != builder and not _autofix_bot_pushed_branch(
+        pr, push_activity, autofix_login=autofix_login, pol=pol, pr_commit_shas=pr_commit_shas,
+    ):
+        no_push_bot = autofix
+    signals.extend(_claim_signals(comments, {builder, autofix} - {""}, prefixes, no_push_bot))
+    return bool(signals), list(dict.fromkeys(signals))
 
 
 def is_real_workflow_uses_line(full_lines: list[str], line_idx: int) -> tuple[bool, str]:
@@ -724,194 +691,137 @@ _LOWER_BOUND_NUM_DEFAULTS = {
 }
 
 
-def _compare_policy_dicts(base: dict, head: dict, prefix: str = "") -> tuple[bool, list[str], list[str]]:
-    """Return (tightened_any, loosen_reasons, uncertain_reasons)."""
-    tightened = False
-    loosened: list[str] = []
-    uncertain: list[str] = []
-    for key in sorted(set(base.keys()) | set(head.keys())):
-        full_key = f"{prefix}.{key}" if prefix else key
-        in_base = key in base
-        in_head = key in head
-        bval = base.get(key)
-        hval = head.get(key)
-        if in_base and in_head and bval == hval:
-            continue
+_RANKED_RULES = {
+    "mode": (_MODE_RANK, ""),
+    "ai_review": (_AI_REVIEW_RANK, "advisory"),
+    "dependabot_major": (_DEP_MAJOR_RANK, "review"),
+    "merge_deploys_urgency": (_DEPLOY_URGENCY_RANK, "immediate"),
+    "blocking_severity": (_SEVERITY_RANK, "P2"),
+}
 
-        if key in ("autoland", "stuck"):
-            if (in_base and not isinstance(bval, dict)) or (in_head and not isinstance(hval, dict)):
-                uncertain.append(f"{full_key} type changed")
-                continue
-            t_sub, l_sub, u_sub = _compare_policy_dicts(bval or {}, hval or {}, full_key)
-            tightened = tightened or t_sub
-            loosened.extend(l_sub)
-            uncertain.extend(u_sub)
-            continue
 
-        if key == "mode":
-            br = _MODE_RANK.get(str(bval) if in_base else "")
-            hr = _MODE_RANK.get(str(hval) if in_head else "")
-            if br is None or hr is None:
-                uncertain.append(f"{full_key} unknown mode transition")
-            elif hr < br:
-                loosened.append(f"{full_key} loosened ({bval} -> {hval})")
-            elif hr > br:
-                tightened = True
-            continue
+def _compare_rank(key, path, base, head):
+    ranks, default = _RANKED_RULES[key]
+    before, after = base.get(key, default), head.get(key, default)
 
-        if key == "ai_review":
-            br = _AI_REVIEW_RANK.get(str(bval) if in_base else "advisory")
-            hr = _AI_REVIEW_RANK.get(str(hval) if in_head else "advisory")
-            if br is None or hr is None:
-                uncertain.append(f"{full_key} unknown ai_review transition")
-            elif hr < br:
-                loosened.append(f"{full_key} loosened ({bval or 'advisory'} -> {hval or 'advisory'})")
-            elif hr > br:
-                tightened = True
-            continue
-
-        if key == "dependabot_major":
-            br = _DEP_MAJOR_RANK.get(str(bval) if in_base else "review")
-            hr = _DEP_MAJOR_RANK.get(str(hval) if in_head else "review")
-            if br is None or hr is None:
-                uncertain.append(f"{full_key} unknown dependabot_major transition")
-            elif hr < br:
-                loosened.append(f"{full_key} loosened ({bval or 'review'} -> {hval or 'review'})")
-            elif hr > br:
-                tightened = True
-            continue
-
+    def rank(value):
+        text = str(value)
         if key == "merge_deploys_urgency":
-            br = _DEPLOY_URGENCY_RANK.get(str(bval).strip().lower() if in_base else "immediate")
-            hr = _DEPLOY_URGENCY_RANK.get(str(hval).strip().lower() if in_head else "immediate")
-            if br is None or hr is None:
-                uncertain.append(f"{full_key} unknown merge_deploys_urgency transition")
-            elif hr < br:
-                loosened.append(f"{full_key} loosened ({bval or 'immediate'} -> {hval or 'immediate'})")
-            elif hr > br:
+            text = text.strip().lower()
+        elif key == "blocking_severity":
+            text = text.upper()
+        return ranks.get(text)
+
+    old, new = rank(before), rank(after)
+    if old is None or new is None:
+        what = "severity" if key == "blocking_severity" else f"{key} transition"
+        return False, [], [f"{path} unknown {what}"]
+    if new < old:
+        return False, [f"{path} loosened ({before or default} -> {after or default})"], []
+    return new > old, [], []
+
+
+def _compare_thresholds(path, base, head):
+    tightened, loosened, uncertain = False, [], []
+    for tier in sorted(base.keys() | head.keys()):
+        name = f"{path}.{tier}"
+        if tier not in ("R0", "R1", "R2"):
+            uncertain.append(f"{name} unknown tier")
+        elif tier not in head:
+            loosened.append(f"{name} removed")
+        else:
+            default = "P2" if tier == "R2" else "P1"
+            old = _SEVERITY_RANK.get(str(base.get(tier, default)).upper())
+            new = _SEVERITY_RANK.get(str(head[tier]).upper())
+            if old is None or new is None:
+                uncertain.append(f"{name} invalid severity")
+            elif new < old:
+                loosened.append(f"{name} loosened")
+            elif new > old:
                 tightened = True
+    return tightened, loosened, uncertain
+
+
+def _compare_switch(key, path, base, head):
+    strict = key in _STRICTER_WHEN_TRUE_DEFAULTS
+    default = (_STRICTER_WHEN_TRUE_DEFAULTS if strict else _STRICTER_WHEN_FALSE_DEFAULTS)[key]
+    old, new = base.get(key, default), head.get(key, default)
+    if not isinstance(old, bool) or not isinstance(new, bool):
+        return False, [], [f"{path} non-boolean value"]
+    if old != new and old == strict:
+        change = "disabled (true -> false)" if strict else "enabled (false -> true)"
+        return False, [f"{path} {change}"], []
+    return old != new, [], []
+
+
+def _compare_lists(key, path, base, head):
+    protected = key in _PROTECTED_LIST_KEYS
+    before, after = base.get(key, []), head.get(key, [])
+    scope_changed = key in _SCOPING_KEYS and (key in base) != (key in head)
+    if scope_changed or not isinstance(before, list) or not isinstance(after, list):
+        why = "added, removed, or not a list" if protected else "non-list value"
+        return False, [], [f"{path} {why}"]
+    old, new = set(map(str, before)), set(map(str, after))
+    weaker = old - new if protected else new - old
+    if weaker:
+        action = "removed" if protected else "added"
+        return False, [f"{path} {action} entries: {', '.join(sorted(weaker)[:3])}"], []
+    return old != new, [], []
+
+
+def _compare_bound(key, path, base, head):
+    cap = key in _UPPER_BOUND_NUM_DEFAULTS
+    default = (_UPPER_BOUND_NUM_DEFAULTS if cap else _LOWER_BOUND_NUM_DEFAULTS)[key]
+    old, new = base.get(key, default), head.get(key, default)
+    numeric = all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (old, new))
+    if not cap:
+        if not numeric or old < 0 or new < 0:
+            return False, [], [f"{path} invalid numeric value"]
+        return new > old, [f"{path} lowered ({old} -> {new})"] if new < old else [], []
+    if not numeric:
+        return False, [], [f"{path} non-numeric value"]
+    if key == "max_fix_rounds":
+        # Autoland truncates with int(). Zero disables the round cap.
+        before, after = (float("inf") if abs(x) < 1 else float(x) for x in (old, new))
+    elif old <= 0 or new <= 0:
+        return False, [], [f"{path} non-positive bound"]
+    else:
+        before, after = float(old), float(new)
+    return after < before, [f"{path} cap raised ({old} -> {new})"] if after > before else [], []
+
+
+def _compare_rule(key, path, base, head):
+    if key in ("autoland", "stuck", "blocking_severity_by_tier"):
+        old, new = base.get(key, {}), head.get(key, {})
+        thresholds = key == "blocking_severity_by_tier"
+        if not isinstance(old, dict) or not isinstance(new, dict):
+            why = "must be an object" if thresholds else "type changed"
+            return False, [], [f"{path} {why}"]
+        if thresholds:
+            return _compare_thresholds(path, old, new)
+        return _compare_policy_dicts(old, new, path)
+    if key in _RANKED_RULES:
+        return _compare_rank(key, path, base, head)
+    if key in _STRICTER_WHEN_TRUE_DEFAULTS or key in _STRICTER_WHEN_FALSE_DEFAULTS:
+        return _compare_switch(key, path, base, head)
+    if key in _PROTECTED_LIST_KEYS or key in _EXEMPTION_LIST_KEYS:
+        return _compare_lists(key, path, base, head)
+    if key in _UPPER_BOUND_NUM_DEFAULTS or key in _LOWER_BOUND_NUM_DEFAULTS:
+        return _compare_bound(key, path, base, head)
+    return False, [], [f"{path} modified (not provably tightening-only)"]
+
+
+def _compare_policy_dicts(base: dict, head: dict, prefix: str = "") -> tuple[bool, list[str], list[str]]:
+    """Return (tightened_any, loosen_reasons, uncertain_reasons) in sorted key order."""
+    tightened, loosened, uncertain = False, [], []
+    for key in sorted(base.keys() | head.keys()):
+        if key in base and key in head and base[key] == head[key]:
             continue
-
-        if key == "blocking_severity":
-            br = _SEVERITY_RANK.get(str(bval).upper() if in_base else "P2")
-            hr = _SEVERITY_RANK.get(str(hval).upper() if in_head else "P2")
-            if br is None or hr is None:
-                uncertain.append(f"{full_key} unknown severity")
-            elif hr < br:
-                loosened.append(f"{full_key} loosened ({bval or 'P2'} -> {hval or 'P2'})")
-            elif hr > br:
-                tightened = True
-            continue
-
-        if key == "blocking_severity_by_tier":
-            if (in_base and not isinstance(bval, dict)) or (in_head and not isinstance(hval, dict)):
-                uncertain.append(f"{full_key} must be an object")
-                continue
-            bmap = bval or {}
-            hmap = hval or {}
-            for tier_k in sorted(set(bmap.keys()) | set(hmap.keys())):
-                if tier_k not in ("R0", "R1", "R2"):
-                    uncertain.append(f"{full_key}.{tier_k} unknown tier")
-                    continue
-                if tier_k in bmap and tier_k not in hmap:
-                    loosened.append(f"{full_key}.{tier_k} removed")
-                    continue
-                br = _SEVERITY_RANK.get(str(bmap.get(tier_k, "P1" if tier_k in ("R0", "R1") else "P2")).upper())
-                hr = _SEVERITY_RANK.get(str(hmap.get(tier_k)).upper())
-                if br is None or hr is None:
-                    uncertain.append(f"{full_key}.{tier_k} invalid severity")
-                elif hr < br:
-                    loosened.append(f"{full_key}.{tier_k} loosened")
-                elif hr > br:
-                    tightened = True
-            continue
-
-        if key in _STRICTER_WHEN_TRUE_DEFAULTS:
-            default_v = _STRICTER_WHEN_TRUE_DEFAULTS[key]
-            bv = bval if in_base else default_v
-            hv = hval if in_head else default_v
-            if not isinstance(bv, bool) or not isinstance(hv, bool):
-                uncertain.append(f"{full_key} non-boolean value")
-            elif bv and not hv:
-                loosened.append(f"{full_key} disabled (true -> false)")
-            elif not bv and hv:
-                tightened = True
-            continue
-
-        if key in _STRICTER_WHEN_FALSE_DEFAULTS:
-            default_v = _STRICTER_WHEN_FALSE_DEFAULTS[key]
-            bv = bval if in_base else default_v
-            hv = hval if in_head else default_v
-            if not isinstance(bv, bool) or not isinstance(hv, bool):
-                uncertain.append(f"{full_key} non-boolean value")
-            elif not bv and hv:
-                loosened.append(f"{full_key} enabled (false -> true)")
-            elif bv and not hv:
-                tightened = True
-            continue
-
-        if key in _PROTECTED_LIST_KEYS:
-            if any(has and not isinstance(v, list) for has, v in ((in_base, bval), (in_head, hval))) or key in _SCOPING_KEYS and in_base != in_head:
-                uncertain.append(f"{full_key} added, removed, or not a list")
-                continue
-            bset = {str(x) for x in (bval or [])}
-            hset = {str(x) for x in (hval or [])}
-            removed_items = bset - hset
-            if removed_items:
-                loosened.append(f"{full_key} removed entries: {', '.join(sorted(removed_items)[:3])}")
-            elif hset - bset:
-                tightened = True
-            continue
-
-        if key in _EXEMPTION_LIST_KEYS:
-            if (in_base and not isinstance(bval, list)) or (in_head and not isinstance(hval, list)):
-                uncertain.append(f"{full_key} non-list value")
-                continue
-            bset = {str(x) for x in (bval or [])}
-            hset = {str(x) for x in (hval or [])}
-            added_items = hset - bset
-            if added_items:
-                loosened.append(f"{full_key} added entries: {', '.join(sorted(added_items)[:3])}")
-            elif bset - hset:
-                tightened = True
-            continue
-
-        if key in _UPPER_BOUND_NUM_DEFAULTS:
-            default_n = _UPPER_BOUND_NUM_DEFAULTS[key]
-            bv = bval if in_base else default_n
-            hv = hval if in_head else default_n
-            if isinstance(bv, bool) or isinstance(hv, bool) or not isinstance(bv, (int, float)) or not isinstance(hv, (int, float)):
-                uncertain.append(f"{full_key} non-numeric value")
-                continue
-            if key == "max_fix_rounds":
-                # 0 disables the round cap (loosest possible); Autoland truncates with int().
-                beff = float("inf") if abs(bv) < 1 else float(bv)
-                heff = float("inf") if abs(hv) < 1 else float(hv)
-            else:
-                if bv <= 0 or hv <= 0:
-                    uncertain.append(f"{full_key} non-positive bound")
-                    continue
-                beff, heff = float(bv), float(hv)
-            if heff > beff:
-                loosened.append(f"{full_key} cap raised ({bv} -> {hv})")
-            elif heff < beff:
-                tightened = True
-            continue
-
-        if key in _LOWER_BOUND_NUM_DEFAULTS:
-            default_n = _LOWER_BOUND_NUM_DEFAULTS[key]
-            bv = bval if in_base else default_n
-            hv = hval if in_head else default_n
-            if isinstance(bv, bool) or isinstance(hv, bool) or not isinstance(bv, (int, float)) or not isinstance(hv, (int, float)) or bv < 0 or hv < 0:
-                uncertain.append(f"{full_key} invalid numeric value")
-            elif hv < bv:
-                loosened.append(f"{full_key} lowered ({bv} -> {hv})")
-            elif hv > bv:
-                tightened = True
-            continue
-
-        uncertain.append(f"{full_key} modified (not provably tightening-only)")
-
+        path = f"{prefix}.{key}" if prefix else key
+        stricter, weaker, unknown = _compare_rule(key, path, base, head)
+        tightened |= stricter
+        loosened.extend(weaker)
+        uncertain.extend(unknown)
     return tightened, loosened, uncertain
 
 
@@ -1058,6 +968,235 @@ def _json_or_none(text: Any) -> Any:
         return None
 
 
+class _Classification:
+    """Accumulate ordered reasons and the highest tier for one pull request."""
+
+    def __init__(self, repo, pol, files, unattended, signals, dependabot_kind, verify_fn, proof_fn):
+        self.repo, self.pol, self.files = repo, pol, files
+        self.funds = is_funds_path_repo(repo, pol)
+        self.trusted = (*(pol.get("trusted_actions") or DEFAULT_TRUSTED_ACTIONS), f"{repo.split('/')[0]}/*")
+        self.verify_fn, self.proof_fn = verify_fn, proof_fn
+        self.unattended, self.signals = unattended, signals
+        self.dependabot_kind = dependabot_kind
+        self.proof = None
+        self.tier = TIER_GREEN
+        self.reasons: list[str] = []
+        self.categories: set[str] = set()
+        self.uncertain = self.red_beyond_repo = False
+
+    def mark(self, level, reason, category, *, uncertain=False, repo_level=False):
+        if level == TIER_RED and not repo_level:
+            self.red_beyond_repo = True
+        self.tier = _bump_tier(self.tier, level)
+        if reason and reason not in self.reasons:
+            self.reasons.append(reason)
+        if category:
+            self.categories.add(category)
+        self.uncertain |= uncertain
+
+    def repository(self, coordinator):
+        if coordinator:
+            self.mark(TIER_RED, "changes the coordinator itself; owner approval needed", "coordinator_self", repo_level=True)
+        if goes_live(self.pol, self.files):
+            if str(self.pol.get("merge_deploys_urgency") or "").strip().lower() == URGENCY_DAILY_DIGEST and not self.funds:
+                self.mark(TIER_RED, "merging this static site publishes; owner approval batched in daily digest",
+                          "static_site_deploy", repo_level=True)
+            else:
+                self.mark(TIER_RED, "merging this repository deploys; owner approval needed", "production_deploy", repo_level=True)
+
+    def check_files(self, pr, base, head, overrides_path, gate_sync):
+        expected = pr.get("changed_files")
+        if isinstance(expected, int) and expected > 0 and len(self.files) != expected:
+            self.mark(TIER_RED, f"uncertain classification: truncated PR file list ({len(self.files)}/{expected})",
+                      "uncertain", uncertain=True)
+
+        def rules(*keys):
+            return [p for key in keys for p in self.pol.get(key) or [] if str(p).strip()]
+
+        self.owner_paths = rules("owner_paths")
+        self.red_paths = rules("red_paths")
+        self.funds_paths = rules("funds_paths", "unattended_funds_deny_paths")
+        for file in self.files:
+            name = str(file.get("filename") or "")
+            if not name:
+                self.mark(TIER_RED, "uncertain classification: file entry missing filename", "uncertain", uncertain=True)
+                continue
+            if not _patch_is_complete(file):
+                self.mark(TIER_RED, f"uncertain classification: incomplete diff patch for `{name}`", "uncertain", uncertain=True)
+            self.check_file(file, name, base.get(name), head.get(name), overrides_path, gate_sync)
+
+    def check_file(self, file, name, base, head, overrides_path, gate_sync):
+        previous = str(file.get("previous_filename") or "")
+        paths = [name, previous] if previous else [name]
+        status = str(file.get("status") or "")
+        patch = str(file.get("patch") or "")
+        added, removed = _split_patch_lines(patch)
+        changed = added + removed
+        doc = all(DOC_EXT_RE.search(p) for p in paths)
+        if not doc and deletes_data(paths, added):
+            return self.mark(TIER_RED, f"deletes stored data in `{name}`", "data_deletion")
+        routine = routine_change(self.repo, self.pol, file, base, head, trusted=self.trusted,
+                                 verify_fn=self.verify_fn, overrides_path=overrides_path)
+        if routine:
+            return self.mark(TIER_YELLOW, *routine)
+        if self.protected(paths, changed, doc):
+            return
+        if any(WORKFLOW_PATH_RE.match(p) for p in paths):
+            return self.workflow(file, name, base, head)
+        if self.access_or_bypass(paths, status, added, changed, doc):
+            return
+        if any(_is_governance_path(p) for p in paths):
+            return self.governance(name, previous, status, patch, base, head, gate_sync)
+        if self.dependabot_kind in set(self.pol.get("dependabot_auto", ["patch", "minor"])):
+            self.categories.add("dependabot_patch_minor")
+        else:
+            self.categories.add("ordinary_docs" if doc else "ordinary_code")
+
+    def protected(self, paths, changed, doc):
+        name = paths[0]
+        if any(_matches_rule(p, rule) for p in paths for rule in (*self.red_paths, *owner_rules(self.pol, p))):
+            self.mark(TIER_RED, f"touches protected red path `{name}`", "money_trading")
+            return True
+        # Owner paths alone must not short-circuit the checks that determine urgency.
+        if any(_matches_rule(p, rule) for p in paths for rule in self.owner_paths):
+            self.mark(TIER_RED, f"changes owner paths: {name}", "owner_path")
+        if self.funds and approval_file(paths):
+            self.mark(TIER_RED, f"touches approval/frozen policy file `{name}`", "money_trading")
+            return True
+        if self.funds and not doc and money_change(paths, changed):
+            self.mark(TIER_RED, f"diff touches live switch, trading limit, or risk tier in `{name}`", "money_trading")
+            return True
+        if doc or not any(self.requires_proof(p) for p in paths):
+            return False
+        if self.proof is None:
+            ok, why, actor = self.proof_fn()
+            self.proof = {"verified": ok, "reason": why, "actor": actor}
+        reason, ambiguous = _evaluate_funds_path_guard(
+            name, is_unattended=self.unattended, unattended_signals=self.signals, supervision_proof=self.proof)
+        if reason:
+            self.mark(TIER_RED, reason, "money_trading", uncertain=ambiguous)
+        return bool(reason)
+
+    def requires_proof(self, path):
+        # Workflows have their own effect check unless explicitly listed.
+        if WORKFLOW_PATH_RE.match(path):
+            return any(_matches_rule(path, rule) for rule in self.funds_paths)
+        return matches_unattended_funds_deny_list(path, self.funds_paths)
+
+    def workflow(self, file, name, base, head):
+        found = workflow_reason(file, base, head, funds=self.funds, trusted=self.trusted, verify_fn=self.verify_fn)
+        if not found and (self.pol.get("auto_workflows", True) is not True or self.pol.get("auto_pins", True) is not True):
+            found = f"changes workflow `{name}`, which this repository reserves for the Owner", "workflow_edit"
+        if found:
+            self.mark(TIER_RED, *found, uncertain=found[1] == "uncertain")
+        else:
+            self.mark(TIER_YELLOW, f"workflow change without new access in `{name}`", "workflow_routine")
+
+    def access_or_bypass(self, paths, status, added, changed, doc):
+        name = paths[0]
+        if what := grants_access(paths, added, status) or (login_change(paths, changed) if self.funds else ""):
+            self.mark(TIER_RED, f"{what} `{name}`", "secrets_iam")
+        elif self.funds and any(DEPLOY_PATH_RE.search(_norm_path(p)) for p in paths):
+            self.mark(TIER_RED, f"touches production deploy/infra path `{name}`", "production_deploy")
+        elif TEST_PATH_RE.search(name) and any(TEST_SKIP_RE.search(ln) for ln in added):
+            self.mark(TIER_RED, f"loosens test coverage (skip directive added in `{name}`)", "rule_loosening")
+        elif not doc and any(SAFETY_BYPASS_RE.search(ln) for ln in added):
+            self.mark(TIER_RED, f"loosens safety check (bypass/ignore directive added in `{name}`)", "rule_loosening")
+        else:
+            return False
+        return True
+
+    def governance(self, name, previous, status, patch, base, head, gate_sync):
+        if status not in ("modified", "added") or previous:
+            self.mark(TIER_RED, f"deletes or renames governance file `{name}`", "rule_loosening")
+        elif GOVERNANCE_DOC_PATH_RE.match(name):
+            verdict, reasons = analyze_governance_doc_change(patch, status)
+            if verdict == "docs":
+                self.mark(TIER_YELLOW, f"governance docs-only update in `{name}`", "governance_docs")
+            else:
+                self.mark(TIER_RED, "; ".join(reasons) or f"loosens governance doc `{name}`", "rule_loosening")
+        elif GOVERNANCE_POLICY_JSON_RE.match(name):
+            self.policy_change(name, status, base, head)
+        elif CODEOWNERS_PATH_RE.match(name):
+            self.codeowners(name, base, head)
+        elif SECURITY_CONFIG_PATH_RE.match(name):
+            verdict, reasons = analyze_security_config_change(name, patch, status)
+            if verdict == "tighten":
+                self.mark(TIER_YELLOW, f"security config tightening/pin in `{name}`", "governance_tighten")
+            else:
+                self.mark(TIER_RED, f"loosens security config `{name}`: {'; '.join(reasons)}", "rule_loosening")
+        elif (name == "governance/merge_gate.py" or GATE_SYNC_TEST_PATH_RE.match(name)) and gate_sync:
+            self.mark(TIER_YELLOW, "allowlisted merge_gate.py sync", "governance_tighten")
+        else:
+            self.mark(TIER_RED, f"changes governance code/path `{name}`", "governance_code")
+
+    def policy_change(self, name, status, base, head):
+        if status == "added":
+            return self.mark(TIER_RED, f"uncertain classification: newly added policy `{name}`", "uncertain", uncertain=True)
+        verdict, reasons = analyze_policy_json_change(_json_or_none(base), _json_or_none(head))
+        if verdict in ("tighten", "noop"):
+            self.mark(TIER_YELLOW, f"governance policy tightening in `{name}`", "governance_tighten")
+        elif verdict == "loosen":
+            self.mark(TIER_RED, f"loosens governance rule in `{name}`: {'; '.join(reasons)}", "rule_loosening")
+        else:
+            self.mark(TIER_RED, f"uncertain governance change in `{name}`: {'; '.join(reasons)}", "uncertain", uncertain=True)
+
+    def codeowners(self, name, base, head):
+        removed = {str(f.get("filename") or "") for f in self.files if str(f.get("status") or "") == "removed"}
+        verdict, reasons = analyze_codeowners_change(base, head, removed_files=removed)
+        if verdict in ("tighten", "noop"):
+            self.mark(TIER_YELLOW, f"CODEOWNERS tightening in `{name}`", "governance_tighten")
+        elif verdict == "loosen":
+            self.mark(TIER_RED, f"loosens CODEOWNERS in `{name}`: {'; '.join(reasons)}", "rule_loosening")
+        else:
+            self.mark(TIER_RED, f"uncertain CODEOWNERS change in `{name}`", "uncertain", uncertain=True)
+
+    def final_checks(self, statuses, coordinator):
+        kind = self.dependabot_kind
+        auto = kind is not None and kind in set(self.pol.get("dependabot_auto", ["patch", "minor"]))
+        if kind is not None and not auto and self.pol.get("dependabot_major") == "owner":
+            self.mark(TIER_RED, f"Dependabot {kind} update needs the owner", "dependabot_major")
+        self.check_risk_gate(statuses)
+        self.downgrade(coordinator, auto)
+        if not self.reasons:
+            if "dependabot_patch_minor" in self.categories:
+                self.reasons.append("patch/minor dependency update")
+            else:
+                self.reasons.append("ordinary docs change" if self.categories == {"ordinary_docs"} else "ordinary code change")
+
+    def check_risk_gate(self, statuses):
+        risk = statuses.get("risk-gate") or {}
+        if risk.get("state") and risk.get("state") != "success":
+            desc = str(risk.get("description") or "")
+            if "needs owner-approved" in desc and "or agent-approved" not in desc and self.tier == TIER_GREEN:
+                self.mark(TIER_RED, f"risk-gate: {desc}", "risk_gate_owner")
+
+    def downgrade(self, coordinator, auto):
+        if self.uncertain:
+            return
+        if (self.tier == TIER_RED and not self.red_beyond_repo
+                and self.categories <= (_DOWNGRADE_REPO_CATEGORIES | {"ordinary_docs", "ordinary_code"})):
+            kind = downgrade_kind(self.repo, self.pol, self.files)
+            if kind:
+                self.tier = TIER_YELLOW
+                self.categories -= _DOWNGRADE_REPO_CATEGORIES
+                self.categories.add(f"{kind}_only_downgrade")
+                self.reasons.append(f"{kind}-only change; RED downgraded to YELLOW")
+        if (self.tier == TIER_YELLOW and not coordinator and not self.pol.get("merge_deploys")
+                and not self.funds and auto and self.categories == {"trusted_action_sha_pin"}):
+            self.tier = TIER_GREEN
+            self.categories.add("dependabot_patch_minor")
+            self.reasons.append("Dependabot trusted-action SHA pin bump; downgraded to GREEN")
+
+    def result(self):
+        categories = sorted(self.categories)
+        urgency = classify_red_urgency(self.tier, categories, reason="; ".join(self.reasons[:3]), uncertain=self.uncertain)
+        return {
+            "tier": self.tier, "urgency": urgency, "reasons": self.reasons, "categories": categories,
+            "uncertain": self.uncertain, "unattended": self.unattended, "unattended_signals": self.signals,
+        }
+
+
 def classify_pr_tier(
     *,
     repo: str,
@@ -1083,307 +1222,19 @@ def classify_pr_tier(
 
     Defaults to RED whenever classification is uncertain.
     """
-    base_contents = base_contents or {}
-    head_contents = head_contents or {}
-    statuses = statuses or {}
-    trusted_actions = (*(pol.get("trusted_actions") or DEFAULT_TRUSTED_ACTIONS), f"{repo.split('/')[0]}/*")
-    is_unattended, unattended_signals = detect_unattended_agent(
-        pr,
-        comments=comments,
-        builder_login=builder_login,
-        autofix_login=autofix_login,
-        pol=pol,
-        push_activity=push_activity,
-        pr_commit_shas=pr_commit_shas,
-    )
-    supervision_proof: dict | None = None
-    funds = is_funds_path_repo(repo, pol)
+    evidence = dict(builder_login=builder_login, autofix_login=autofix_login, pol=pol,
+                    push_activity=push_activity, pr_commit_shas=pr_commit_shas)
+    unattended, signals = detect_unattended_agent(pr, comments=comments, **evidence)
 
-    tier = TIER_GREEN
-    reasons: list[str] = []
-    categories: set[str] = set()
-    uncertain = False
-    repo_level_done = False
-    red_beyond_repo = False  # a RED mark raised after the repo-level checks (file or post-loop rule)
+    def proof():
+        return verify_supervised_push_proof(pr, owner_login=owner_login, **evidence)
 
-    def mark(level: str, reason: str, category: str, is_uncertain: bool = False) -> None:
-        nonlocal tier, uncertain, red_beyond_repo
-        if repo_level_done and level == TIER_RED:
-            red_beyond_repo = True
-        tier = _bump_tier(tier, level)
-        if reason and reason not in reasons:
-            reasons.append(reason)
-        if category:
-            categories.add(category)
-        if is_uncertain:
-            uncertain = True
-
-    if is_coordinator_repo:
-        mark(TIER_RED, "changes the coordinator itself; owner approval needed", "coordinator_self")
-    if goes_live(pol, pr_files):
-        if (
-            str(pol.get("merge_deploys_urgency") or "").strip().lower() == URGENCY_DAILY_DIGEST
-            and not funds
-        ):
-            mark(TIER_RED, "merging this static site publishes; owner approval batched in daily digest", "static_site_deploy")
-        else:
-            mark(TIER_RED, "merging this repository deploys; owner approval needed", "production_deploy")
-    repo_level_done = True
-
+    decision = _Classification(repo, pol, pr_files, unattended, signals, dependabot_kind, verify_sha_targets_fn, proof)
+    decision.repository(is_coordinator_repo)
     if not isinstance(pr_files, list) or not pr_files:
-        mark(TIER_RED, "uncertain classification: missing PR file list", "uncertain", is_uncertain=True)
-        return {
-            "tier": tier,
-            "urgency": URGENCY_IMMEDIATE,
-            "reasons": reasons,
-            "categories": sorted(categories),
-            "uncertain": True,
-            "unattended": is_unattended,
-            "unattended_signals": unattended_signals,
-        }
+        decision.mark(TIER_RED, "uncertain classification: missing PR file list", "uncertain", uncertain=True)
+        return decision.result()
 
-    expected_count = pr.get("changed_files")
-    if isinstance(expected_count, int) and expected_count > 0 and len(pr_files) != expected_count:
-        mark(
-            TIER_RED,
-            f"uncertain classification: truncated PR file list ({len(pr_files)}/{expected_count})",
-            "uncertain",
-            is_uncertain=True,
-        )
-
-    custom_owner_paths = [p for p in (pol.get("owner_paths") or []) if str(p).strip()]
-    custom_red_paths = [p for p in (pol.get("red_paths") or []) if str(p).strip()]
-    unattended_funds_paths = [
-        p for p in (
-            list(pol.get("funds_paths") or [])
-            + list(pol.get("unattended_funds_deny_paths") or [])
-        )
-        if str(p).strip()
-    ]
-
-    for f in pr_files:
-        fname = str(f.get("filename") or "")
-        prev = str(f.get("previous_filename") or "")
-        status = str(f.get("status") or "")
-        paths = [p for p in (fname, prev) if p]
-        if not fname:
-            mark(TIER_RED, "uncertain classification: file entry missing filename", "uncertain", is_uncertain=True)
-            continue
-
-        if not _patch_is_complete(f):
-            mark(TIER_RED, f"uncertain classification: incomplete diff patch for `{fname}`", "uncertain", is_uncertain=True)
-
-        patch = str(f.get("patch") or "")
-        added, removed = _split_patch_lines(patch)
-        changed = added + removed
-        is_doc = all(DOC_EXT_RE.search(p) for p in paths)
-
-        # 0. Changes without an effect the Owner decides on (gates/owner_scope.py), and deleted data.
-        if not is_doc and deletes_data(paths, added):
-            mark(TIER_RED, f"deletes stored data in `{fname}`", "data_deletion")
-            continue
-        routine = routine_change(repo, pol, f, base_contents.get(fname), head_contents.get(fname), trusted=trusted_actions,
-                                 verify_fn=verify_sha_targets_fn, overrides_path=overrides_path)
-        if routine:
-            mark(TIER_YELLOW, *routine)
-            continue
-
-        # 1. Explicit repo/org always-red paths. Record custom owner_paths without
-        # short-circuiting so urgent checks (money/trading, deploys, secrets/IAM,
-        # rule loosening) ALWAYS run before urgency is decided.
-        if any(_matches_rule(p, rule) for p in paths for rule in (*custom_red_paths, *owner_rules(pol, p))):
-            mark(TIER_RED, f"touches protected red path `{fname}`", "money_trading")
-            continue
-        if any(_matches_rule(p, rule) for p in paths for rule in custom_owner_paths):
-            mark(TIER_RED, f"changes owner paths: {fname}", "owner_path")
-
-        # 2. Money and trading controls (approval/frozen files, live switches, limits, risk tier).
-        if funds and approval_file(paths):
-            mark(TIER_RED, f"touches approval/frozen policy file `{fname}`", "money_trading")
-            continue
-        if funds and not is_doc and money_change(paths, changed):
-            mark(TIER_RED, f"diff touches live switch, trading limit, or risk tier in `{fname}`", "money_trading")
-            continue
-
-        # 2b. Funds-path deny-list (AgentOps docs/ai-maintenance.md, PR #101):
-        # GREEN requires positive GitHub-native push-activity proof + no unattended signal.
-        # Step 3 judges workflows, so only a configured path counts for them here.
-        if not is_doc and any(
-            any(_matches_rule(p, rule) for rule in unattended_funds_paths) if WORKFLOW_PATH_RE.match(p)
-            else matches_unattended_funds_deny_list(p, unattended_funds_paths) for p in paths
-        ):
-            if supervision_proof is None:
-                sup_ok, sup_why, sup_actor = verify_supervised_push_proof(
-                    pr, push_activity, builder_login=builder_login, owner_login=owner_login,
-                    autofix_login=autofix_login, pol=pol, pr_commit_shas=pr_commit_shas,
-                )
-                supervision_proof = {"verified": sup_ok, "reason": sup_why, "actor": sup_actor}
-            red_reason, red_ambig = _evaluate_funds_path_guard(
-                fname, is_unattended=is_unattended, unattended_signals=unattended_signals,
-                supervision_proof=supervision_proof,
-            )
-            if red_reason:
-                mark(TIER_RED, red_reason, "money_trading", is_uncertain=red_ambig)
-                continue
-
-        # 3. Workflows, by what they can do before and after (gates/workflow_effect.py).
-        if any(WORKFLOW_PATH_RE.match(p) for p in paths):
-            found = workflow_reason(
-                f, base_contents.get(fname), head_contents.get(fname), funds=funds, trusted=trusted_actions,
-                verify_fn=verify_sha_targets_fn)
-            if not found and (pol.get("auto_workflows", True) is not True or pol.get("auto_pins", True) is not True):
-                found = f"changes workflow `{fname}`, which this repository reserves for the Owner", "workflow_edit"
-            if found:
-                mark(TIER_RED, *found, is_uncertain=found[1] == "uncertain")
-            else:
-                mark(TIER_YELLOW, f"workflow change without new access in `{fname}`", "workflow_routine")
-            continue
-
-        # 4. Credentials and new access; on the funds path also deploy files and login code.
-        if what := grants_access(paths, added, status) or (login_change(paths, changed) if funds else ""):
-            mark(TIER_RED, f"{what} `{fname}`", "secrets_iam")
-            continue
-        if funds and any(DEPLOY_PATH_RE.search(_norm_path(p)) for p in paths):
-            mark(TIER_RED, f"touches production deploy/infra path `{fname}`", "production_deploy")
-            continue
-
-        # 5. Safety bypasses / test weakening anywhere.
-        if TEST_PATH_RE.search(fname) and any(TEST_SKIP_RE.search(ln) for ln in added):
-            mark(TIER_RED, f"loosens test coverage (skip directive added in `{fname}`)", "rule_loosening")
-            continue
-        if not is_doc and any(SAFETY_BYPASS_RE.search(ln) for ln in added):
-            mark(TIER_RED, f"loosens safety check (bypass/ignore directive added in `{fname}`)", "rule_loosening")
-            continue
-
-        # 6. Governance files (policy JSON, CODEOWNERS, governance docs, security configs, gates).
-        if any(_is_governance_path(p) for p in paths):
-            if status not in ("modified", "added") or prev:
-                mark(TIER_RED, f"deletes or renames governance file `{fname}`", "rule_loosening")
-                continue
-            if GOVERNANCE_DOC_PATH_RE.match(fname):
-                verdict, doc_reasons = analyze_governance_doc_change(patch, status)
-                if verdict == "docs":
-                    mark(TIER_YELLOW, f"governance docs-only update in `{fname}`", "governance_docs")
-                else:
-                    mark(TIER_RED, "; ".join(doc_reasons) or f"loosens governance doc `{fname}`", "rule_loosening")
-                continue
-            if GOVERNANCE_POLICY_JSON_RE.match(fname):
-                if status == "added":
-                    mark(TIER_RED, f"uncertain classification: newly added policy `{fname}`", "uncertain", is_uncertain=True)
-                    continue
-                verdict, pol_reasons = analyze_policy_json_change(
-                    _json_or_none(base_contents.get(fname)), _json_or_none(head_contents.get(fname)))
-                if verdict in ("tighten", "noop"):
-                    mark(TIER_YELLOW, f"governance policy tightening in `{fname}`", "governance_tighten")
-                elif verdict == "loosen":
-                    mark(TIER_RED, f"loosens governance rule in `{fname}`: {'; '.join(pol_reasons)}", "rule_loosening")
-                else:
-                    mark(TIER_RED, f"uncertain governance change in `{fname}`: {'; '.join(pol_reasons)}", "uncertain", is_uncertain=True)
-                continue
-            if CODEOWNERS_PATH_RE.match(fname):
-                removed_files = {
-                    str(item.get("filename") or "")
-                    for item in pr_files
-                    if str(item.get("status") or "") == "removed"
-                }
-                verdict, co_reasons = analyze_codeowners_change(
-                    base_contents.get(fname),
-                    head_contents.get(fname),
-                    removed_files=removed_files,
-                )
-                if verdict in ("tighten", "noop"):
-                    mark(TIER_YELLOW, f"CODEOWNERS tightening in `{fname}`", "governance_tighten")
-                elif verdict == "loosen":
-                    mark(TIER_RED, f"loosens CODEOWNERS in `{fname}`: {'; '.join(co_reasons)}", "rule_loosening")
-                else:
-                    mark(TIER_RED, f"uncertain CODEOWNERS change in `{fname}`", "uncertain", is_uncertain=True)
-                continue
-            if SECURITY_CONFIG_PATH_RE.match(fname):
-                verdict, sc_reasons = analyze_security_config_change(fname, patch, status)
-                if verdict == "tighten":
-                    mark(TIER_YELLOW, f"security config tightening/pin in `{fname}`", "governance_tighten")
-                else:
-                    mark(TIER_RED, f"loosens security config `{fname}`: {'; '.join(sc_reasons)}", "rule_loosening")
-                continue
-            if (fname == "governance/merge_gate.py" or GATE_SYNC_TEST_PATH_RE.match(fname)) and allowlisted_gate_sync_ok:
-                mark(TIER_YELLOW, "allowlisted merge_gate.py sync", "governance_tighten")
-                continue
-            mark(TIER_RED, f"changes governance code/path `{fname}`", "governance_code")
-            continue
-
-        # 7. Ordinary code, ordinary docs, or Dependabot dependency updates -> GREEN.
-        if dependabot_kind in set(pol.get("dependabot_auto", ["patch", "minor"])):
-            categories.add("dependabot_patch_minor")
-        elif is_doc:
-            categories.add("ordinary_docs")
-        else:
-            categories.add("ordinary_code")
-
-    # Dependabot major updates when policy asks the owner to decide stay RED.
-    if dependabot_kind is not None and dependabot_kind not in set(pol.get("dependabot_auto", ["patch", "minor"])):
-        if pol.get("dependabot_major") == "owner":
-            mark(TIER_RED, f"Dependabot {dependabot_kind} update needs the owner", "dependabot_major")
-
-    # Risk-gate explicit owner-only escalation (e.g. strict-repo R2 path or volume cap) fails closed to RED
-    # if the PR wasn't already classified as RED or YELLOW.
-    risk = statuses.get("risk-gate") or {}
-    if risk.get("state") and risk.get("state") != "success":
-        desc = str(risk.get("description") or "")
-        if "needs owner-approved" in desc and "or agent-approved" not in desc and tier == TIER_GREEN:
-            mark(TIER_RED, f"risk-gate: {desc}", "risk_gate_owner")
-
-    # Docs-only / tests-only downgrade: RED caused solely by repo-level reasons becomes YELLOW.
-    if (
-        tier == TIER_RED
-        and not uncertain
-        and not red_beyond_repo
-        and categories <= (_DOWNGRADE_REPO_CATEGORIES | {"ordinary_docs", "ordinary_code"})
-    ):
-        kind = downgrade_kind(repo, pol, pr_files)
-        if kind:
-            tier = TIER_YELLOW
-            categories -= _DOWNGRADE_REPO_CATEGORIES
-            categories.add(f"{kind}_only_downgrade")
-            reasons.append(f"{kind}-only change; RED downgraded to YELLOW")
-
-    # Quiet auto-merge (GREEN) for Dependabot pure trusted-action SHA pin bumps
-    # on non-funds, non-deploy, non-coordinator repos.
-    if (
-        tier == TIER_YELLOW
-        and not uncertain
-        and not is_coordinator_repo
-        and not pol.get("merge_deploys")
-        and not is_funds_path_repo(repo, pol)
-        and dependabot_kind is not None
-        and dependabot_kind in set(pol.get("dependabot_auto", ["patch", "minor"]))
-        and categories == {"trusted_action_sha_pin"}
-    ):
-        tier = TIER_GREEN
-        categories = {"dependabot_patch_minor", "trusted_action_sha_pin"}
-        reasons.append("Dependabot trusted-action SHA pin bump; downgraded to GREEN")
-
-    if not reasons:
-        if "dependabot_patch_minor" in categories:
-            reasons.append("patch/minor dependency update")
-        elif categories == {"ordinary_docs"}:
-            reasons.append("ordinary docs change")
-        else:
-            reasons.append("ordinary code change")
-
-    sorted_cats = sorted(categories)
-    urgency = classify_red_urgency(
-        tier,
-        sorted_cats,
-        reason="; ".join(reasons[:3]),
-        uncertain=uncertain,
-    )
-    return {
-        "tier": tier,
-        "urgency": urgency,
-        "reasons": reasons,
-        "categories": sorted_cats,
-        "uncertain": uncertain,
-        "unattended": is_unattended,
-        "unattended_signals": unattended_signals,
-        "supervision_proof": supervision_proof,
-    }
+    decision.check_files(pr, base_contents or {}, head_contents or {}, overrides_path, allowlisted_gate_sync_ok)
+    decision.final_checks(statuses or {}, is_coordinator_repo)
+    return {**decision.result(), "supervision_proof": decision.proof}
