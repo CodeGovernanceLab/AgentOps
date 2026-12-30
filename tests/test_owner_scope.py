@@ -123,7 +123,8 @@ class OwnerScopeTests(unittest.TestCase):
                 self.assertEqual(self.tier(changed(name, '"max_loss": 5'), repo=FUNDS), "GREEN")
 
     def test_deleting_stored_data_needs_the_owner(self):
-        for line in ("DROP TABLE users;", "alter table a drop column b;", "TRUNCATE TABLE logs", "DELETE FROM users;",
+        for line in ("DROP TABLE users;", "alter table a drop column b;", "TRUNCATE TABLE logs", "TRUNCATE logs;",
+                     "truncate app.logs cascade", "DELETE FROM users;",
                      "delete from users", "DELETE FROM app.users u"):
             with self.subTest(line=line):
                 for pol in ({},):
@@ -132,6 +133,8 @@ class OwnerScopeTests(unittest.TestCase):
         self.assertEqual(self.tier(changed("src/db/change.sql", "DELETE FROM users u", "WHERE u.id = 1")), "GREEN")
         self.assertEqual(self.tier(changed("src/db/Dao.java", 'run("DELETE FROM users");')), "RED")
         self.assertEqual(self.tier(changed("src/db/Dao.java", 'run("DELETE FROM users WHERE id = ?");')), "GREEN")
+        self.assertEqual(self.tier(changed("src/db/change.sql", "-- we truncate long names;")), "GREEN")
+        self.assertEqual(self.tier(changed("src/ui/text.py", "truncate names;")), "GREEN")
         self.assertEqual(self.tier(changed("src/ui/Menu.java", 'label("Delete from list");')), "GREEN")
         self.assertEqual(self.tier(changed("tests/test_db.py", "DROP TABLE users")), "GREEN")
         renamed_from_test = {
@@ -194,6 +197,16 @@ class OwnerScopeTests(unittest.TestCase):
         ):
             with self.subTest(old=old, new=new):
                 self.assertEqual(self.workflow(old, new, base=base), want)
+        inline = "on: [push, pull_request]\npermissions: read-all\njobs:\n  a:\n    steps:\n      - run: pytest\n"
+        self.assertEqual(self.workflow("[push, pull_request]", "[push]", base=inline), "RED")
+
+    def test_the_word_secrets_in_a_title_uses_none(self):
+        run = "      - run: python3 collect.py\n"
+        for step, want in (("      - name: Scan for secrets\n", "YELLOW"),
+                           ("      - name: Scan ${{ toJSON(secrets) }}\n", "RED"),
+                           ("      - env: {ALL: \"${{ toJSON(secrets) }}\"}\n", "RED")):
+            with self.subTest(step=step):
+                self.assertEqual(self.workflow(run, step + "        run: python3 collect.py\n"), want)
 
     def overrides(self, base, head, repo="ops/records", at="autoland/policy-overrides.json"):
         name = "autoland/policy-overrides.json"

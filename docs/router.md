@@ -177,7 +177,8 @@ in Telegram without opening GitHub:
      or empty check data fails closed), then add `owner-approved` with the per-org Owner PAT
      through the same helper as the single card. Items that fail any check are skipped and listed
      in the result message with the reason; there is no pre-validated bulk write. Items that GitHub
-     did not answer or refused to write get a new card, so the Owner can try again.
+     did not answer or refused to write, or whose checks were not green at that moment, get a
+     new card, so the Owner can try again.
    - `Skip` removes an item from this batch and keeps that head out of future batches.
      When no items remain, the router replaces the card with a short completion
      message and removes its buttons.

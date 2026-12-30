@@ -43,6 +43,8 @@ _DELETE_ALL = (r"\bDELETE\s+FROM\s+[\w.`\"\[\]]+(?![\w.`\"\[\]])"
                r"(?!\s*(?:(?:AS\s+)?\w+\s+)?(?:WHERE|USING|LIMIT|ORDER|JOIN|INNER|LEFT)\b)")
 DELETE_ALL_RE = re.compile(_DELETE_ALL)
 DELETE_ALL_SQL_RE = re.compile(_DELETE_ALL, re.I)
+# Most databases accept TRUNCATE without TABLE. Only in SQL files: elsewhere it is an ordinary word.
+TRUNCATE_SQL_RE = re.compile(r"(?:^|;|>)\s*TRUNCATE\s+(?!TABLE\b)[\w.`\"\[\]]+\s*(?:;|,|<|$|\b(?:CASCADE|RESTART|RESTRICT)\b)", re.I | re.M)
 SQL_FILE_RE = re.compile(r"\.(?:sql|xml)$", re.I)
 
 
@@ -318,5 +320,6 @@ def deletes_data(paths: list[str], added: list[str]) -> bool:
     if paths and all(TEST_PATH_RE.search(p) for p in paths):
         return False
     text = "\n".join(added)
-    delete_all = DELETE_ALL_SQL_RE if any(SQL_FILE_RE.search(p) for p in paths) else DELETE_ALL_RE
-    return bool(DROP_RE.search(text) or delete_all.search(text))
+    if any(SQL_FILE_RE.search(p) for p in paths):
+        return any(rule.search(text) for rule in (DROP_RE, DELETE_ALL_SQL_RE, TRUNCATE_SQL_RE))
+    return bool(DROP_RE.search(text) or DELETE_ALL_RE.search(text))
