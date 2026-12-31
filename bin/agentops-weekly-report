@@ -20,6 +20,7 @@ if str(BIN_DIR.parent) not in sys.path:
 
 from gates.ai_cost import cost_lines, read_week  # noqa: E402
 from gates.check_speed import read_speed, speed_lines  # noqa: E402
+from gates.cloud_cost import cloud_cost_lines, read_cost  # noqa: E402
 from gates.github_read import read_json  # noqa: E402
 from gates.public_output import hidden_count, private_repositories, public_note, without_private  # noqa: E402
 
@@ -325,7 +326,9 @@ def main() -> int:
         tg_text = format_weekly_telegram(groups, days=days, locale=locale)
         zh = locale.startswith("zh")
         # Telegram only: these lines name private repositories.
-        blocks = [cost_lines(read_week(), zh=zh), check_speed_lines(owners, zh=zh)]
+        cloud = cloud_cost_lines(read_cost(dt.datetime.now(dt.timezone.utc).date()),
+                                 configured=bool(os.environ.get("BILLING_TABLE")), zh=zh)
+        blocks = [cost_lines(read_week(), zh=zh) + cloud, check_speed_lines(owners, zh=zh)]
         tg_text += "".join("\n\n" + "\n".join(lines) for lines in blocks if lines)
         if not send_telegram(tg_token, tg_chat, tg_text):
             print("warning: weekly Telegram report delivery failed", file=sys.stderr)
