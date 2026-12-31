@@ -14,7 +14,7 @@ over without copying credentials around.
 | reviewer | advisory AI review comments (optional receipt-based bots) | GitHub reviewer App (e.g. Codex) | its own keys |
 | owner | approvals, settings, secrets, deploys | personal account (full Owner `gh` login on the Owner's Mac) | personal login |
 
-Development flow: [docs/workflow.md](docs/workflow.md). Design: [docs/design.md](docs/design.md). Details and authority limits: [docs/roles.md](docs/roles.md). Unattended AI maintenance limits: [docs/ai-maintenance.md](docs/ai-maintenance.md).
+Development flow: [docs/workflow.md](docs/workflow.md). How projects are deployed: [docs/deployment.md](docs/deployment.md). Design: [docs/design.md](docs/design.md). Details and authority limits: [docs/roles.md](docs/roles.md). Unattended AI maintenance limits: [docs/ai-maintenance.md](docs/ai-maintenance.md).
 
 ## Quick start
 

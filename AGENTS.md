@@ -25,7 +25,7 @@ across the owner's repositories without migrating credentials. Read
 - `router/` — Cloudflare Worker that turns Coordinator App webhooks into Autoland runs.
 - `bootstrap.sh` — prepares a host for its roles, then runs the doctor.
 - `config.example` — the only place host-specific values are described.
-- `docs/` — development workflow, roles and authority, router setup, new-host steps, per-agent setup.
+- `docs/` — development workflow, deployment patterns, roles and authority, router setup, new-host steps, per-agent setup.
 - `tests/` — offline tests (`bash tests/run.sh`); CI runs them with shellcheck.
 
 ## Local checks
