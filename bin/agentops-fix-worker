@@ -33,7 +33,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE.parent) not in sys.path:
     sys.path.insert(0, str(HERE.parent))
 
-from gates import notification_tier as nt, weekly_fix  # noqa: E402
+from gates import notification_tier as nt, structure_cleanup, weekly_fix  # noqa: E402
 from gates.review_receipt import AI_RECEIPT_MARK, matches_head_sha, receipt_matches_head  # noqa: E402
 from gates.fix_runner_supply import classify_runner_failure, is_quota_exhausted, paused_notice  # noqa: E402,F401
 
@@ -572,7 +572,8 @@ def main(argv: list[str]) -> int:
     worker = FixWorker(cfg, dry=dry)
     results = worker.run_once(repo=args.repo, pr_num=args.pr, max_prs=args.max_prs, lease_hours=args.lease_hours)
     if not args.repo and not any(outcome != "skipped" for outcome, _ in results):
-        weekly_fix.run(worker)  # one repair per poll: the job has 30 minutes
+        if not weekly_fix.run(worker):  # one repair per poll: the job has 30 minutes
+            structure_cleanup.run(worker)
     return int(any(outcome == "error" for outcome, _ in results))
 
 

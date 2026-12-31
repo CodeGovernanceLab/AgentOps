@@ -98,6 +98,13 @@ GitHub: CI checks + advisory AI review (e.g. Codex App)
   per repository for a supervised session. A used-up AI quota leaves everything
   unmarked for a later poll. `--dry-run` lists the open findings. Repositories where
   the autofix App cannot write, such as the governance repositories, are left alone.
+- Weekly structure clean-up (`gates/structure_cleanup.py`): when that follow-up has nothing
+  to do, the worker removes one block of copied code (10 to 60 equal lines), one in seven
+  days over all repositories with `"weekly_cleanup": true` in their `autoland.json`.
+  Repositories take turns. Each attempt is noted first in the closed issue "Weekly
+  structure clean-up log" of that repository, so no block is tried twice.
+  A change that leaves the copy or adds another one is refused. The limits of
+  the review follow-up apply, and the pull request passes the normal gates.
 
 ## When a pull request does not merge
 

@@ -22,8 +22,10 @@ import re
 import shlex
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Callable
 
 from gates.fix_runner_supply import classify_runner_failure
 from gates.merge_limits import REVERT_PREFIX
@@ -31,6 +33,7 @@ from gates.review_receipt import extract_codex_badge_severities
 from gates.tier_patterns import _is_governance_path, matches_unattended_funds_deny_list
 
 BRANCH_PREFIX = "chore/weekly-cleanup-"
+STRUCTURE_PREFIX = BRANCH_PREFIX + "structure-"  # opened by gates/structure_cleanup.py
 PR_LABEL, HUMAN_LABEL = "batch-hygiene", "needs-human"
 ISSUE_TITLE = "Review findings that need a supervised session"
 # Long enough to keep findings through a month without AI quota.
@@ -44,6 +47,16 @@ OFF_LIMITS_RE = re.compile(
     re.I,
 )
 DONE = frozenset({200, 201})
+
+
+@dataclass(frozen=True)
+class Job:
+    """What the agent is asked to do and how its pull request is described."""
+
+    prompt: str
+    message: str
+    body: str
+    problem: Callable[[Path], str] = lambda tree: ""  # says why the finished change is refused, or ""
 
 
 def off_limits(path: str) -> bool:
@@ -77,7 +90,8 @@ def repaired_recently(gh, repo: str, autofix_slug: str, now: datetime) -> bool:
     """True when this repository already got its repair pull request for the week, merged or not."""
     since = (now - timedelta(days=REPAIR_INTERVAL_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
     recent = gh.get(f"/repos/{repo}/pulls?state=all&sort=created&direction=desc&per_page=100") or []
-    return any(str(pull.get("created_at") or "") > since and is_weekly_pr(pull, autofix_slug) for pull in recent)
+    return any(str(pull.get("created_at") or "") > since and is_weekly_pr(pull, autofix_slug)
+               and not _opened_by_app(pull, autofix_slug, STRUCTURE_PREFIX) for pull in recent)
 
 
 def _is_open(comment: dict) -> bool:
@@ -235,8 +249,11 @@ class _Tree:
         return res.stdout or ""
 
 
-def _run_agent(worker, tree: _Tree, repo: str, findings: list[dict]):
-    prompt = build_prompt(repo, findings)
+def review_job(repo: str, findings: list[dict]) -> Job:
+    return Job(build_prompt(repo, findings), "fix: address findings from merged pull requests", pull_body(findings))
+
+
+def _run_agent(worker, tree: _Tree, repo: str, prompt: str):
     with tempfile.NamedTemporaryFile("w", suffix=".md", encoding="utf-8") as handle:
         handle.write(prompt)
         handle.flush()
@@ -245,25 +262,25 @@ def _run_agent(worker, tree: _Tree, repo: str, findings: list[dict]):
                               timeout=worker.timeout, capture_output=True, text=True)
 
 
-def _publish(gh, tree: _Tree, repo: str, base: str, branch: str, findings: list[dict]) -> str:
-    message, bot = "fix: address findings from merged pull requests", f"{tree.worker.autofix}[bot]"
+def _publish(gh, tree: _Tree, repo: str, base: str, branch: str, job: Job) -> str:
+    message, bot = job.message, f"{tree.worker.autofix}[bot]"
     tree("-c", f"user.name={bot}", "-c", f"user.email={bot}@users.noreply.github.com", "commit", "-m", message)
     tree("push", "origin", f"HEAD:refs/heads/{branch}")
     status, pull = gh.call("POST", f"/repos/{repo}/pulls",
-                           {"title": message, "head": branch, "base": base, "body": pull_body(findings)})
+                           {"title": message, "head": branch, "base": base, "body": job.body})
     if status not in DONE or not isinstance(pull, dict):
         raise RuntimeError(f"pull request not opened (HTTP {status})")
     gh.call("POST", f"/repos/{repo}/issues/{pull['number']}/labels", {"labels": [PR_LABEL]})
     return f"opened #{pull['number']}"
 
 
-def _attempt(worker, gh, repo: str, base: str, branch: str, findings: list[dict]) -> tuple[str, str]:
+def attempt(worker, gh, repo: str, base: str, branch: str, job: Job) -> tuple[str, str]:
     """Return (result, detail): "opened", "unchanged", "no_supply" or "failed"."""
     sha = (gh.get(f"/repos/{repo}/commits/{base}") or {}).get("sha") or ""
     mirror, path = worker._prepare_worktree(repo, base, sha, branch)
     try:
         tree = _Tree(worker, path)
-        res = _run_agent(worker, tree, repo, findings)
+        res = _run_agent(worker, tree, repo, job.prompt)
         if res.returncode != 0:
             outcome, summary, _ = classify_runner_failure(res)
             return ("failed" if outcome == "error" else "no_supply"), summary
@@ -272,10 +289,10 @@ def _attempt(worker, gh, repo: str, base: str, branch: str, findings: list[dict]
         names = tree("diff", "--cached", "--name-status", "--no-renames", sha)
         if not names.strip():
             return "unchanged", "the agent found nothing to change"
-        problem = scope_problem(names, tree("diff", "--cached", "--numstat", "--no-renames", sha))
+        problem = scope_problem(names, tree("diff", "--cached", "--numstat", "--no-renames", sha)) or job.problem(path)
         if problem:
             return "failed", f"the proposed change {problem}"
-        return "opened", _publish(gh, tree, repo, base, branch, findings)
+        return "opened", _publish(gh, tree, repo, base, branch, job)
     except subprocess.TimeoutExpired:
         return "failed", "the agent ran out of time"
     except (RuntimeError, OSError) as err:
@@ -292,7 +309,7 @@ def repair(worker, gh, repo: str, base: str, branch: str, findings: list[dict]) 
     if not batch:
         return f"{len(reserved)} finding(s) handed over" if reserved else "no write access, findings left"
     try:
-        result, detail = _attempt(worker, gh, repo, base, branch, batch)
+        result, detail = attempt(worker, gh, repo, base, branch, review_job(repo, batch))
     except (RuntimeError, OSError) as err:  # the checkout failed before the agent ran
         result, detail = "no_supply", str(err)
     if result == "no_supply":
@@ -302,12 +319,12 @@ def repair(worker, gh, repo: str, base: str, branch: str, findings: list[dict]) 
     return f"{len(batch)} finding(s), {detail}"
 
 
-def run(worker, *, env=None, now: datetime | None = None) -> None:
-    """Handle the repository with the most severe finding; in a dry run only report."""
+def run(worker, *, env=None, now: datetime | None = None) -> bool:
+    """Handle the repository with the most severe finding and say whether one was; in a dry run only report."""
     env = os.environ if env is None else env
     now = now or datetime.now(timezone.utc)
     if not worker.dry and (env.get("GITHUB_EVENT_NAME") != "schedule" or not worker.runner):
-        return
+        return False
     branch = f"{BRANCH_PREFIX}{now:%Y-%m-%d}"
     queue = []
     for gh, repo, base, shown in repositories(worker):
@@ -328,4 +345,5 @@ def run(worker, *, env=None, now: datetime | None = None) -> None:
         message = repair(worker, gh, repo, base, branch, findings)
         worker.out(f"weekly review fix: {shown}: {message if shown == repo else 'handled'}")
         if "no write access" not in message:
-            return
+            return True
+    return False
