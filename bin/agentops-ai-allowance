@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Send a Telegram message before an AI caller reaches its monthly limit. The log is public: no names."""
+import datetime as dt
+import json
+import os
+import sys
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from gates.ai_allowance import SentWarnings, month_of, run  # noqa: E402
+from gates.ai_cost import read_week  # noqa: E402
+
+
+def github(method: str, path: str, body: dict | None = None):
+    request = urllib.request.Request(
+        "https://api.github.com" + path,
+        data=json.dumps(body).encode() if body is not None else None,
+        method=method,
+        headers={"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}", "Accept": "application/vnd.github+json",
+                 "Content-Type": "application/json", "User-Agent": "agentops-ai-allowance/1.0"},
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.loads(response.read())
+
+
+def telegram(text: str) -> bool:
+    request = urllib.request.Request(
+        f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage",
+        data=json.dumps({"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": text,
+                         "disable_web_page_preview": True}).encode(),
+        headers={"Content-Type": "application/json", "User-Agent": "agentops-ai-allowance/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return 200 <= response.status < 300
+    except OSError:  # the address holds the token, so never print the error
+        return False
+
+
+def main() -> int:
+    if not os.environ.get("AI_GATEWAY_URL"):
+        print("No AI gateway is configured; nothing to check.")
+        return 0
+    usage = read_week()
+    if usage is None:
+        print("::error::The AI gateway usage could not be read")
+        return 1
+    store = SentWarnings(github, os.environ["GITHUB_REPOSITORY"], month_of(dt.datetime.now(dt.timezone.utc)))
+    sent, failed = run(usage, store, telegram, key=os.environ["TELEGRAM_BOT_TOKEN"],
+                       zh=os.environ.get("AGENTOPS_TELEGRAM_LOCALE", "en").lower().startswith("zh"))
+    print(f"{len(usage['callers'])} callers checked, {sent} warnings sent, {failed} failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -398,6 +398,10 @@ governance files from the release that judges them by effect; before that they s
   GitHub `schedule` run does harm, remove it: the entry under `timers` is enough for
   the router to alert on failures with zero `event=schedule` history
   (`router/src/workflow_alerts.js`).
+- At its monthly limit the central AI gateway refuses a caller until the next month. The job
+  `ai-allowance.yml` sends one message at 80 % and one at 95 % (`gates/ai_allowance.py`) and
+  never changes a limit. It knows only the gateway's address and signs in with GitHub OIDC,
+  so gateway, router and this job may each run in an account of their own.
 - A run that never starts, or waits for an offline runner, sends no webhook. For workflows
   under `run_watch` in Owner overrides, the router checks once daily (09:07 UTC) without a
   runner (`max_open_hours`, `max_age_days`), alerting, reminding weekly, and reporting
