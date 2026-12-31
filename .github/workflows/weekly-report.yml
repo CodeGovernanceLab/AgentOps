@@ -40,6 +40,8 @@ jobs:
       AGENTOPS_TELEGRAM_LOCALE: ${{ vars.AGENTOPS_TELEGRAM_LOCALE || 'en' }}
       AI_GATEWAY_URL: ${{ vars.AI_GATEWAY_URL }}
       AGENTOPS_WEEKLY_DAYS: ${{ inputs.days || '7' }}
+      # Secrets, because these settings name a Google project and the log is public.
+      BILLING_CONFIGURED: ${{ secrets.BILLING_WIF_PROVIDER != '' }}
       AGENTOPS_DRY_RUN: ${{ inputs.dry_run == true && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,12 +69,12 @@ jobs:
         continue-on-error: true
         uses: CodeGovernanceLab/AiTaskService/.github/actions/gateway-token@8165c08952716a0ba706c45841bcb88951e52108
       - name: Sign in to Google Cloud to read the billing export
-        if: ${{ vars.BILLING_WIF_PROVIDER != '' }}
+        if: ${{ env.BILLING_CONFIGURED == 'true' }}
         continue-on-error: true
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
-          workload_identity_provider: ${{ vars.BILLING_WIF_PROVIDER }}
-          service_account: ${{ vars.BILLING_SERVICE_ACCOUNT }}
+          workload_identity_provider: ${{ secrets.BILLING_WIF_PROVIDER }}
+          service_account: ${{ secrets.BILLING_SERVICE_ACCOUNT }}
       - name: Generate weekly merge report
         env:
           BILLING_TABLE: ${{ secrets.BILLING_TABLE }}

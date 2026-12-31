@@ -409,8 +409,8 @@ governance files from the release that judges them by effect; before that they s
 - The weekly report names pull request checks that take over 5 minutes in at least half of
   their runs, and repositories whose jobs waited over 10 minutes for a machine
   (`gates/check_speed.py`). It says nothing while both limits are kept, and blocks nothing.
-- With `BILLING_WIF_PROVIDER`, `BILLING_SERVICE_ACCOUNT` (variables) and `BILLING_TABLE`
-  (secret, the BigQuery billing export) the weekly report also says when Google Cloud costs
+- With the secrets `BILLING_WIF_PROVIDER`, `BILLING_SERVICE_ACCOUNT` and `BILLING_TABLE`
+  (the BigQuery billing export) the weekly report also says when Google Cloud costs
   over 30 % and over USD 5 more than in the same days of the month before
   (`gates/cloud_cost.py`). Without them it is silent.
 - When GitHub returns `mergeable_state=unknown`, Autoland retries with backoff
