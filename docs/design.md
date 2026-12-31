@@ -402,6 +402,9 @@ governance files from the release that judges them by effect; before that they s
   under `run_watch` in Owner overrides, the router checks once daily (09:07 UTC) without a
   runner (`max_open_hours`, `max_age_days`), alerting, reminding weekly, and reporting
   recovery (`router/src/run_watch.js`).
+- The weekly report names pull request checks that take over 5 minutes in at least half of
+  their runs, and repositories whose jobs waited over 10 minutes for a machine
+  (`gates/check_speed.py`). It says nothing while both limits are kept, and blocks nothing.
 - When GitHub returns `mergeable_state=unknown`, Autoland retries with backoff
   `(5s, 10s, 15s)` (`DEFAULT_MERGEABLE_RETRY_DELAYS`, configurable via
   `AGENTOPS_MERGEABLE_RETRY_DELAYS`) before waiting so transient GitHub
