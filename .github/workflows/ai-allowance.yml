@@ -1,0 +1,41 @@
+name: AI allowance check
+
+# Warns in Telegram before an AI caller reaches its monthly limit in the central gateway.
+# `timers` in the Owner overrides starts it every two hours; the schedule is the fallback.
+on:
+  schedule:
+    - cron: "41 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write # remembers which warnings were sent
+  id-token: write # AI gateway sign-in
+
+concurrency:
+  group: ai-allowance
+  cancel-in-progress: false
+
+jobs:
+  allowance:
+    name: AI allowance check
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: coordinator
+    env:
+      AI_GATEWAY_URL: ${{ vars.AI_GATEWAY_URL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Mint central AI gateway token
+        if: ${{ vars.AI_GATEWAY_URL != '' }}
+        uses: CodeGovernanceLab/AiTaskService/.github/actions/gateway-token@8165c08952716a0ba706c45841bcb88951e52108
+      - name: Check the monthly allowances
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          AGENTOPS_TELEGRAM_LOCALE: ${{ vars.AGENTOPS_TELEGRAM_LOCALE || 'en' }}
+        run: python3 bin/agentops-ai-allowance
