@@ -119,7 +119,6 @@ export const GLOBAL_IGNORED_WORKFLOW_FILES = new Map([
 export const IGNORED_WORKFLOW_ENTRIES = Object.freeze([
   // CodeGovernanceLab
   { repo: "CodeGovernanceLab/AgentOps", file: "daily-digest.yml", reason: "daily exception digest report" },
-  { repo: "CodeGovernanceLab/AgentOps", file: "entropy-sweep.yml", reason: "weekly structural entropy audit" },
   { repo: "CodeGovernanceLab/AgentOps", file: "governance-pin-audit.yml", reason: "governance pin audit" },
   { repo: "CodeGovernanceLab/AgentOps", file: "monthly-audit.yml", reason: "monthly multi-model audit report" },
   { repo: "CodeGovernanceLab/AgentOps", file: "weekly-report.yml", reason: "weekly merge report" },

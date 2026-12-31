@@ -62,6 +62,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Fetch the shared copy check for the weekly structure clean-up
+        if: github.event_name == 'schedule'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: CodeGovernanceLab/PrGovernance
+          ref: c8d33634638b820c300cf849b74077dc4efd3fb3
+          path: .pr-governance
+          persist-credentials: false
       - name: Check autofix configuration
         id: guard
         env:
@@ -127,6 +135,7 @@ jobs:
           TARGET_PR: ${{ github.event.client_payload.pr || inputs.pr }}
           MAX_PRS: ${{ github.event.client_payload.max_prs || inputs.max_prs || '1' }}
           DRY_RUN: ${{ inputs.dry_run }}
+          AGENTOPS_COPY_RATCHET_DIR: ${{ github.workspace }}/.pr-governance/pr-governance/scripts
         run: |
           set -euo pipefail
           # OpenCode reaches a model only through the central AI gateway, with a short-lived token.
