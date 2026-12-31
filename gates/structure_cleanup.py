@@ -78,8 +78,9 @@ def _places(files: dict) -> dict[str, list[tuple[str, int]]]:
     return {text: found for text, found in places.items() if len(found) > 1}
 
 
-def copied_runs(files: dict) -> int:
-    return sum(len(found) - 1 for found in _places(files).values())
+def copied_runs(files: dict) -> dict[str, int]:
+    """Return how often each copied run of MIN_LINES lines stands in the tree."""
+    return {text: len(found) for text, found in _places(files).items()}
 
 
 def _grow(files: dict, one: tuple[str, int], two: tuple[str, int]) -> int:
@@ -151,7 +152,7 @@ def _note(gh, repo: str, number: int | None, copy: Copy) -> tuple[int, int] | No
     return (number, comment["id"]) if status in wf.DONE and isinstance(comment, dict) else None
 
 
-def build_job(ratchet, copy: Copy, runs_before: int) -> wf.Job:
+def build_job(ratchet, copy: Copy, runs_before: dict[str, int]) -> wf.Job:
     where = f"`{copy.path}` from line {copy.line} and `{copy.other}` from line {copy.other_line}"
     prompt = "\n".join([
         f"The same {copy.length} lines of code stand in {where}. Remove this copy.", "", "Rules:",
@@ -169,8 +170,8 @@ def build_job(ratchet, copy: Copy, runs_before: int) -> wf.Job:
     body = "\n".join([
         "## AI assistance", "- Model / agent: AgentOps weekly structure clean-up (unattended)", "",
         "## What changed", f"- Removes one copy of {copy.length} equal lines: {where}.", "",
-        "## How verified", "- A program compared the code before and after: this copy is gone and the repository has "
-        "fewer copied lines. The checks on this pull request are the evidence that the behaviour is the same.", "",
+        "## How verified", "- A program compared the code before and after: this copy is gone and no other "
+        "copy appeared. The checks on this pull request are the evidence that the behaviour is the same.", "",
         "## Why", "- Copied code has to be corrected in every place. One small clean-up a week removes the old copies.", "",
         "## Risk", f"- Small by construction: at most {wf.MAX_FILES} files and {wf.MAX_LINES} lines, and no workflow, "
         "governance, dependency, data or trading paths.", "",
@@ -180,7 +181,10 @@ def build_job(ratchet, copy: Copy, runs_before: int) -> wf.Job:
 
     def problem(tree: Path) -> str:
         files = read_tree(ratchet, tree)
-        if copied_runs(files) >= runs_before:
+        runs = copied_runs(files)
+        if any(count > runs_before.get(text, 0) for text, count in runs.items()):
+            return "adds another copy"
+        if sum(runs.values()) >= sum(runs_before.values()):
             return "does not reduce the copied code"
         return "leaves the copy in place" if any(found.key == copy.key for found in find_copies(files)) else ""
 
@@ -192,7 +196,7 @@ def _checkout(worker, gh, repo: str, base: str) -> tuple[Path, Path]:
     return worker._prepare_worktree(repo, base, sha, "agentops-structure-scan")
 
 
-def _pick(worker, ratchet, gh, repo: str, base: str, tried: set[str]) -> tuple[Copy, int] | None:
+def _pick(worker, ratchet, gh, repo: str, base: str, tried: set[str]) -> tuple[Copy, dict[str, int]] | None:
     mirror, tree = _checkout(worker, gh, repo, base)
     try:
         files = read_tree(ratchet, tree)
@@ -202,7 +206,7 @@ def _pick(worker, ratchet, gh, repo: str, base: str, tried: set[str]) -> tuple[C
     return (copy, copied_runs(files)) if copy else None
 
 
-def _clean(worker, ratchet, row, picked: tuple[Copy, int], now: datetime) -> str:
+def _clean(worker, ratchet, row, picked: tuple[Copy, dict[str, int]], now: datetime) -> str:
     _last_time, repo, gh, base, _shown, number, _notes = row
     copy, runs = picked
     noted = _note(gh, repo, number, copy)

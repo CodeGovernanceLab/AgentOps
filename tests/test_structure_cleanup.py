@@ -108,6 +108,19 @@ class StructureCleanupTests(unittest.TestCase):
         self.assertEqual(gh.sent("POST", "/pulls"), [])
         self.assertIn("does not reduce the copied code", gh.sent("PATCH", "/issues/comments/77")[0]["body"])
 
+    def test_a_smaller_new_copy_elsewhere_is_refused(self):
+        other = "".join(f"result_{n} = another_value(origin_{n}, weight_{n})\n" for n in range(10))
+
+        def edit(tree):
+            self.share(tree)
+            for name in ("c.py", "d.py"):
+                (tree / name).write_text(other)
+
+        gh = FakeGitHub(self.sha)
+        self.run_week(gh, edit)
+        self.assertEqual(gh.sent("POST", "/pulls"), [])
+        self.assertIn("adds another copy", gh.sent("PATCH", "/issues/comments/77")[0]["body"])
+
     def test_once_a_week_and_never_the_same_block_twice(self):
         for notes in ([note("0" * 16, "2027-01-02T00:00:00Z")], [note(self.key, "2026-12-01T00:00:00Z")]):
             self.run_week(FakeGitHub(self.sha, notes=notes), self.share)
