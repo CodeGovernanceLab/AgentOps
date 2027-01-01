@@ -140,6 +140,28 @@ class MonthlyAuditTests(unittest.TestCase):
             self.assertEqual(result["consensus_report"]["audit_mode"], mode)
             self.assertEqual(len(result["audit_errors"]), errors)
 
+    def test_central_timer_change_is_judged_like_at_the_merge(self):
+        path = "autoland/policy-overrides.json"
+        job = {"cron": "15 12 * * *"}
+        watch = {"probe.yml": {"max_age_days": {"": 2}}}
+        full, no_timer = {"timers": {"probe.yml": job}, "run_watch": watch}, {"run_watch": watch}
+        item = {"repo": "acme/records", "number": 5, "title": "Timers", "tier": "YELLOW", "private": True}
+        env = {"AGENTOPS_POLICY_OVERRIDES_REPO": "Acme/Records", "AGENTOPS_POLICY_OVERRIDES_PATH": path}
+
+        def flagged(old, new, settings):
+            files = [{"filename": path, "status": "modified", "additions": 1, "deletions": 1, "changes": 2,
+                      "patch": "@@ -1 +1 @@\n-old\n+new"}]
+            texts = [{path: json.dumps({"acme/app": side})} for side in (old, new)]
+            with mock.patch.dict("os.environ", settings, clear=False):
+                return monthly.audit_pr_item(
+                    item, files, [], pol={"owner_paths": [path]}, base_contents=texts[0], head_contents=texts[1],
+                )["flagged_should_be_red"]
+
+        self.assertFalse(flagged(full, no_timer, env))
+        self.assertFalse(flagged({}, full, env))
+        self.assertTrue(flagged(full, {"timers": {"probe.yml": job}}, env))
+        self.assertTrue(flagged(full, no_timer, {"AGENTOPS_POLICY_OVERRIDES_REPO": "acme/other"}))
+
     def test_gateway_http_call_passes_schema_and_reads_gateway_metadata(self):
         import io
         from gates.cross_vendor_review import _call_model_http_with_meta
