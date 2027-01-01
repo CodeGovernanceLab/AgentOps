@@ -278,6 +278,19 @@ test("an ambiguous send does not produce a second message on retry", async t => 
   assert.equal(w.sendMessage.length, 1);
 });
 
+test("a send without an answer counts as lost after ten minutes", async t => {
+  const w = fixture(t);
+  w.lostResponse = "sendMessage";
+  assert.equal((await w.wait()).status, 502);
+  w.lostResponse = "";
+  const later = Date.now() + 601_000;
+  t.mock.method(Date, "now", () => later);
+  assert.equal((await w.wait()).status, 202);
+  assert.equal(w.sendMessage.length, 2);
+  await w.wait();
+  assert.equal(w.sendMessage.length, 2);
+});
+
 test("noninteractive cards keep the run link through completion and never have approval buttons", async t => {
   const w = fixture(t, { TELEGRAM_OWNER_USER_ID: "" });
   await w.wait();

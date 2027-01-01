@@ -2,6 +2,7 @@
 # Mint a short-lived GitHub App installation token for an agent role.
 #
 #   agentops-token <role> <owner>            print a token for <owner>'s installation
+#   agentops-token app-jwt <role>            print a ten-minute token of the App itself
 #   agentops-token git-credential <role> get git credential helper (needs credential.useHttpPath)
 #
 # Roles and keys come from the local config (never from the repository):
@@ -18,13 +19,27 @@ conf="${AGENTOPS_CONFIG:-$HOME/.config/agentops/config}"
 die() { echo "agentops-token: $*" >&2; exit 1; }
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 
-mint() {
-  local role="$1" owner="$2" R app key cache now jwt hdr pl sig inst resp tok exp
+load_role() {
+  local role="$1" R
   R=$(echo "$role" | tr '[:lower:]-' '[:upper:]_')
   app=$(eval echo "\${AGENTOPS_${R}_APP_ID:-}")
   key=$(eval echo "\${AGENTOPS_${R}_KEY:-}")
   key="${key/#\~/$HOME}"
   [ -n "$app" ] && [ -r "$key" ] || die "role '$role' not configured in $conf"
+}
+
+app_jwt() {
+  local now hdr pl sig
+  now=$(date +%s)
+  hdr=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
+  pl=$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' $((now - 60)) $((now + 540)) "$app" | b64url)
+  sig=$(printf '%s.%s' "$hdr" "$pl" | openssl dgst -sha256 -sign "$key" -binary | b64url)
+  echo "$hdr.$pl.$sig"
+}
+
+mint() {
+  local role="$1" owner="$2" app key cache now jwt inst resp tok exp
+  load_role "$role"
 
   cache="${XDG_RUNTIME_DIR:-$HOME/.cache}/agentops"
   mkdir -p "$cache" && chmod 700 "$cache"
@@ -34,10 +49,7 @@ mint() {
     if [ "$exp" -gt $((now + 300)) ]; then echo "$tok"; return; fi
   fi
 
-  hdr=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
-  pl=$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' $((now - 60)) $((now + 540)) "$app" | b64url)
-  sig=$(printf '%s.%s' "$hdr" "$pl" | openssl dgst -sha256 -sign "$key" -binary | b64url)
-  jwt="$hdr.$pl.$sig"
+  jwt=$(app_jwt)
   api() { curl -fsS -H "Authorization: Bearer $jwt" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" "$@"; }
 
   inst=$(api "https://api.github.com/app/installations?per_page=100" \
@@ -57,6 +69,7 @@ case "${1:-}" in
     while IFS='=' read -r k v; do [ -z "$k" ] && break; case "$k" in path) path="$v";; host) host="$v";; esac; done
     [ "$host" = github.com ] && [ -n "$path" ] || exit 0
     printf 'username=x-access-token\npassword=%s\n' "$(mint "$role" "${path%%/*}")" ;;
-  ""|-h|--help) sed -n '2,12p' "$0" ;;
+  app-jwt) load_role "${2:?role}"; app_jwt ;;
+  ""|-h|--help) sed -n '2,13p' "$0" ;;
   *) mint "$1" "${2:?owner}" ;;
 esac

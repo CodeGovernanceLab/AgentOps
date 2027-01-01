@@ -146,7 +146,10 @@ in Telegram without opening GitHub:
      Approval clears the buttons. A completed workflow run sets the final result, and
      failed job events supply the job name. A rerun reuses the message.
      If Telegram loses the acknowledgement for a send, the router keeps the reservation
-     to prevent duplicate cards. Review that deployment directly on GitHub.
+     for ten minutes to prevent duplicate cards, then a new event sends the card again.
+     GitHub sends the waiting event only once. The health check (every 30 minutes) asks
+     GitHub to deliver it again, once for every deployment that waits for the Owner and up
+     to three times while the router answers with an error (`gates/missed_deployments.py`).
 5. **Batch approval card** (automatic once the Durable Object binding exists):
    - `wrangler.toml` binds the `ApprovalBatchStore` Durable Object as `APPROVAL_BATCH_STORE`
      (SQLite-backed, migration `v1`; created by the next deploy, no secret needed). Without the
