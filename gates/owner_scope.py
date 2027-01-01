@@ -62,6 +62,18 @@ def settings_reader(read_file, token_for, tokens: dict):
     return read_text
 
 
+def central_settings() -> tuple[str, str]:
+    """(repository, path) of the private central settings; the repository is empty when none is set."""
+    return (os.environ.get("AGENTOPS_POLICY_OVERRIDES_REPO", "").strip(),
+            os.environ.get("AGENTOPS_POLICY_OVERRIDES_PATH", "").strip() or "autoland/policy-overrides.json")
+
+
+def overrides_path_in(repo: str) -> str:
+    """The path of the central settings when this repository holds them, else an empty string."""
+    private, path = central_settings()
+    return path if private and repo.lower() == private.lower() else ""
+
+
 def opt_ins(read_text, repo: str) -> dict:
     """The audit settings as `Coordinator.policy` layers them: organization, repository, private Owner overrides.
 
@@ -77,8 +89,7 @@ def opt_ins(read_text, repo: str) -> dict:
     public = ".github/governance"
     folder = "governance" if read(repo, "governance/policy.json") else public
     policy = read(repo, f"{folder}/policy.json")
-    private = os.environ.get("AGENTOPS_POLICY_OVERRIDES_REPO", "").strip()
-    path = os.environ.get("AGENTOPS_POLICY_OVERRIDES_PATH", "").strip() or "autoland/policy-overrides.json"
+    private, path = central_settings()
     overrides = {name.lower(): layer for name, layer in (read(private, path) if private else {}).items()}
     layers = [
         read(f"{repo.split('/')[0]}/.github", f"{public}/autoland.json"),
