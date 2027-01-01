@@ -81,7 +81,7 @@ function fixture(t, overrides = {}) {
   };
   env.APPROVAL_BATCH_STORE = namespace(env);
   const world = {
-    env, seq: 70, reviews: [], sendMessage: [], editMessageText: [], answerCallbackQuery: [],
+    env, seq: 70, reviews: [], sendMessage: [], editMessageText: [], deleteMessage: [], answerCallbackQuery: [],
     run: { id: runId, status: "waiting", head_sha: sha, run_attempt: 1 },
     pending: [environment(8, "runtime-strategy-switch-deploy-approval")],
     prs: [4, 2, 3, 1].map(number => ({ number, title: "omit this title", merged_at: "today" })),
@@ -289,6 +289,25 @@ test("a send without an answer counts as lost after ten minutes", async t => {
   assert.equal(w.sendMessage.length, 2);
   await w.wait();
   assert.equal(w.sendMessage.length, 2);
+});
+
+test("a card that waited for six hours moves to the end of the chat once and stays usable", async t => {
+  const w = fixture(t);
+  await w.wait();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  now += 5 * 3_600_000;
+  await w.wait();
+  assert.equal(w.sendMessage.length, 1);
+  now += 2 * 3_600_000;
+  await w.wait();
+  assert.deepEqual([w.sendMessage.length, w.deleteMessage.map(m => m.message_id)], [2, [71]]);
+  now += 8 * 3_600_000;
+  await w.wait();
+  assert.equal(w.sendMessage.length, 2);
+  await w.tap(w.sendMessage[1]);
+  assert.equal(w.last().message_id, 72);
+  assert.match(w.last().text, /确认/);
 });
 
 test("noninteractive cards keep the run link through completion and never have approval buttons", async t => {

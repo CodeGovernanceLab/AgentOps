@@ -6,6 +6,9 @@ the Owner never gets a card. So the health check asks GitHub to deliver the even
 once for every deployment that waits for the Owner, and up to three times while the
 router answers with an error. The router only refreshes a card that already exists.
 
+A card can also be buried under later messages. After seven hours one more event makes
+the router move the card to the end of the chat (it does that from six hours on, once).
+
 Logs of this repository are public: results are counts and HTTP codes, never names.
 """
 
@@ -22,6 +25,7 @@ MIN_AGE = dt.timedelta(minutes=10)
 # GitHub keeps deliveries for three days.
 MAX_AGE = dt.timedelta(days=3)
 MAX_RESENDS = 3
+REMIND_AFTER = dt.timedelta(hours=7)
 MAX_PAGES = 300
 NEXT_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
 
@@ -99,6 +103,21 @@ def _answered(notice) -> bool:
     return 200 <= (notice.get("status_code") or 0) < 300
 
 
+def _next_step(notices, started, now) -> str:
+    """"send", "done" or "failed" for one waiting deployment."""
+    due = started + REMIND_AFTER
+    if now >= due:
+        later = [notice for notice in notices if _time(notice["delivered_at"]) >= due]
+        if not later:
+            return "send"
+        resends = len(later)
+    else:
+        resends = sum(bool(notice.get("redelivery")) for notice in notices)
+    if resends and _answered(notices[0]):
+        return "done"
+    return "failed" if resends >= MAX_RESENDS else "send"
+
+
 def resend_missed(owners, login, request_for, app, now=None) -> tuple[str, int]:
     """Returns a line for the public log and the number of deployments still without an answer."""
     now = now or dt.datetime.now(dt.timezone.utc)
@@ -108,19 +127,13 @@ def resend_missed(owners, login, request_for, app, now=None) -> tuple[str, int]:
     if not runs:
         return "Deployments waiting for the Owner: 0", 0
     codes, resent, failed = [], 0, 0
-    for notices in find_notices(app, runs).values():
-        if not notices:
-            codes.append("none")
-            continue
-        codes.append(str(notices[0].get("status_code")))
-        resends = sum(bool(notice.get("redelivery")) for notice in notices)
-        if resends and _answered(notices[0]):
-            continue
-        if resends >= MAX_RESENDS:
-            failed += 1
-            continue
-        app("POST", f"/app/hook/deliveries/{notices[0]['id']}/attempts")
-        resent += 1
+    for run_id, notices in find_notices(app, runs).items():
+        codes.append(str(notices[0].get("status_code")) if notices else "none")
+        step = _next_step(notices, runs[run_id]["started"], now) if notices else "done"
+        if step == "send":
+            app("POST", f"/app/hook/deliveries/{notices[0]['id']}/attempts")
+        resent += step == "send"
+        failed += step == "failed"
     line = (f"Deployments waiting for the Owner: {len(runs)} (last answer to the notice: {', '.join(codes)}), "
             f"notices sent again: {resent}, without an answer: {failed}")
     return line, failed
