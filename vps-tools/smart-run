@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""Adaptive host + cgroup + PSI + load concurrency gate for heavy commands.
+
+Usage:
+  smart-run [--cost auto|light|heavy] [--] <command> [args...]
+
+Policy (overridable via SMART_RUN_* env vars):
+- EffectiveMem = min(Host MemAvailable, cgroup memory headroom)
+- Reads memory PSI full avg10, cgroup swap ratio, 1-min load average, and ownerbox.slice RSS
+- Dynamic slot capacity (1..3 slots) and thread/worker scaling (1..3 workers)
+- Runs target command in its own process group with TMPDIR on disk, low CPU/IO priority,
+  oom_score_adj=500, and orphan-proof PGID cleanup on exit/signal.
+"""
+import fcntl
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+LOCK_DIR = os.path.expanduser(os.environ.get("SMART_RUN_LOCK_DIR", "~/.cache/smart-run-locks"))
+MIN_MEM_SLOT0_MB = int(os.environ.get("SMART_RUN_MIN_MEM_SLOT0_MB", "1400"))
+MIN_MEM_SLOT1_MB = int(os.environ.get("SMART_RUN_MIN_MEM_SLOT1_MB", "2600"))
+MIN_MEM_SLOT2_LIGHT_MB = int(os.environ.get("SMART_RUN_MIN_MEM_SLOT2_LIGHT_MB", "4096"))
+MIN_MEM_SLOT2_HEAVY_MB = int(os.environ.get("SMART_RUN_MIN_MEM_SLOT2_HEAVY_MB", "4400"))
+MAX_PSI_SLOT0 = float(os.environ.get("SMART_RUN_MAX_PSI_FULL_AVG10", "15.0"))
+MAX_PSI_SLOT1 = float(os.environ.get("SMART_RUN_MAX_PSI_SLOT1", "12.0"))
+MAX_PSI_SLOT2 = float(os.environ.get("SMART_RUN_MAX_PSI_SLOT2", "8.0"))
+MAX_SWAP_RATIO = float(os.environ.get("SMART_RUN_MAX_SWAP_RATIO", "0.90"))
+POLL_SEC = float(os.environ.get("SMART_RUN_POLL_SEC", "3.0"))
+MAX_WAIT_SEC = float(os.environ.get("SMART_RUN_MAX_WAIT_SEC", "180.0"))
+TIMEOUT_SEC = float(os.environ.get("SMART_RUN_TIMEOUT_SEC", "0"))
+OOM_SCORE_ADJ = int(os.environ.get("SMART_RUN_OOM_SCORE_ADJ", "500"))
+OWNERBOX_CGROUP = os.environ.get("SMART_RUN_OWNERBOX_CGROUP", "/sys/fs/cgroup/ownerbox.slice")
+
+LIGHT_BINS = {"ruff", "flake8", "eslint", "prettier", "git", "gh", "rg", "shellcheck", "jq", "mypy"}
+HEAVY_BINS = {"codex", "pytest", "vitest", "jest", "cargo", "webpack", "vite", "tsc", "docker", "playwright", "make"}
+
+
+def read_int_file(path: str):
+    try:
+        raw = open(path, "r", encoding="utf-8").read().strip()
+        return int(raw) if raw.isdigit() else None
+    except OSError:
+        return None
+
+
+def read_psi_full_avg10(path: str) -> float:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("full "):
+                    for tok in line.split():
+                        if tok.startswith("avg10="):
+                            return float(tok.split("=", 1)[1])
+    except (OSError, ValueError):
+        pass
+    return 0.0
+
+
+def self_cgroup_dir() -> str | None:
+    try:
+        with open("/proc/self/cgroup", "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.strip().split(":", 2)
+                if len(parts) == 3 and parts[0] == "0":
+                    rel = parts[2].lstrip("/")
+                    path = os.path.join("/sys/fs/cgroup", rel)
+                    return path if os.path.isdir(path) else None
+    except OSError:
+        pass
+    return None
+
+
+def cgroup_status() -> tuple[int, float, float]:
+    """Return (cgroup_headroom_mb, psi_full_avg10, swap_ratio)."""
+    cg = self_cgroup_dir()
+    psi_full = read_psi_full_avg10("/proc/pressure/memory")
+    if not cg:
+        return (1 << 20, psi_full, 0.0)
+
+    headroom_mb = 1 << 20
+    swap_ratio = 0.0
+    cur = cg
+    while True:
+        mem_cur = read_int_file(os.path.join(cur, "memory.current"))
+        limits = [x for x in (read_int_file(os.path.join(cur, "memory.high")), read_int_file(os.path.join(cur, "memory.max"))) if x is not None]
+        if mem_cur is not None and limits:
+            headroom_mb = min(headroom_mb, max(0, (min(limits) - mem_cur) // (1024 * 1024)))
+        sw_cur = read_int_file(os.path.join(cur, "memory.swap.current"))
+        sw_max = read_int_file(os.path.join(cur, "memory.swap.max"))
+        if sw_cur is not None and sw_max:
+            swap_ratio = max(swap_ratio, sw_cur / sw_max)
+        psi_full = max(psi_full, read_psi_full_avg10(os.path.join(cur, "memory.pressure")))
+        if cur in ("/sys/fs/cgroup", "/"):
+            break
+        cur = os.path.dirname(cur)
+
+    if swap_ratio >= MAX_SWAP_RATIO:
+        headroom_mb = 0
+    return (headroom_mb, psi_full, swap_ratio)
+
+
+def ownerbox_mem_mb() -> int:
+    cur = read_int_file(os.path.join(OWNERBOX_CGROUP, "memory.current"))
+    if cur is not None:
+        return cur // (1024 * 1024)
+    if os.path.exists("/run/ownerbox"):
+        return 1200
+    return 0
+
+
+def probe_system() -> dict:
+    host_avail = 4096
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    host_avail = int(line.split()[1]) // 1024
+                    break
+    except OSError:
+        pass
+    cg_avail, psi_full, swap_ratio = cgroup_status()
+    try:
+        load1 = os.getloadavg()[0]
+    except OSError:
+        load1 = 0.0
+    return {
+        "eff_avail": min(host_avail, cg_avail),
+        "host_avail": host_avail,
+        "psi_full": psi_full,
+        "swap_ratio": swap_ratio,
+        "load1": load1,
+        "ncpu": os.cpu_count() or 4,
+        "ownerbox_mem_mb": ownerbox_mem_mb(),
+    }
+
+
+def classify_cost(cmd: list[str], explicit: str = "auto") -> str:
+    if explicit in ("light", "heavy"):
+        return explicit
+    if not cmd:
+        return "heavy"
+    base = os.path.basename(cmd[0])
+    if base in LIGHT_BINS:
+        return "light"
+    if base in ("python", "python3") and len(cmd) >= 3 and cmd[1] == "-m":
+        if cmd[2] in ("py_compile", "ruff", "flake8", "mypy", "json.tool"):
+            return "light"
+        if cmd[2] in ("pytest", "unittest"):
+            return "heavy"
+    return "heavy"
+
+
+def allowed_slots(metrics: dict, cost: str) -> int:
+    """Return how many slots (0..3) are currently admissible for this command cost."""
+    eff, psi, load1 = metrics["eff_avail"], metrics["psi_full"], metrics["load1"]
+    ncpu = max(1, metrics["ncpu"])
+    box_mb = metrics["ownerbox_mem_mb"]
+
+    slots = 1 if (eff >= MIN_MEM_SLOT0_MB and psi < MAX_PSI_SLOT0) else 0
+    if slots == 1 and eff >= MIN_MEM_SLOT1_MB and psi < MAX_PSI_SLOT1 and load1 < ncpu * 0.85 and box_mb < 1400:
+        slots = 2
+    slot2_mem = MIN_MEM_SLOT2_LIGHT_MB if cost == "light" else MIN_MEM_SLOT2_HEAVY_MB
+    slot2_load = ncpu * (0.65 if cost == "light" else 0.55)
+    if slots == 2 and eff >= slot2_mem and psi < MAX_PSI_SLOT2 and load1 < slot2_load and box_mb < 600:
+        slots = 3
+    return slots
+
+
+def compute_thread_cap(metrics: dict, active_slots: int) -> int:
+    """Scale internal worker/thread cap (1..3) by concurrency and live headroom."""
+    if active_slots >= 3 or metrics["eff_avail"] < 2200 or metrics["psi_full"] >= 10.0:
+        return 1
+    if active_slots == 1 and metrics["eff_avail"] >= 3500 and metrics["load1"] < 2.5 and metrics["ownerbox_mem_mb"] < 600:
+        return 3
+    return 2
+
+
+def try_lock(path: str):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode())
+        return fd
+    except BlockingIOError:
+        os.close(fd)
+        return None
+
+
+def count_busy_slots(slot_paths: list[str]) -> int:
+    busy = 0
+    for path in slot_paths:
+        if not os.path.exists(path):
+            continue
+        fd = None
+        try:
+            fd = os.open(path, os.O_RDWR)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except BlockingIOError:
+            busy += 1
+        except OSError:
+            pass
+        finally:
+            if fd is not None:
+                os.close(fd)
+    return busy
+
+
+def try_admit_slot(slot_paths: list[str], admission_path: str, n_slots: int, allow_force: bool) -> tuple[int, str, int, bool] | None:
+    """Atomically verify total slot occupancy against n_slots before acquiring a free slot."""
+    adm_fd = os.open(admission_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(adm_fd, fcntl.LOCK_EX)
+        busy = count_busy_slots(slot_paths)
+        forced = allow_force and n_slots == 0 and busy == 0
+        limit = 1 if forced else n_slots
+        if busy >= limit:
+            return None
+        for idx, path in enumerate(slot_paths):
+            fd = try_lock(path)
+            if fd is not None:
+                return fd, f"slot{idx}", busy + 1, forced
+        return None
+    finally:
+        try:
+            fcntl.flock(adm_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(adm_fd)
+
+
+def acquire_slot(cost: str, probe_fn=probe_system, lock_dir: str | None = None) -> tuple[int, str, dict, int]:
+    target_dir = lock_dir or LOCK_DIR
+    os.makedirs(target_dir, mode=0o700, exist_ok=True)
+    slot_paths = [os.path.join(target_dir, f"slot{i}.lock") for i in range(3)]
+    admission_path = os.path.join(target_dir, "admission.lock")
+    start = time.monotonic()
+    announced = False
+
+    while True:
+        metrics = probe_fn()
+        elapsed = time.monotonic() - start
+        n_slots = allowed_slots(metrics, cost)
+        admitted = try_admit_slot(slot_paths, admission_path, n_slots, allow_force=elapsed >= MAX_WAIT_SEC)
+        if admitted is not None:
+            fd, slot_name, active, forced = admitted
+            if forced:
+                sys.stderr.write(
+                    f"[smart-run] max wait reached ({int(elapsed)}s, eff={metrics['eff_avail']}MiB, "
+                    f"psi_full={metrics['psi_full']:.1f}%); proceeding on {slot_name}\n"
+                )
+                sys.stderr.flush()
+            return fd, slot_name, metrics, active
+
+        if not announced:
+            sys.stderr.write(
+                f"[smart-run] queuing {cost} command (eff={metrics['eff_avail']}MiB, "
+                f"psi_full={metrics['psi_full']:.1f}%, load1={metrics['load1']:.2f}, "
+                f"box={metrics['ownerbox_mem_mb']}MiB, admissible_slots={n_slots})\n"
+            )
+            sys.stderr.flush()
+            announced = True
+        time.sleep(POLL_SEC)
+
+
+def terminate_pgid(pgid: int, grace: float = 5.0) -> None:
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        return
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except OSError:
+            return
+        time.sleep(0.2)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def parse_args(argv: list[str]) -> tuple[str, list[str]]:
+    cost = "auto"
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--":
+            idx += 1
+            break
+        if arg == "--cost" and idx + 1 < len(argv):
+            val = argv[idx + 1].strip().lower()
+            if val not in ("auto", "light", "heavy"):
+                raise ValueError(f"invalid --cost: {val}")
+            cost = val
+            idx += 2
+            continue
+        if arg.startswith("--cost="):
+            val = arg.split("=", 1)[1].strip().lower()
+            if val not in ("auto", "light", "heavy"):
+                raise ValueError(f"invalid --cost: {val}")
+            cost = val
+            idx += 1
+            continue
+        break
+    return cost, argv[idx:]
+
+
+def _build_env(tmpdir: str, threads: int) -> dict[str, str]:
+    env = os.environ.copy()
+    env.setdefault("TMPDIR", tmpdir)
+    env.setdefault("UV_CACHE_DIR", os.path.expanduser("~/.cache/uv"))
+    env.setdefault("PIP_CACHE_DIR", os.path.expanduser("~/.cache/pip"))
+    env.setdefault("NODE_OPTIONS", "--max-old-space-size=1024")
+    if os.environ.get("SMART_RUN_KEEP_THREADS") != "1":
+        t_str = str(threads)
+        for key in (
+            "PYTEST_XDIST_AUTO_NUM_WORKERS",
+            "UV_CONCURRENT_INSTALLS",
+            "UV_CONCURRENT_BUILDS",
+            "OMP_NUM_THREADS",
+            "OPENBLAS_NUM_THREADS",
+            "MKL_NUM_THREADS",
+            "NUMEXPR_NUM_THREADS",
+            "RAYON_NUM_THREADS",
+        ):
+            env[key] = t_str
+        env["MAKEFLAGS"] = f"-j{threads}"
+        env["UV_THREADPOOL_SIZE"] = str(max(2, min(4, threads * 2)))
+    return env
+
+
+def _run_child(cmd: list[str], env: dict[str, str]) -> int:
+    ionice = shutil.which("ionice")
+    exec_cmd = [ionice, "-c2", "-n7", *cmd] if ionice else cmd
+
+    def child_setup():
+        os.setsid()
+        try:
+            os.nice(10)
+        except OSError:
+            pass
+        try:
+            with open("/proc/self/oom_score_adj", "w", encoding="utf-8") as f:
+                f.write(str(OOM_SCORE_ADJ))
+        except OSError:
+            pass
+
+    proc = subprocess.Popen(exec_cmd, env=env, preexec_fn=child_setup)
+
+    def forward_sig(signum, _frame):
+        terminate_pgid(proc.pid, grace=4.0)
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, forward_sig)
+
+    try:
+        return proc.wait(timeout=TIMEOUT_SEC if TIMEOUT_SEC > 0 else None)
+    except subprocess.TimeoutExpired:
+        sys.stderr.write(f"[smart-run] command timed out after {int(TIMEOUT_SEC)}s; terminating process group\n")
+        sys.stderr.flush()
+        terminate_pgid(proc.pid, grace=5.0)
+        return 124
+    finally:
+        terminate_pgid(proc.pid, grace=2.0)
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw = sys.argv[1:] if argv is None else argv
+    if not raw or raw[0] in ("-h", "--help"):
+        sys.stderr.write("Usage: smart-run [--cost auto|light|heavy] [--] <command> [args...]\n")
+        return 2 if not raw else 0
+    try:
+        explicit_cost, cmd = parse_args(raw)
+    except ValueError as err:
+        sys.stderr.write(f"[smart-run] {err}\n")
+        return 2
+    if not cmd:
+        sys.stderr.write("Usage: smart-run [--cost auto|light|heavy] [--] <command> [args...]\n")
+        return 2
+
+    tmpdir = os.path.expanduser("~/.cache/tmp")
+    os.makedirs(tmpdir, mode=0o700, exist_ok=True)
+    lock_fd, _slot, metrics, active_slots = acquire_slot(classify_cost(cmd, explicit_cost))
+    try:
+        env = _build_env(tmpdir, compute_thread_cap(metrics, active_slots))
+        return _run_child(cmd, env)
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
