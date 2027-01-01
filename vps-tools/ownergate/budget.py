@@ -54,6 +54,20 @@ def _read_int(path):
         return None
 
 
+def used_bytes(cgroup):
+    """Memory in use without the file cache that the kernel gives back at once, or None."""
+    current = _read_int(Path(cgroup) / "memory.current")
+    if current is None:
+        return None
+    try:
+        for line in (Path(cgroup) / "memory.stat").read_text(encoding="utf-8").splitlines():
+            if line.startswith("inactive_file "):
+                return max(0, current - int(line.split()[1]))
+    except (OSError, ValueError):
+        pass
+    return current
+
+
 def _read_psi_full_avg10(path):
     try:
         for line in Path(path).read_text(encoding="utf-8").splitlines():
@@ -89,7 +103,7 @@ def _read_box_cgroup(box_cgroup):
     box_headroom_mb = 2200
     psi_full = 0.0
     if box_cgroup and Path(box_cgroup).is_dir():
-        cur = _read_int(Path(box_cgroup) / "memory.current")
+        cur = used_bytes(box_cgroup)
         high = _read_int(Path(box_cgroup) / "memory.high")
         mmax = _read_int(Path(box_cgroup) / "memory.max")
         limits = [x for x in (high, mmax) if x is not None]

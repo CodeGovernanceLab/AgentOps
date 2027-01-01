@@ -302,6 +302,63 @@ class TestOwnerGate(unittest.TestCase):
         gate.end_command(t1)
 
 
+class TestLostEdits(unittest.TestCase):
+    def setUp(self):
+        self.telegram, self.error = FakeTelegram(), OSError("timed out")
+        call = self.telegram.call
+
+        def failing(method, timeout=15, **params):
+            call(method, timeout, **params)
+            if self.error:
+                raise self.error
+
+        self.telegram.call = failing
+        self.cards = {"a": {"message_id": 7, "title": "标题", "details": "内容"}}
+        self.messenger = ownergate.CardMessenger(self.telegram, 1, self.cards, Path("unused"))
+
+    def texts(self):
+        return [params["text"].splitlines()[1] for _, params in self.telegram.calls]
+
+    def test_the_newest_state_is_sent_again_until_it_arrives(self):
+        self.messenger.mark("a", "🔓", "使用中", [[("停止", "stop:a")]])
+        self.messenger.mark("a", "✅", "已完成")
+        self.messenger.retry_edits()
+        self.error = None
+        self.messenger.retry_edits()
+        self.messenger.retry_edits()
+        self.assertEqual(self.texts(), ["使用中", "已完成", "已完成", "已完成"])
+
+    def test_a_refused_edit_is_dropped_and_retries_end(self):
+        self.messenger.mark("a", "✅", "已完成")
+        for _ in range(50):
+            self.messenger.retry_edits()
+        self.assertEqual(len(self.telegram.calls), 20)
+        self.error.code = 400
+        self.cards["a"] = {"message_id": 7, "title": "标题", "details": "内容"}
+        self.messenger.mark("a", "✅", "已完成")
+        self.assertEqual(self.messenger.unsent, {})
+
+
+class TestCacheIsNotUsedMemory(unittest.TestCase):
+    def test_both_tools_leave_out_the_inactive_file_cache(self):
+        budget = importlib.import_module("budget")
+        with tempfile.TemporaryDirectory() as folder:
+            for used in (smart_run.used_bytes, budget.used_bytes):
+                self.assertIsNone(used(folder))
+            Path(folder, "memory.current").write_text("1000\n")
+            for used in (smart_run.used_bytes, budget.used_bytes):
+                self.assertEqual(used(folder), 1000)
+            Path(folder, "memory.stat").write_text("anon 300\ninactive_file 600\nactive_file 100\n")
+            for used in (smart_run.used_bytes, budget.used_bytes):
+                self.assertEqual(used(folder), 400)
+            Path(folder, "memory.stat").unlink()
+            mib = 1 << 20
+            Path(folder, "memory.current").write_text(str(1500 * mib))
+            Path(folder, "memory.high").write_text(str(2200 * mib))
+            Path(folder, "memory.stat").write_text(f"inactive_file {800 * mib}\n")
+            self.assertEqual(budget.probe_resources(folder)["box_headroom_mb"], 1500)
+
+
 class TestOwnerRequestCLI(unittest.TestCase):
     def test_parse_ask_with_and_without_tier(self):
         base = ["--title", "标题一二", "--do", "执行任务", "--why", "检查原因", "--worst", "无风险说明"]

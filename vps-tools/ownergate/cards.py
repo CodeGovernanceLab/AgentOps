@@ -57,6 +57,9 @@ def format_status_text(snap, used_weight, deadline, now, gui_active, grants, que
     return f"🔓 使用中（{gui_tag}），还剩约 {minutes} 分钟\n{res_line}{names}{queued}\n/lock 全部停止并上锁"
 
 
+EDIT_ATTEMPTS = 20
+
+
 class CardMessenger:
     """Sends, edits, and cleans up Owner Telegram cards."""
 
@@ -65,6 +68,7 @@ class CardMessenger:
         self.owner_id = owner_id
         self.cards = cards
         self.open_card = open_card or (STATE_DIR / "open_card")
+        self.unsent = {}
 
     def tell(self, text, rows=()):
         return self.telegram.call("sendMessage", **build_message(self.owner_id, text, rows))
@@ -81,10 +85,24 @@ class CardMessenger:
             return
         details = card["details"] if rows else f"<blockquote expandable>{card['details']}</blockquote>"
         text = f"{icon} <b>{card['title']}</b>\n{html.escape(line)}\n\n{details}"
+        self._edit(card["message_id"], build_message(self.owner_id, text, rows), EDIT_ATTEMPTS)
+
+    def _edit(self, message_id, message, attempts, timeout=15):
+        """Show the newest text of a card; a lost edit is kept for retry_edits."""
+        self.unsent.pop(message_id, None)
         try:
-            self.telegram.call("editMessageText", message_id=card["message_id"], **build_message(self.owner_id, text, rows))
+            self.telegram.call("editMessageText", timeout=timeout, message_id=message_id, **message)
         except Exception as error:
             log(f"telegram edit failed: {type(error).__name__}")
+            # 400 means that Telegram will never take this edit.
+            if getattr(error, "code", None) != 400 and attempts > 1:
+                self.unsent[message_id] = (message, attempts - 1)
+
+    def retry_edits(self):
+        """Send one lost edit again, so that a card does not keep an old state."""
+        if self.unsent:
+            message_id, (message, attempts) = next(iter(self.unsent.items()))
+            self._edit(message_id, message, attempts, timeout=5)
 
     def remove_open_card(self):
         try:
