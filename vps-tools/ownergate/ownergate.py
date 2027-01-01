@@ -29,7 +29,7 @@ from budget import (  # noqa: E402
     infer_tier,
     probe_resources,
 )
-from cards import CardMessenger, format_request_card, format_status_text  # noqa: E402
+from cards import CardMessenger, format_queue_line, format_request_card, format_status_text  # noqa: E402
 from transport import (  # noqa: E402
     CONFIG_DIR,
     FIELDS,
@@ -76,6 +76,7 @@ class Gate:
         self.cards = {}
         self.password = ""
         self.warned = False
+        self._pending_gui_warm = False
         self.messenger = CardMessenger(telegram, owner_id, self.cards, STATE_DIR / "open_card")
 
     @property
@@ -95,14 +96,14 @@ class Gate:
         return min(max(candidates), self.opened + MAX_OPEN_SECONDS)
 
     def _used_weight(self):
-        return sum(grant["weight"] for grant in self.grants.values())
+        return sum(g["weight"] for g in self.grants.values())
 
     def _active_browsers(self):
-        return sum(1 for grant in self.grants.values() if grant["tier"] == "browser")
+        return sum(1 for g in self.grants.values() if g["tier"] == "browser")
 
     def _budget_snapshot(self):
-        metrics = self.resource_probe()
-        return {**metrics, **compute_budget(metrics)}
+        m = self.resource_probe()
+        return {**m, **compute_budget(m)}
 
     def _admission_blocker(self, tier, snap):
         if not self.grants:
@@ -111,11 +112,7 @@ class Gate:
             return "browser"
         if len(self.grants) >= min(snap["max_active"], MAX_ACTIVE_HARD):
             return "capacity"
-        if self._used_weight() + TIER_WEIGHT[tier] > snap["budget_weight"]:
-            return "weight"
-        return None
-
-    # --- talking to the Owner -------------------------------------------------
+        return "weight" if self._used_weight() + TIER_WEIGHT[tier] > snap["budget_weight"] else None
 
     def tell(self, text, rows=()):
         return self.messenger.tell(text, rows)
@@ -126,29 +123,30 @@ class Gate:
     def _mark(self, task_id, icon, line, rows=()):
         self.messenger.mark(task_id, icon, line, rows)
 
-    def _ensure_gui(self):
-        """Start VNC + desktop + Chrome lazily if not yet running for this unlock cycle."""
+    def _flush_gui_warm(self):
         with self.mutex:
-            if self.opened is None:
-                return False
-            if self.gui_active and self.password:
-                return True
+            need, self._pending_gui_warm = self._pending_gui_warm, False
+        if need:
+            self._ensure_gui()
+
+    def _ensure_gui(self):
+        """Start VNC + desktop + Chrome lazily. Never call while holding self.mutex."""
         with self.gui_lock:
             with self.mutex:
                 if self.opened is None:
                     return False
                 if self.gui_active and self.password:
                     return True
+                epoch = self.opened
             try:
                 password = self.box.start_gui()
             except Exception as error:
                 log(f"gui start failed: {type(error).__name__}")
                 return False
             with self.mutex:
-                if self.opened is None:
+                if self.opened != epoch:
                     return False
-                self.password = password
-                self.gui_active = True
+                self.password, self.gui_active = password, True
                 log("desktop GUI started lazily")
                 return True
 
@@ -216,17 +214,11 @@ class Gate:
                 return info
             snap = self._budget_snapshot()
             return {
-                "unlocked": self.opened is not None,
-                "gui_active": self.gui_active,
-                "waiting": len(self.pending),
-                "queued": len(self.queue),
-                "open": len(self.grants),
-                "used_weight": self._used_weight(),
-                "budget_weight": snap["budget_weight"],
-                "max_active": snap["max_active"],
-                "pressure": snap["pressure"],
-                "mem_avail_mb": snap["mem_avail_mb"],
-                "box_headroom_mb": snap["box_headroom_mb"],
+                "unlocked": self.opened is not None, "gui_active": self.gui_active,
+                "waiting": len(self.pending), "queued": len(self.queue), "open": len(self.grants),
+                "used_weight": self._used_weight(), "budget_weight": snap["budget_weight"],
+                "max_active": snap["max_active"], "pressure": snap["pressure"],
+                "mem_avail_mb": snap["mem_avail_mb"], "box_headroom_mb": snap["box_headroom_mb"],
                 "psi_full_avg10": snap["psi_full_avg10"],
             }
 
@@ -240,12 +232,19 @@ class Gate:
             if not self.allows(task_id):
                 return False, "not approved or already locked"
             grant = self.grants[task_id]
+            if needs_gui and grant["tier"] == "cli":
+                snap = self._budget_snapshot()
+                extra_weight = TIER_WEIGHT["browser"] - grant["weight"]
+                if len(self.grants) > 1:
+                    if self._active_browsers() >= snap["max_browser"]:
+                        return False, "browser task limit reached; wait or request with --tier browser"
+                    if self._used_weight() + extra_weight > snap["budget_weight"]:
+                        return False, "resource budget full for browser upgrade; retry shortly or use --tier browser"
+                grant["tier"] = "browser"
+                grant["weight"] = TIER_WEIGHT["browser"]
             grant["commands"] += 1
             grant["active_cmds"] += 1
             grant["last_active"] = self.clock()
-            if needs_gui and grant["tier"] == "cli":
-                grant["tier"] = "browser"
-                grant["weight"] = TIER_WEIGHT["browser"]
             log(f"task {task_id[:6]}: {os.path.basename(argv[0])[:40]}")
         if needs_gui and not self._ensure_gui():
             self.end_command(task_id)
@@ -268,7 +267,9 @@ class Gate:
             if not self.allows(task_id):
                 return {"error": "not approved or already locked"}
             self._end(task_id, "已完成" + (f"：{result.strip()}" if result else ""), "✅")
-            return self.status(task_id)
+            status = self.status(task_id)
+        self._flush_gui_warm()
+        return status
 
     def _end(self, task_id, reason, icon="🔒"):
         if len(self.grants) == 1 and not self.queue and self.clock() >= self.owner_until:
@@ -332,13 +333,8 @@ class Gate:
             if item.get("shown_ahead") == idx:
                 continue
             item["shown_ahead"] = idx
-            tier_label = TIER_LABEL[item["tier"]]
-            wait_line = (
-                f"已批准，排队中（前面还有 {idx} 个任务 · {tier_label}），有空位会自动启动"
-                if idx > 0
-                else f"已批准，等待资源释放后自动启动（{tier_label}）"
-            )
-            self._mark(item["id"], "⏳", wait_line, [[("⏹ 取消排队", f"stop:{item['id']}")]])
+            line = format_queue_line(idx, TIER_LABEL[item["tier"]])
+            self._mark(item["id"], "⏳", line, [[("⏹ 取消排队", f"stop:{item['id']}")]])
 
     def _promote_queue(self):
         self._expire_queue()
@@ -391,35 +387,33 @@ class Gate:
     def _describe(self):
         with self.mutex:
             return format_status_text(
-                self._budget_snapshot(),
-                self._used_weight(),
-                self.deadline,
-                self.clock(),
-                self.gui_active,
-                self.grants,
-                self.queue,
-                self.cards,
-                TIER_LABEL,
+                self._budget_snapshot(), self._used_weight(), self.deadline, self.clock(),
+                self.gui_active, self.grants, self.queue, self.cards, TIER_LABEL,
             )
+
+    def _dispatch_tap(self, action, value):
+        self._expire_pending()
+        self._expire_queue()
+        if action == "lock":
+            return ("已上锁" if self.lock("你已停止") else "还没停下来，会继续重试"), False
+        if action == "stop" and value in self.grants:
+            self._end(value, "你已停止")
+            return "已停止", False
+        if action == "stop" and any(item["id"] == value for item in self.queue):
+            self._cancel_queued(value)
+            return "已取消排队", False
+        if action == "desk" and value in self.grants:
+            return "画面在最新一条消息里", True
+        return self._decide(action, value), False
 
     def _handle_tap(self, query):
         action, _, value = (query.get("data") or "").partition(":")
         with self.mutex:
-            self._expire_pending()
-            self._expire_queue()
-            if action == "lock":
-                reply = "已上锁" if self.lock("你已停止") else "还没停下来，会继续重试"
-            elif action == "stop" and value in self.grants:
-                self._end(value, "你已停止")
-                reply = "已停止"
-            elif action == "stop" and any(item["id"] == value for item in self.queue):
-                self._cancel_queued(value)
-                reply = "已取消排队"
-            elif action == "desk" and value in self.grants:
-                self._show_desktop()
-                reply = "画面在最新一条消息里"
-            else:
-                reply = self._decide(action, value)
+            reply, want_desktop = self._dispatch_tap(action, value)
+        if want_desktop:
+            self._show_desktop()
+        else:
+            self._flush_gui_warm()
         try:
             self.telegram.call("answerCallbackQuery", callback_query_id=query["id"], text=reply or "这张卡片已失效")
             message = query.get("message") or {}
@@ -465,12 +459,8 @@ class Gate:
             self.states[task_id] = "failed"
             self._mark(task_id, "⚠️", "解锁失败，AI 之后会重新申请")
             return False
-        if tier == "browser" and not self._ensure_gui():
-            self.states[task_id] = "failed"
-            self._mark(task_id, "⚠️", "浏览器桌面启动失败，AI 之后会重新申请")
-            if not self.grants and not self.queue and self.clock() >= self.owner_until:
-                self.lock("桌面启动失败")
-            return False
+        if tier == "browser" and not self.gui_active:
+            self._pending_gui_warm = True
         now = self.clock()
         self.grants[task_id] = {
             "until": min(now + UNLOCK_SECONDS, self.opened + MAX_OPEN_SECONDS),
@@ -490,13 +480,16 @@ class Gate:
         return True
 
     def _unlock_desktop(self):
+        opened_ok = True
         with self.mutex:
             if self.opened is None:
                 log("desktop unlocked by the Owner")
                 if not self._open():
                     self.try_tell("⚠️ 解锁失败")
-                    return
-                self.owner_until = self.clock() + UNLOCK_SECONDS
+                    opened_ok = False
+                else:
+                    self.owner_until = self.clock() + UNLOCK_SECONDS
+        if opened_ok:
             self._show_desktop()
 
     def _open(self):
@@ -576,6 +569,7 @@ class Gate:
             if self.opened is None and self.box.processes():
                 log("process found while locked")
                 self.lock("")
+        self._flush_gui_warm()
 
 
 def main():

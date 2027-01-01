@@ -2,7 +2,9 @@
 
 import importlib.machinery
 import importlib.util
+import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -245,6 +247,60 @@ class TestOwnerGate(unittest.TestCase):
         gate.tick()
         self.assertEqual(gate.status(t2)["state"], "approved")
 
+    def test_cli_to_browser_upgrade_enforces_browser_cap_and_budget(self):
+        gate = self.make_gate()
+        b1 = gate.request(sample_fields(title="浏览器一"), tier="browser")["id"]
+        b2 = gate.request(sample_fields(title="浏览器二"), tier="browser")["id"]
+        c1 = gate.request(sample_fields(title="轻命令一"), tier="cli")["id"]
+        self.assertEqual(self.approve(gate, b1), "已同意")
+        self.assertEqual(self.approve(gate, b2), "已同意")
+        self.assertEqual(self.approve(gate, c1), "已同意")
+        gate._flush_gui_warm()
+
+        # Upgrading c1 to browser would exceed MAX_BROWSER_ACTIVE=2 -> rejected cleanly
+        ok, err = gate.begin_command(c1, ["playwright", "open", "http://localhost:9222"])
+        self.assertFalse(ok)
+        self.assertIn("browser task limit", err)
+        self.assertEqual(gate.grants[c1]["tier"], "cli")
+
+    def test_concurrent_gui_command_and_desktop_tap_no_deadlock(self):
+        gate = self.make_gate()
+        t1 = gate.request(sample_fields(title="并发桌面"))["id"]
+        self.approve(gate, t1)
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_start_gui():
+            entered.set()
+            release.wait(timeout=2)
+            return "Xy98Zw76"
+
+        self.box.start_gui = slow_start_gui
+        results = {}
+
+        def run_cmd():
+            results["cmd"] = gate.begin_command(t1, ["playwright", "test"])
+
+        def tap_desk():
+            entered.wait(timeout=2)
+            gate._handle_tap({"id": "cb1", "data": f"desk:{t1}", "from": {"id": 12345}})
+            results["desk"] = True
+
+        th1 = threading.Thread(target=run_cmd)
+        th2 = threading.Thread(target=tap_desk)
+        th1.start()
+        th2.start()
+        self.assertTrue(entered.wait(timeout=2))
+        release.set()
+        th1.join(timeout=3)
+        th2.join(timeout=3)
+        self.assertFalse(th1.is_alive())
+        self.assertFalse(th2.is_alive())
+        self.assertEqual(results["cmd"], (True, None))
+        self.assertTrue(results["desk"])
+        gate.end_command(t1)
+
 
 class TestOwnerRequestCLI(unittest.TestCase):
     def test_parse_ask_with_and_without_tier(self):
@@ -286,6 +342,29 @@ class TestSmartRun(unittest.TestCase):
         self.assertEqual(smart_run.classify_cost(["ruff", "check", "."]), "light")
         self.assertEqual(smart_run.classify_cost(["pytest"]), "heavy")
         self.assertEqual(smart_run.classify_cost(["pytest"], explicit="light"), "light")
+
+    def test_try_admit_slot_counts_higher_occupied_slots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            slots = [os.path.join(tmp, f"slot{i}.lock") for i in range(3)]
+            adm = os.path.join(tmp, "admission.lock")
+            # Occupy slot1 and slot2 while slot0 is free
+            fd1 = smart_run.try_lock(slots[1])
+            fd2 = smart_run.try_lock(slots[2])
+            try:
+                self.assertIsNotNone(fd1)
+                self.assertIsNotNone(fd2)
+                # Capacity dropped to 1 or 2 -> must NOT admit slot0 while 2 higher slots are busy
+                self.assertIsNone(smart_run.try_admit_slot(slots, adm, n_slots=1, allow_force=False))
+                self.assertIsNone(smart_run.try_admit_slot(slots, adm, n_slots=2, allow_force=False))
+                # Capacity is 3 -> admits slot0 with exact active count 3
+                admitted = smart_run.try_admit_slot(slots, adm, n_slots=3, allow_force=False)
+                self.assertIsNotNone(admitted)
+                fd0, name, active, forced = admitted
+                self.assertEqual((name, active, forced), ("slot0", 3, False))
+                os.close(fd0)
+            finally:
+                os.close(fd1)
+                os.close(fd2)
 
 
 if __name__ == "__main__":

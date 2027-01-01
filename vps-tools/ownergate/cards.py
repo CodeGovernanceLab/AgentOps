@@ -28,6 +28,12 @@ def format_desktop_card(password, web_url, address):
     return text, rows
 
 
+def format_queue_line(ahead, tier_label):
+    if ahead > 0:
+        return f"已批准，排队中（前面还有 {ahead} 个任务 · {tier_label}），有空位会自动启动"
+    return f"已批准，等待资源释放后自动启动（{tier_label}）"
+
+
 def format_status_text(snap, used_weight, deadline, now, gui_active, grants, queue, cards, tier_labels):
     pressure_cn = {"low": "充裕", "medium": "中等", "high": "紧张"}[snap["pressure"]]
     res_line = (

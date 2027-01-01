@@ -190,10 +190,10 @@ def try_lock(path: str):
         return None
 
 
-def count_other_busy_slots(slot_paths: list[str], own_path: str) -> int:
+def count_busy_slots(slot_paths: list[str]) -> int:
     busy = 0
     for path in slot_paths:
-        if path == own_path or not os.path.exists(path):
+        if not os.path.exists(path):
             continue
         fd = None
         try:
@@ -210,9 +210,34 @@ def count_other_busy_slots(slot_paths: list[str], own_path: str) -> int:
     return busy
 
 
-def acquire_slot(cost: str, probe_fn=probe_system) -> tuple[int, str, dict, int]:
-    os.makedirs(LOCK_DIR, mode=0o700, exist_ok=True)
-    slot_paths = [os.path.join(LOCK_DIR, f"slot{i}.lock") for i in range(3)]
+def try_admit_slot(slot_paths: list[str], admission_path: str, n_slots: int, allow_force: bool) -> tuple[int, str, int, bool] | None:
+    """Atomically verify total slot occupancy against n_slots before acquiring a free slot."""
+    adm_fd = os.open(admission_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(adm_fd, fcntl.LOCK_EX)
+        busy = count_busy_slots(slot_paths)
+        forced = allow_force and n_slots == 0 and busy == 0
+        limit = 1 if forced else n_slots
+        if busy >= limit:
+            return None
+        for idx, path in enumerate(slot_paths):
+            fd = try_lock(path)
+            if fd is not None:
+                return fd, f"slot{idx}", busy + 1, forced
+        return None
+    finally:
+        try:
+            fcntl.flock(adm_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(adm_fd)
+
+
+def acquire_slot(cost: str, probe_fn=probe_system, lock_dir: str | None = None) -> tuple[int, str, dict, int]:
+    target_dir = lock_dir or LOCK_DIR
+    os.makedirs(target_dir, mode=0o700, exist_ok=True)
+    slot_paths = [os.path.join(target_dir, f"slot{i}.lock") for i in range(3)]
+    admission_path = os.path.join(target_dir, "admission.lock")
     start = time.monotonic()
     announced = False
 
@@ -220,22 +245,16 @@ def acquire_slot(cost: str, probe_fn=probe_system) -> tuple[int, str, dict, int]
         metrics = probe_fn()
         elapsed = time.monotonic() - start
         n_slots = allowed_slots(metrics, cost)
-        forced = n_slots == 0 and elapsed >= MAX_WAIT_SEC
-        if forced:
-            n_slots = 1
-
-        for idx in range(n_slots):
-            path = slot_paths[idx]
-            fd = try_lock(path)
-            if fd is not None:
-                active = 1 + count_other_busy_slots(slot_paths, path)
-                if forced:
-                    sys.stderr.write(
-                        f"[smart-run] max wait reached ({int(elapsed)}s, eff={metrics['eff_avail']}MiB, "
-                        f"psi_full={metrics['psi_full']:.1f}%); proceeding on slot0\n"
-                    )
-                    sys.stderr.flush()
-                return fd, f"slot{idx}", metrics, active
+        admitted = try_admit_slot(slot_paths, admission_path, n_slots, allow_force=elapsed >= MAX_WAIT_SEC)
+        if admitted is not None:
+            fd, slot_name, active, forced = admitted
+            if forced:
+                sys.stderr.write(
+                    f"[smart-run] max wait reached ({int(elapsed)}s, eff={metrics['eff_avail']}MiB, "
+                    f"psi_full={metrics['psi_full']:.1f}%); proceeding on {slot_name}\n"
+                )
+                sys.stderr.flush()
+            return fd, slot_name, metrics, active
 
         if not announced:
             sys.stderr.write(
