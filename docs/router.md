@@ -150,6 +150,8 @@ in Telegram without opening GitHub:
      GitHub sends the waiting event only once. The health check (every 30 minutes) asks
      GitHub to deliver it again, once for every deployment that waits for the Owner and up
      to three times while the router answers with an error (`gates/missed_deployments.py`).
+     After seven hours one more event moves a card that still waits to the end of the chat,
+     because later messages have buried it. That happens once per deployment attempt.
 5. **Batch approval card** (automatic once the Durable Object binding exists):
    - `wrangler.toml` binds the `ApprovalBatchStore` Durable Object as `APPROVAL_BATCH_STORE`
      (SQLite-backed, migration `v1`; created by the next deploy, no secret needed). Without the

@@ -71,6 +71,14 @@ class MissedDeploymentTests(unittest.TestCase):
             world = World(deliveries)
             self.assertEqual((world.check()[1], len(world.sent)), (failed, sent))
 
+    def test_a_card_that_waits_for_seven_hours_is_moved_to_the_end_once(self):
+        early = [notice(2, 202, 530, True), notice(1, 202, 560)]
+        for age, later, sent in ((400, [], 0), (560, [], 1), (560, [notice(3, 202, 100, True)], 0),
+                                 (560, [notice(3, 502, 100, True)], 1)):
+            deliveries = later + ([notice(2, 202, 380, True), notice(1, 202, 399)] if age == 400 else early)
+            world = World(deliveries, age=age)
+            self.assertEqual((world.check()[1], len(world.sent)), (0, sent))
+
     def test_young_old_or_foreign_deployments_are_left_alone(self):
         for world in (World(age=5), World(age=3 * 24 * 60 + 1), World(reviewer="someone")):
             self.assertEqual(world.check(), ("Deployments waiting for the Owner: 0", 0))

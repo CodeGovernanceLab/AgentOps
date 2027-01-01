@@ -10,6 +10,8 @@ import { checkAndReview, stale } from "./deploy_review.js";
 
 // After this time a send without an answer counts as lost: a second card is better than none.
 const LOST_SEND_SEC = 600;
+// A card that waited this long is buried: an event then moves it to the end of the chat, once.
+const REMIND_AFTER_SEC = 6 * 3600;
 const key = card => "env:" + card.envId;
 const confirmation = state => state === "confirmApprove" || state === "confirmReject";
 const chat = env => String(env.TELEGRAM_CHAT_ID).trim();
@@ -52,6 +54,16 @@ function waitingIssueTime(old, now) {
   return now;
 }
 
+async function moveToEnd(storage, env, old, card, now, fetchImpl) {
+  await publish(storage, env, {
+    ...card, state: "waiting", issued: now, sentAt: now, reminded: true, chatId: chat(env), failedJob: old.failedJob,
+  }, fetchImpl);
+  // The new card is there already, and the buttons of the old one no longer match.
+  await telegramRequest(fetchImpl, env.TELEGRAM_BOT_TOKEN.trim(), "deleteMessage",
+    { chat_id: old.chatId, message_id: old.messageId }).catch(() => undefined);
+  return true;
+}
+
 async function upsert(storage, env, card, fetchImpl) {
   const now = Math.floor(Date.now() / 1000);
   const stored = await storage.get(key(card));
@@ -68,9 +80,13 @@ async function upsert(storage, env, card, fetchImpl) {
     }
   }
   const previous = sameAttempt ? old : undefined;
+  const sentAt = previous?.sentAt || previous?.issued || now;
+  if (previous?.state === "waiting" && !previous.reminded && now >= sentAt + REMIND_AFTER_SEC) {
+    return moveToEnd(storage, env, previous, card, now, fetchImpl);
+  }
   await publish(storage, env, {
     ...card, state: "waiting", issued: waitingIssueTime(previous, now), chatId: chat(env),
-    messageId: old?.messageId, failedJob: previous?.failedJob,
+    messageId: old?.messageId, failedJob: previous?.failedJob, sentAt, reminded: previous?.reminded,
   }, fetchImpl);
   return true;
 }
