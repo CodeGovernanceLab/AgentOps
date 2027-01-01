@@ -19,6 +19,7 @@ if str(BIN_DIR.parent) not in sys.path:
     sys.path.insert(0, str(BIN_DIR.parent))
 
 from gates.autoland_state import blocked_by_autoland  # noqa: E402
+from gates.missed_deployments import app_client, resend_missed  # noqa: E402
 from gates.timers import run_timers  # noqa: E402
 
 API = "https://api.github.com"
@@ -436,6 +437,19 @@ def start_due_workflows(owners, request_fn=gh_request, token_fn=token_for) -> in
     return 1 if problems else 0
 
 
+def resend_deployment_notices(owners, owner_login) -> int:
+    """Deliver the notice again for deployments that wait for the Owner, maybe without a card."""
+    try:
+        line, failed = resend_missed(
+            owners, owner_login, lambda owner: functools.partial(gh_request, token_for(owner)),
+            app_client(token_for("coordinator", "app-jwt")))
+    except Exception as exc:
+        print(f"::error::Waiting deployments could not be checked ({type(exc).__name__})")
+        return 1
+    print(line)
+    return 1 if failed else 0
+
+
 def main() -> int:
     owners = os.environ.get("AGENTOPS_OWNERS", "").split()
     authors = (
@@ -514,8 +528,8 @@ def main() -> int:
         include_pr_details=False,
     )
     sync_alert_issue(gh_token, agentops_repo, result["healthy"], public_alert)
-    # Last, so that a timer problem never hides the routing check.
-    return start_due_workflows(owners)
+    # Last, so that a timer or card problem never hides the routing check.
+    return max(start_due_workflows(owners), resend_deployment_notices(owners, owner_login))
 
 
 if __name__ == "__main__":

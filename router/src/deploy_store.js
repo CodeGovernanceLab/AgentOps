@@ -8,6 +8,8 @@ import {
 import { FAILED, failedJob, pendingCards, pendingEnvIds } from "./deploy_lookup.js";
 import { checkAndReview, stale } from "./deploy_review.js";
 
+// After this time a send without an answer counts as lost: a second card is better than none.
+const LOST_SEND_SEC = 600;
 const key = card => "env:" + card.envId;
 const confirmation = state => state === "confirmApprove" || state === "confirmReject";
 const chat = env => String(env.TELEGRAM_CHAT_ID).trim();
@@ -51,8 +53,10 @@ function waitingIssueTime(old, now) {
 }
 
 async function upsert(storage, env, card, fetchImpl) {
-  const old = await storage.get(key(card));
   const now = Math.floor(Date.now() / 1000);
+  const stored = await storage.get(key(card));
+  const lost = stored && !stored.messageId && now >= stored.issued + LOST_SEND_SEC;
+  const old = lost ? undefined : stored;
   const sameAttempt = old?.attempt === card.attempt;
   if (old) {
     if (old.chatId !== chat(env) || old.attempt > card.attempt) return false;
