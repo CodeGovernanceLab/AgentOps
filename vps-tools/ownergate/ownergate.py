@@ -548,6 +548,7 @@ class Gate:
 
     def tick(self):
         with self.mutex:
+            self.messenger.retry_edits()
             now = self.clock()
             self._expire_pending()
             self._expire_queue()

@@ -59,6 +59,21 @@ def read_psi_full_avg10(path: str) -> float:
     return 0.0
 
 
+def used_bytes(cgroup: str) -> int | None:
+    """Memory in use without the file cache that the kernel gives back at once, or None."""
+    current = read_int_file(os.path.join(cgroup, "memory.current"))
+    if current is None:
+        return None
+    try:
+        with open(os.path.join(cgroup, "memory.stat"), "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("inactive_file "):
+                    return max(0, current - int(line.split()[1]))
+    except (OSError, ValueError):
+        pass
+    return current
+
+
 def self_cgroup_dir() -> str | None:
     try:
         with open("/proc/self/cgroup", "r", encoding="utf-8") as f:
@@ -84,7 +99,7 @@ def cgroup_status() -> tuple[int, float, float]:
     swap_ratio = 0.0
     cur = cg
     while True:
-        mem_cur = read_int_file(os.path.join(cur, "memory.current"))
+        mem_cur = used_bytes(cur)
         limits = [x for x in (read_int_file(os.path.join(cur, "memory.high")), read_int_file(os.path.join(cur, "memory.max"))) if x is not None]
         if mem_cur is not None and limits:
             headroom_mb = min(headroom_mb, max(0, (min(limits) - mem_cur) // (1024 * 1024)))
@@ -103,7 +118,7 @@ def cgroup_status() -> tuple[int, float, float]:
 
 
 def ownerbox_mem_mb() -> int:
-    cur = read_int_file(os.path.join(OWNERBOX_CGROUP, "memory.current"))
+    cur = used_bytes(OWNERBOX_CGROUP)
     if cur is not None:
         return cur // (1024 * 1024)
     if os.path.exists("/run/ownerbox"):
