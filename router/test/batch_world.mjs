@@ -94,7 +94,7 @@ export function makeWorld() {
     }
     if ((r = path.match(/^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/labels$/)) && method === "POST") {
       const p = prs.get(`${r[1]}#${r[2]}`);
-      if (p.refuse) return json({ message: "refused" }, 403);
+      if (p.refuse) return json({ message: "refused" }, p.refuse);
       const labels = JSON.parse(init.body).labels;
       writes.push({ repo: r[1], pr: Number(r[2]), labels, auth: init.headers.authorization });
       p.labels.push(...labels);
