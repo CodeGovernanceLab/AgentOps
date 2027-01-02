@@ -69,6 +69,7 @@ const COPY = {
       no_pat: "no approval PAT for this organization",
       api_error: "GitHub API error",
       write_failed: "approval write failed",
+      pat_no_access: "the approval token does not cover this repository; add it in the token's settings, tapping again does not help",
     },
     allSkipped: "All items were skipped; nothing approved.",
     toastStep2: "Review the list and click Confirm within 5 minutes.",
@@ -108,6 +109,7 @@ const COPY = {
       no_pat: "未配置审批令牌",
       api_error: "GitHub API 出错",
       write_failed: "写入审批失败",
+      pat_no_access: "审批令牌没有包含这个仓库，要先在令牌设置里加上，重复点没有用",
     },
     allSkipped: "全部条目都被跳过，没有批准任何 PR。",
     toastStep2: "请核对清单，5 分钟内点击确认生效。",
@@ -498,7 +500,8 @@ export async function approveBatchItem(env, item, { locale, nowSec, sourceId, fe
   const v = await validateReadyPr(fetchImpl, pat, item, locale, env);
   if (!v.ok) return { reason: v.reason, status: v.status };
   const res = await addOwnerApprovedLabel(fetchImpl, pat, item.repo, item.pr);
-  if (!res.ok) return { reason: "write_failed" };
+  // Reading falls back to the Coordinator, writing cannot: a new repository missing in the token shows only here.
+  if (!res.ok) return { reason: [403, 404].includes(res.status) ? "pat_no_access" : "write_failed" };
   const change = { key: item.key, head: item.head, action: "labeled", label: OWNER_LABEL,
     batchApproved: true, status: COPY[locale].batchApproved };
   await updatePrCards(env, change, locale, fetchImpl, nowSec, sourceId)

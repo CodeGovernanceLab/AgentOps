@@ -152,7 +152,8 @@ test("the store approves only items of a confirmed batch", async () => {
   assert.deepEqual(world.writes, []);
 });
 
-for (const [what, bad, good, why] of [["GitHub refused", { refuse: true }, { refuse: false }, "approval write failed"],
+for (const [what, bad, good, why] of [["GitHub refused", { refuse: 500 }, { refuse: 0 }, "approval write failed"],
+  ["without access of the token", { refuse: 404 }, { refuse: 0 }, "the approval token does not cover this repository"],
   ["with a check not green", { ci: "red" }, { ci: "green" }, "CI is not green"]]) test(`an approval ${what} gets a new card that works, the others do not`, async () => {
   const { world, env } = await setupTwo();
   const confirmAll = async (markup) => {
